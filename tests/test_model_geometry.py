@@ -1568,3 +1568,259 @@ def test_br_result_resume_discards_only_the_interrupted_csv_tail(monkeypatch):
     second=dict(row,layout_id='validation_02')
     runner.append_result(second,'scale1000')
     assert [r['layout_id'] for r in runner.read_results('scale1000')]==['validation_01','validation_02']
+
+
+def _depth_runner(monkeypatch):
+    import importlib
+    from pathlib import Path
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1]/'scripts'))
+    return importlib.import_module('run_gnn_vns_br')
+
+
+def test_br_depth_old_two_layer_checkpoint_and_exact_legacy_forward(monkeypatch):
+    import torch
+    import torch.nn.functional as F
+    from mrta_reference.model import ScientificConfig
+    from mrta_search.gnn_vns_br import BRConfig,FixedWorkspace,candidate_actions,local_graph
+    import random
+    runner=_depth_runner(monkeypatch);torch.set_num_threads(1)
+    model,checkpoint=runner.load_model('scale1000','full_gnn')
+    assert model.gat_layers==2 and len(model.state_dict())==len(checkpoint['models']['full_gnn'])
+    assert set(model.state_dict())==set(checkpoint['models']['full_gnn'])
+    assert sum(p.numel() for p in model.parameters())==27993
+    old,state=_br_fixed_fixture()
+    w=FixedWorkspace(old.taskset,ScientificConfig(),normalization=model.normalization)
+    state=w.evaluate(state.routes,state.bits)
+    graph=local_graph(w,state,candidate_actions(w,state,BRConfig(candidates=3),random.Random(4)))
+    with torch.inference_mode():
+        x=torch.where(graph.nodes[:,1:2].bool(),model.robot_projection(graph.nodes),model.task_projection(graph.nodes))
+        feedback=torch.zeros_like(x)
+        feedback[graph.nodes[:,1].bool()]=model.feedback_embedding(graph.feedback_valid.long())
+        h=F.elu(model.layer1(F.elu(x+feedback),graph.edges,graph.relations,graph.edge_attr))
+        legacy=model.score(graph,F.elu(model.layer2(h,graph.edges,graph.relations,graph.edge_attr)))
+        assert torch.equal(model(graph),legacy)
+
+
+@pytest.mark.parametrize('depth,parameters',[(1,23661),(3,32325),(4,36657)])
+def test_br_depth_forward_backward_checkpoint_roundtrip(monkeypatch,tmp_path,depth,parameters):
+    import random
+    import torch
+    from mrta_search.gnn_vns_br import BRConfig,candidate_actions,local_graph,ranking_pairs,train_ranker
+    runner=_depth_runner(monkeypatch);torch.set_num_threads(1)
+    w,state=_br_fixed_fixture();rng=random.Random(4)
+    actions=candidate_actions(w,state,BRConfig(candidates=3),rng)
+    graph=local_graph(w,state,actions)
+    pairs=ranking_pairs([w.evaluate(a.routes,a.bits) for a in actions],rng)
+    model,learning=train_ranker([('train_A',graph,pairs)],epochs=1,gat_layers=depth,progress=lambda *a:None)
+    assert sum(p.numel() for p in model.parameters())==parameters
+    assert all(p.grad is not None and torch.isfinite(p.grad).all() for p in model.parameters())
+    checkpoint=dict(gat_layers=depth,training=dict(epochs=1),settings=runner.asdict(BRConfig()),
+        normalization=runner.asdict(w.normalization),node_features=runner.NODE_FEATURES,
+        robot_features=runner.ROBOT_FEATURES,edge_relations=runner.EDGE_RELATIONS,
+        edge_features=runner.EDGE_FEATURES,action_features=runner.ACTION_FEATURES,
+        models={'full_gnn':model.state_dict()},learning={'full_gnn':learning})
+    monkeypatch.setattr(runner,'ROOT',tmp_path)
+    path=tmp_path/f'gat{depth}.pt'
+    runner._save_training_checkpoint(path,checkpoint,model.state_dict(),('train_A',graph,pairs),gat_layers=depth)
+    saved=path.read_bytes()
+    restored,_=runner.load_model('scale1000','full_gnn',path=path,gat_layers=depth)
+    assert torch.equal(restored(graph),model(graph))
+    with pytest.raises(FileExistsError):
+        runner._save_training_checkpoint(path,checkpoint,model.state_dict(),('train_A',graph,pairs),gat_layers=depth)
+    assert path.read_bytes()==saved
+    with pytest.raises(ValueError,match='differs from requested'):
+        runner.load_model('scale1000','full_gnn',path=path,gat_layers=2)
+
+
+def test_br_depth_training_shares_labels_skips_two_and_preserves_completed_models(monkeypatch,tmp_path):
+    from copy import deepcopy
+    from types import SimpleNamespace
+    import torch
+    runner=_depth_runner(monkeypatch);torch.set_num_threads(1)
+    _,reference=runner.load_model('scale1000','full_gnn')
+    names=reference['training']['data']['layouts'];tasksets=[(name,None) for name in names]
+    examples=[(name,None,None) for name in names]
+    monkeypatch.setattr(runner,'ROOT',tmp_path)
+    monkeypatch.setattr(runner,'SCALE_WEIGHTS',tmp_path/'model.pt')
+    saved={2:reference};builds=[];trained=[];fail=[True]
+    monkeypatch.setattr(runner,'load_model',lambda *a,**k:(None,saved[k['gat_layers']]))
+    monkeypatch.setattr(runner,'scale3000_tasksets',lambda:(tasksets,set(names[:40])))
+    monkeypatch.setattr(runner,'check_training_teachers',lambda *a:{})
+    def labels(**kwargs):
+        assert kwargs['tasksets'] is tasksets and kwargs['label_workers']==56
+        builds.append(kwargs)
+        return examples,deepcopy(reference['training']['data'])
+    monkeypatch.setattr(runner,'build_supervision',labels)
+    class Model:
+        def state_dict(self):return {}
+    def train(samples,**kwargs):
+        assert samples is examples and torch.get_num_threads()==56
+        assert kwargs['seed']==20261126 and kwargs['epochs']==24 and kwargs['variant']=='full_gnn'
+        depth=kwargs['gat_layers'];trained.append(depth)
+        if depth==3 and fail[0]:
+            fail[0]=False
+            raise KeyboardInterrupt()
+        return Model(),deepcopy(reference['learning']['full_gnn'])
+    monkeypatch.setattr(runner,'train_ranker',train)
+    def save(path,checkpoint,*a,**kwargs):
+        depth=kwargs['gat_layers'];saved[depth]=checkpoint
+        path.write_bytes(b'completed')
+    monkeypatch.setattr(runner,'_save_training_checkpoint',save)
+    args=SimpleNamespace(dataset='scale1000',layouts=None,weights=None,variant='full_gnn',depths=None,
+        epochs=24,training_seed=20261126,label_workers=56,train_threads=56)
+    with pytest.raises(KeyboardInterrupt):runner.depth_train(args)
+    assert runner.depth_weights(1).read_bytes()==b'completed'
+    assert not runner.depth_weights(3).exists() and torch.get_num_threads()==1
+    runner.depth_train(args)
+    runner.depth_train(args)
+    assert trained==[1,3,3,4] and len(builds)==2 and set(saved)=={1,2,3,4}
+    assert all(saved[d]['gat_layers']==d for d in (1,3,4))
+
+
+def test_br_depth_validation_reads_only_actual_500_scale_layouts(monkeypatch):
+    runner=_depth_runner(monkeypatch);original=runner.iter_tasksets;reads=[]
+    def read(split,dataset):
+        assert (split,dataset)==('validation','scale1000')
+        reads.append((split,dataset))
+        return original(split,dataset)
+    monkeypatch.setattr(runner,'iter_tasksets',read)
+    rows=runner.depth_validation_tasksets()
+    assert len(rows)==len({name for name,_ in rows})==500
+    assert reads==[('validation','scale1000')]
+
+
+def test_br_depth_validation_case_uses_run_one_native_field_and_paired_seed(monkeypatch):
+    runner=_depth_runner(monkeypatch);calls=[]
+    checkpoint={'learning':{'full_gnn':{'selected_epoch':23}}}
+    def run(split,name,taskset,seed,**kwargs):
+        assert split=='validation' and seed==20261110 and kwargs['source']=='scale1000'
+        assert kwargs['dataset']=='scale1000' and kwargs['variant']=='full_gnn'
+        calls.append((name,seed))
+        return dict(native_cmax_s=100.,cmax_s=999.,status='FEASIBLE',runtime_s=1.,
+                    coordination_calls=7,iterations=2,termination_reason='ROUND_LIMIT')
+    monkeypatch.setattr(runner,'run_one',run)
+    for depth in (1,2,3,4):
+        row=runner._depth_validation_case((depth,'validation_A',None,20261110),None,checkpoint)
+        assert row['cmax_s']==row['native_cmax_s']==100. and row['gat_layers']==depth
+        assert runner._complete_depth_result(row)
+    assert calls==[('validation_A',20261110)]*4
+    def broken(*a,**kwargs):raise RuntimeError('native failed')
+    monkeypatch.setattr(runner,'run_one',broken)
+    error=runner._depth_validation_case((1,'validation_A',None,20261110),None,checkpoint)
+    assert error['status']=='ERROR' and error['cmax_s'] is None and not runner._complete_depth_result(error)
+
+
+def _depth_csv_row(depth,name,value=100.,status='FEASIBLE'):
+    return dict(gat_layers=depth,split='validation',layout_id=name,seed=20261110,status=status,
+        cmax_s=value if status=='FEASIBLE' else None,native_cmax_s=value if status=='FEASIBLE' else None,
+        runtime_s=2.,coordination_calls=10,rounds=3,termination_reason='ROUND_LIMIT',selected_epoch=23,error='')
+
+
+def test_br_depth_validation_parallel_append_partial_tail_retry_and_resume(monkeypatch,tmp_path):
+    import csv
+    from concurrent.futures import Future
+    from types import SimpleNamespace
+    runner=_depth_runner(monkeypatch);names=[f'validation_{i}' for i in range(500)]
+    path=tmp_path/'depth.csv';monkeypatch.setattr(runner,'DEPTH_CSV',path)
+    missing={(1,names[-1]),(3,names[-1])}
+    with path.open('w',encoding='utf-8',newline='') as stream:
+        writer=csv.DictWriter(stream,fieldnames=runner.DEPTH_FIELDS);writer.writeheader()
+        writer.writerows(_depth_csv_row(d,n) for n in names for d in (1,2,3,4) if (d,n) not in missing)
+    with path.open('ab') as stream:stream.write(b'1,validation,incomplete')
+    monkeypatch.setattr(runner,'depth_validation_tasksets',lambda:[(n,None) for n in names])
+    models={d:(None,{'learning':{'full_gnn':{'selected_epoch':23}}}) for d in (1,2,3,4)}
+    monkeypatch.setattr(runner,'_load_depth_validation_models',lambda:models)
+    def forbidden(*a,**kwargs):raise AssertionError('depth validation reached labels/training/legacy experiments')
+    for name in ('validation_admission','run_experiment','train_ranker','build_supervision','read_training_teachers'):
+        monkeypatch.setattr(runner,name,forbidden)
+    def case(item,*args):
+        depth,name,_,seed=item
+        assert seed==20261110
+        return _depth_csv_row(depth,name)
+    monkeypatch.setattr(runner,'_depth_validation_case',case)
+    pool_sizes=[]
+    class Pool:
+        def __init__(self,**kwargs):
+            assert kwargs['initializer'] is runner._initialize_depth_validation_worker
+            pool_sizes.append(kwargs['max_workers'])
+        def submit(self,fn,item):
+            assert fn is runner._depth_validation_job
+            future=Future()
+            if item[0]==1:future.set_exception(RuntimeError('worker interrupted'))
+            else:future.set_result(case(item))
+            return future
+        def shutdown(self,**kwargs):assert kwargs==dict(wait=True,cancel_futures=True)
+    monkeypatch.setattr(runner,'ProcessPoolExecutor',Pool)
+    args=SimpleNamespace(dataset='scale1000',layouts=None,weights=None,variant='full_gnn',seed=20261110,
+                         depths=None,label_workers=56)
+    with pytest.raises(RuntimeError,match='incomplete'):runner.depth_validation(args)
+    summaries=runner.depth_validation(args)
+    saved=path.read_bytes()
+    runner.depth_validation(args)
+    assert path.read_bytes()==saved and pool_sizes==[2]
+    rows=runner.read_results(path=path)
+    assert len(rows)==2001 and sum(row['status']=='ERROR' for row in rows)==1
+    assert len(runner._completed_depth_results(rows,set(names),20261110))==2000
+    assert all(row['completed_layouts']==500 and row['feasible_rate']==1. for row in summaries)
+    assert saved.count(b'gat_layers,split,layout_id')==1 and b'incomplete' not in saved
+
+
+def test_br_depth_paired_summary_excludes_failures_and_bootstraps_layouts(monkeypatch):
+    runner=_depth_runner(monkeypatch)
+    rows=[_depth_csv_row(2,'a',100.),_depth_csv_row(2,'b',100.),_depth_csv_row(2,'c',100.),
+          _depth_csv_row(2,'d',status='DEADLOCK'),_depth_csv_row(1,'a',90.),
+          _depth_csv_row(1,'b',100.),_depth_csv_row(1,'c',110.),_depth_csv_row(1,'d',1.)]
+    completed=runner._completed_depth_results(rows,set('abcd'),20261110)
+    summaries=runner.summarize_depth_validation(completed,set('abcd'),20261110)
+    a,b=summaries[:2]
+    assert a['feasible']==4 and b['feasible']==3 and b['feasible_rate']==.75
+    assert a['common_feasible_with_gat2']==3 and (a['wins'],a['ties'],a['losses'])==(1,1,1)
+    assert a['median_relative_cmax_change_pct']==0.
+    assert a['median_relative_cmax_change_bootstrap95_pct']==[-10.,10.]
+    assert b['median_relative_cmax_change_bootstrap95_pct']==[0.,0.]
+    assert summaries[2]['median_relative_cmax_change_bootstrap95_pct'] is None
+    assert runner._bootstrap_median_interval([-10.,0.,10.])==[-10.,10.]
+
+
+def test_br_depth_real_windows_workers_run_native_toy_search(monkeypatch,tmp_path):
+    from copy import deepcopy
+    from concurrent.futures import ProcessPoolExecutor
+    import torch
+    runner=_depth_runner(monkeypatch);torch.set_num_threads(1)
+    _,reference=runner.load_model('scale1000','full_gnn')
+    paths={}
+    for depth in (1,2,3,4):
+        # Temporary loading/search fixtures; no new experimental model is trained.
+        checkpoint=deepcopy(reference)
+        checkpoint['gat_layers']=depth
+        if depth!=2:
+            checkpoint['models']['full_gnn']=runner.make_ranker(
+                gat_layers=depth,normalization=runner.FeatureConfig(**reference['normalization'])).state_dict()
+        path=tmp_path/f'gat{depth}.pt';torch.save(checkpoint,path);paths[depth]=str(path)
+    w,_=_br_fixed_fixture()
+    with ProcessPoolExecutor(max_workers=2,initializer=runner._initialize_depth_validation_worker,initargs=(paths,)) as pool:
+        futures=[pool.submit(runner._depth_validation_job,(d,'validation_toy',w.taskset,20261110)) for d in (1,4)]
+        rows=[future.result(timeout=120) for future in futures]
+    assert [row['gat_layers'] for row in rows]==[1,4]
+    assert all(runner._complete_depth_result(row) and row['seed']==20261110 for row in rows)
+    assert all(row['cmax_s']==row['native_cmax_s'] for row in rows)
+
+
+@pytest.mark.parametrize('stage,extra',[('depth-train',['--depths','1','3','4']),('depth-validation',['--workers','56'])])
+def test_br_depth_cli_defaults_and_dispatch(monkeypatch,stage,extra):
+    import sys
+    runner=_depth_runner(monkeypatch);observed=[]
+    monkeypatch.setattr(sys,'argv',['run_gnn_vns_br.py',stage,*extra])
+    monkeypatch.setattr(runner,stage.replace('-','_'),lambda args:observed.append(args))
+    runner.main()
+    args=observed[0]
+    assert args.label_workers==args.train_threads==56 and args.training_seed==20261126
+    assert args.seed==20261110 and args.dataset=='scale1000' and args.epochs==24
+
+
+def test_br_depth_rejects_other_depths_and_non_full_rankers():
+    from mrta_search.gnn_vns_br import BottleneckGAT,make_ranker
+    for depth in (0,5,6,True):
+        with pytest.raises(ValueError):BottleneckGAT(gat_layers=depth)
+    for variant in ('no_edge_gnn','action_mlp'):
+        with pytest.raises(ValueError,match='only support full_gnn'):make_ranker(variant,gat_layers=1)

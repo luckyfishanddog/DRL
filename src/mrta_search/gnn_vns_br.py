@@ -194,17 +194,21 @@ class SparseGATLayer(nn.Module):
 
 
 class BottleneckGAT(nn.Module):
-    """One shared two-layer encoder and one scalar action ranking head."""
+    """A shared 1..4-layer encoder and the unchanged scalar ranking head."""
 
-    def __init__(self, hidden=64, heads=4, *, use_edge_features=True, normalization=FeatureConfig()):
+    def __init__(self, hidden=64, heads=4, *, use_edge_features=True, normalization=FeatureConfig(), gat_layers=2):
         super().__init__()
+        if type(gat_layers) is not int or gat_layers not in (1,2,3,4):
+            raise ValueError('GAT depth must be 1, 2, 3 or 4')
+        self.gat_layers = gat_layers
         self.use_edge_features = use_edge_features
         self.normalization, self.trained = normalization, False
         self.task_projection = nn.Linear(len(NODE_FEATURES), hidden)
         self.robot_projection = nn.Linear(len(ROBOT_FEATURES), hidden)
         self.feedback_embedding = nn.Embedding(2, hidden)
-        self.layer1 = SparseGATLayer(hidden, hidden, heads)
-        self.layer2 = SparseGATLayer(hidden, hidden, heads)
+        # Keep layer1/layer2 names and construction order for old checkpoints.
+        for index in range(1,gat_layers+1):
+            setattr(self,f'layer{index}',SparseGATLayer(hidden,hidden,heads))
         self.scorer = nn.Sequential(
             nn.Linear(4 * hidden + len(ACTION_FEATURES), hidden), nn.ELU(),
             nn.Linear(hidden, 1))
@@ -218,8 +222,10 @@ class BottleneckGAT(nn.Module):
         feedback = torch.zeros_like(x)
         feedback[graph.nodes[:, 1].bool()] = self.feedback_embedding(graph.feedback_valid.long())
         x = x + feedback
-        h = F.elu(self.layer1(F.elu(x), graph.edges, graph.relations, edge_attr))
-        return F.elu(self.layer2(h, graph.edges, graph.relations, edge_attr))
+        h = F.elu(x)
+        for index in range(1,self.gat_layers+1):
+            h = F.elu(getattr(self,f'layer{index}')(h,graph.edges,graph.relations,edge_attr))
+        return h
 
     def score(self, graph, embedding):
         members, groups = graph.action_members
@@ -251,11 +257,13 @@ class ActionMLP(nn.Module):
 MODEL_VARIANTS = ('full_gnn', 'no_edge_gnn', 'action_mlp')
 
 
-def make_ranker(variant='full_gnn', *, normalization=FeatureConfig()):
+def make_ranker(variant='full_gnn', *, normalization=FeatureConfig(), gat_layers=2):
+    if variant != 'full_gnn' and gat_layers != 2:
+        raise ValueError('depth experiments only support full_gnn')
     if variant == 'action_mlp':
         return ActionMLP(normalization=normalization)
     if variant in ('full_gnn', 'no_edge_gnn'):
-        return BottleneckGAT(use_edge_features=variant == 'full_gnn', normalization=normalization)
+        return BottleneckGAT(use_edge_features=variant == 'full_gnn',normalization=normalization,gat_layers=gat_layers)
     raise ValueError(f'unknown ranking model: {variant}')
 
 
@@ -885,7 +893,7 @@ def ranking_pairs(values, rng, limit=256):
 
 
 def train_ranker(examples, *, seed=20261126, epochs=24, learning_rate=3.e-4,
-                 variant='full_gnn', progress=print):
+                 variant='full_gnn', progress=print, gat_layers=2):
     """All examples are TRAIN-derived; hold out complete TRAIN layouts."""
     torch.manual_seed(seed)
     rng = random.Random(seed)
@@ -898,7 +906,7 @@ def train_ranker(examples, *, seed=20261126, epochs=24, learning_rate=3.e-4,
     normalization = examples[0][1].normalization
     if any(graph.normalization != normalization for _, graph, _ in examples):
         raise ValueError('TRAIN graphs must share one fixed normalization')
-    model = make_ranker(variant, normalization=normalization)
+    model = make_ranker(variant,normalization=normalization,gat_layers=gat_layers)
     optimizer = torch.optim.Adam(model.parameters(), lr=learning_rate)
     best_loss, best_state, best_epoch = math.inf, None, 0
     history = []
@@ -930,9 +938,9 @@ def train_ranker(examples, *, seed=20261126, epochs=24, learning_rate=3.e-4,
         record = dict(epoch=epoch, train_loss=float(np.mean(losses)),
                       held_train_loss=criterion, held_train_pair_accuracy=correct / max(1, total),
                       max_gradient_norm=max(gradient_norms))
-        history.append(record); progress('BR_EPOCH', dict(model=variant, **record))
+        history.append(record); progress('BR_EPOCH', dict(model=variant,gat_layers=gat_layers,**record))
     model.load_state_dict(best_state); model.eval(); model.trained = True
-    return model, dict(variant=variant, selected_epoch=best_epoch, history=history,
+    return model, dict(variant=variant,gat_layers=gat_layers,selected_epoch=best_epoch,history=history,
                        epochs=epochs, seed=seed, learning_rate=learning_rate,
                        parameters=sum(p.numel() for p in model.parameters()),
                        train_layouts=sorted(set(layouts) - holdout), held_train_layouts=sorted(holdout),

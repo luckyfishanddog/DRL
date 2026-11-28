@@ -47,6 +47,9 @@ CSV = ROOT / 'results/native_priority/new_dataset_final/gnn_vns_br_atomic_16d.cs
 SCALE_WEIGHTS = ROOT / 'models/gnn_vns_br_atomic_16d_scale3000.pt'
 SCALE_CSV = ROOT / 'results/native_priority/new_dataset_final/gnn_vns_br_atomic_16d_scale3000.csv'
 SCALE_DATA = ROOT / 'data/weld_layout/scale1000'
+DEPTH_CSV = ROOT / 'results/native_priority/gnn_depth_sensitivity_validation.csv'
+DEPTH_FIELDS = ('gat_layers','split','layout_id','seed','status','cmax_s','native_cmax_s','runtime_s',
+                'coordination_calls','rounds','termination_reason','selected_epoch','error')
 OUTPUT_FIELDS = ('trial', *FIELDS)
 SCALE_FIELDS = ('dataset', 'variant', *OUTPUT_FIELDS)
 SECTION = '\n## GNN-VNS-BR 边特征与搜索改进（TRAIN Smoke）\n'
@@ -170,8 +173,8 @@ def check_training_teachers(tasksets=None, original_ids=None):
     return summaries
 
 
-def read_results(dataset='original'):
-    path = SCALE_CSV if dataset == 'scale1000' else CSV
+def read_results(dataset='original', *, path=None):
+    path = path or (SCALE_CSV if dataset == 'scale1000' else CSV)
     if not path.exists():
         return []
     csv.field_size_limit(LIMIT)
@@ -181,8 +184,8 @@ def read_results(dataset='original'):
     return list(csv.DictReader(io.StringIO(text)))
 
 
-def append_result(row, dataset='original'):
-    path = SCALE_CSV if dataset == 'scale1000' else CSV
+def append_result(row, dataset='original', *, path=None, fieldnames=None):
+    path = path or (SCALE_CSV if dataset == 'scale1000' else CSV)
     path.parent.mkdir(parents=True, exist_ok=True)
     saved = path.read_bytes() if path.exists() else b''
     if saved and not saved.endswith(b'\n'):
@@ -191,7 +194,7 @@ def append_result(row, dataset='original'):
         with path.open('r+b') as stream:
             stream.truncate(len(saved))
     buffer = io.StringIO(newline='')
-    writer = csv.DictWriter(buffer, fieldnames=SCALE_FIELDS if dataset == 'scale1000' else OUTPUT_FIELDS)
+    writer = csv.DictWriter(buffer,fieldnames=fieldnames or (SCALE_FIELDS if dataset == 'scale1000' else OUTPUT_FIELDS))
     if not saved:
         writer.writeheader()
     writer.writerow(row)
@@ -451,6 +454,33 @@ def build_supervision(*, seed=20261126, states_per_source=2, settings=BRConfig()
     return examples,stats
 
 
+def _save_training_checkpoint(path, checkpoint, expected, example, *, gat_layers=2, variant='full_gnn'):
+    """Save one completed model, without replacing an existing checkpoint."""
+    if not path.resolve().is_relative_to(ROOT):
+        raise ValueError('model outputs must stay inside DRL')
+    payload = io.BytesIO()
+    torch.save(checkpoint,payload)
+    if payload.tell() >= LIMIT:
+        raise ValueError('model would exceed 100MB')
+    path.parent.mkdir(parents=True,exist_ok=True)
+    with path.open('xb') as stream:
+        stream.write(payload.getvalue())
+    restored,_ = load_model('scale1000' if 'models' in checkpoint else 'original',variant,
+                            path=path,gat_layers=gat_layers)
+    actual = restored.state_dict()
+    if expected.keys() != actual.keys() or any(not torch.equal(expected[k],actual[k]) for k in expected):
+        raise RuntimeError('checkpoint parameters were not restored exactly')
+    name,graph,_ = example
+    with torch.inference_mode():
+        scores = restored(graph)
+    if scores.shape != (len(graph.action_features),) or not torch.isfinite(scores).all():
+        raise RuntimeError('reloaded checkpoint produced invalid TRAIN scores')
+    print('BR_CHECKPOINT_VERIFIED',json_text(dict(path=str(path),bytes=path.stat().st_size,
+          gat_layers=gat_layers,layout_id=name,parameters_restored=True,actions=len(scores),
+          node_features=len(NODE_FEATURES),robot_features=len(ROBOT_FEATURES),
+          edge_features=len(EDGE_FEATURES),action_features=len(ACTION_FEATURES),finite_scores=True)),flush=True)
+
+
 def train(args):
     path = args.weights or (SCALE_WEIGHTS if args.dataset == 'scale1000' else WEIGHTS)
     path = path.resolve()
@@ -504,7 +534,7 @@ def train(args):
                     training_s=sum(record['training_s'] for record in learning.values()),
                     validation_used_for_labels=False, test_used_for_labels=False,
                     shared_supervision=True,label_workers=label_workers,training_threads=training_threads)
-    checkpoint = dict(training=training, settings=asdict(settings), node_features=NODE_FEATURES,
+    checkpoint = dict(training=training,gat_layers=2,settings=asdict(settings),node_features=NODE_FEATURES,
                       robot_features=ROBOT_FEATURES, edge_relations=EDGE_RELATIONS,
                       normalization=asdict(normalization),
                       edge_features=EDGE_FEATURES, action_features=ACTION_FEATURES)
@@ -514,30 +544,102 @@ def train(args):
         checkpoint['model'] = models[args.variant]
         checkpoint['variant'] = args.variant
         training['learning'] = learning[args.variant]
-    # The one approved weight file contains the model and its actual training
-    # record, with no optimizer, duplicate snapshots or sample sidecars.
-    payload = io.BytesIO()
-    torch.save(checkpoint, payload)
-    if payload.tell() >= LIMIT:
-        raise ValueError('model would exceed 100MB')
-    with path.open('xb') as stream:
-        stream.write(payload.getvalue())
+    _save_training_checkpoint(path,checkpoint,models[args.variant],examples[0],variant=args.variant)
     print('BR_TRAINED', json_text({k: v for k, v in training.items() if k != 'learning'}), flush=True)
-    # Reuse an already generated TRAIN graph; this does not schedule or search.
-    restored, saved = load_model(args.dataset, args.variant, path=path)
-    expected = models[args.variant]
-    actual = restored.state_dict()
-    if expected.keys() != actual.keys() or any(not torch.equal(expected[k], actual[k]) for k in expected):
-        raise RuntimeError('checkpoint parameters were not restored exactly')
-    name, graph, _ = examples[0]
-    with torch.inference_mode():
-        scores = restored(graph)
-    if scores.shape != (len(graph.action_features),) or not torch.isfinite(scores).all():
-        raise RuntimeError('reloaded checkpoint produced invalid TRAIN scores')
-    print('BR_CHECKPOINT_VERIFIED', json_text(dict(path=str(path), bytes=path.stat().st_size,
-        layout_id=name, node_features=len(NODE_FEATURES), robot_features=len(ROBOT_FEATURES),
-        edge_features=len(EDGE_FEATURES), action_features=len(ACTION_FEATURES),
-        parameters_restored=True, actions=len(scores), finite_scores=True)), flush=True)
+
+
+def depth_weights(depth):
+    if depth not in (1,2,3,4):
+        raise ValueError('GAT depth must be 1, 2, 3 or 4')
+    return SCALE_WEIGHTS if depth == 2 else SCALE_WEIGHTS.with_name(f'{SCALE_WEIGHTS.stem}_gat{depth}.pt')
+
+
+def _depth_recipe(checkpoint, reference):
+    """Check the training settings that must stay equal in this experiment."""
+    for key in ('normalization','settings'):
+        if checkpoint[key] != reference[key]:
+            raise ValueError(f'depth model differs from GAT-2: {key}')
+    for key in ('seed','epochs'):
+        if checkpoint['training'][key] != reference['training'][key]:
+            raise ValueError(f'depth model differs from GAT-2: {key}')
+    current = checkpoint['learning']['full_gnn']
+    original = reference['learning']['full_gnn']
+    for key in ('train_layouts','held_train_layouts','learning_rate'):
+        if current[key] != original[key]:
+            raise ValueError(f'depth model differs from GAT-2: {key}')
+
+
+def _depth_model_summary(checkpoint):
+    learning = checkpoint['learning']['full_gnn']
+    selected = next(row for row in learning['history'] if row['epoch'] == learning['selected_epoch'])
+    return dict(gat_layers=checkpoint.get('gat_layers',2),selected_epoch=learning['selected_epoch'],
+                train_loss=selected['train_loss'],held_train_loss=selected['held_train_loss'],
+                held_train_pair_accuracy=selected['held_train_pair_accuracy'],parameters=learning['parameters'],
+                training_s=checkpoint['training']['training_s'])
+
+
+def depth_train(args):
+    if args.dataset != 'scale1000' or args.layouts is not None or args.weights is not None or args.variant != 'full_gnn':
+        raise ValueError('depth-train uses all scale1000 TRAIN layouts and the fixed full_gnn checkpoint paths')
+    depths = tuple(args.depths if args.depths is not None else (1,3,4))
+    if not depths or len(depths) != len(set(depths)) or not set(depths) <= {1,3,4}:
+        raise ValueError('depth-train only trains distinct depths from 1, 3, 4; GAT-2 is reused')
+    if args.label_workers < 1 or args.train_threads < 1 or (sys.platform == 'win32' and args.label_workers > 61):
+        raise ValueError('positive threads and 1..61 Windows label workers are required')
+    _,reference = load_model('scale1000','full_gnn',path=depth_weights(2),gat_layers=2)
+    if (args.epochs != 24 or args.training_seed != 20261126
+            or reference['training']['epochs'] != args.epochs or reference['training']['seed'] != args.training_seed
+            or reference['settings'] != asdict(BRConfig())):
+        raise ValueError('depth training must retain the existing GAT-2 settings, 24 epochs and seed 20261126')
+    print('BR_DEPTH_MODEL_REUSED',json_text(_depth_model_summary(reference)),flush=True)
+    pending = []
+    for depth in depths:
+        path = depth_weights(depth)
+        if path.exists():
+            _,checkpoint = load_model('scale1000','full_gnn',path=path,gat_layers=depth)
+            _depth_recipe(checkpoint,reference)
+            print('BR_DEPTH_MODEL_REUSED',json_text(_depth_model_summary(checkpoint)),flush=True)
+        else:
+            pending.append(depth)
+    if not pending:
+        return
+    started = time.perf_counter()
+    tasksets,originals = scale3000_tasksets()
+    coverage = check_training_teachers(tasksets,originals)
+    normalization = FeatureConfig(**reference['normalization'])
+    examples,data = build_supervision(seed=args.training_seed,dataset='scale1000',normalization=normalization,
+                                      tasksets=tasksets,label_workers=args.label_workers,settings=BRConfig())
+    if {name for name,_,_ in examples} != {name for name,_ in tasksets}:
+        raise ValueError('some TRAIN layouts produced no informative Pairwise examples')
+    # Use the same deterministic recipe and compare its saved, ordinary counts.
+    for key in ('layouts','states','pairs','candidate_labels','state_sources','teacher_solutions_by_method',
+                'candidate_parameters','label_seed_rule','label_training_seed'):
+        if data.get(key) != reference['training']['data'].get(key):
+            raise ValueError(f'shared supervision differs from the existing GAT-2 record: {key}')
+    data['teacher_coverage'] = coverage
+    print('BR_DEPTH_SHARED_LABELS',json_text(dict(depths=pending,states=data['states'],pairs=data['pairs'],
+          label_workers=args.label_workers,training_threads=args.train_threads)),flush=True)
+    preparation_s = time.perf_counter()-started
+    with _torch_threads(args.train_threads):
+        for depth in pending:
+            tick = time.perf_counter()
+            print('BR_DEPTH_TRAINING_START',depth,'threads',torch.get_num_threads(),flush=True)
+            model,learning = train_ranker(examples,seed=args.training_seed,epochs=args.epochs,
+                                          variant='full_gnn',gat_layers=depth)
+            learning['training_s'] = time.perf_counter()-tick
+            training = dict(data=data,seed=args.training_seed,epochs=args.epochs,training_s=learning['training_s'],
+                            total_offline_s=preparation_s+learning['training_s'],shared_supervision=True,
+                            shared_supervision_depths=list(depths),label_workers=args.label_workers,
+                            training_threads=args.train_threads,validation_used_for_labels=False,test_used_for_labels=False)
+            checkpoint = dict(gat_layers=depth,training=training,settings=asdict(BRConfig()),
+                node_features=NODE_FEATURES,robot_features=ROBOT_FEATURES,edge_relations=EDGE_RELATIONS,
+                edge_features=EDGE_FEATURES,action_features=ACTION_FEATURES,normalization=asdict(normalization),
+                models={'full_gnn':model.state_dict()},learning={'full_gnn':learning})
+            _depth_recipe(checkpoint,reference)
+            _save_training_checkpoint(depth_weights(depth),checkpoint,model.state_dict(),examples[0],gat_layers=depth)
+            print('BR_DEPTH_MODEL_TRAINED',json_text(_depth_model_summary(checkpoint)),flush=True)
+    print('BR_DEPTH_TRAINING_DONE',json_text(dict(trained_depths=pending,
+          elapsed_s=time.perf_counter()-started)),flush=True)
 
 
 def check_model_features(checkpoint):
@@ -553,7 +655,7 @@ def check_model_features(checkpoint):
     FeatureConfig(**checkpoint['normalization'])
 
 
-def load_model(dataset='original', variant='full_gnn', *, checkpoint=None, path=None):
+def load_model(dataset='original', variant='full_gnn', *, checkpoint=None, path=None, gat_layers=None):
     if checkpoint is None:
         checkpoint = torch.load(path or (SCALE_WEIGHTS if dataset == 'scale1000' else WEIGHTS),
                                  map_location='cpu', weights_only=False)
@@ -565,7 +667,10 @@ def load_model(dataset='original', variant='full_gnn', *, checkpoint=None, path=
                 else training.get('learning', {}))
     if training.get('epochs', 0) < 1 or learning.get('selected_epoch', 0) < 1:
         raise ValueError('checkpoint has no completed training record')
-    model = make_ranker(variant, normalization=FeatureConfig(**checkpoint['normalization']))
+    depth = checkpoint.get('gat_layers',2)
+    if gat_layers is not None and depth != gat_layers:
+        raise ValueError(f'checkpoint depth {depth} differs from requested GAT-{gat_layers}')
+    model = make_ranker(variant,normalization=FeatureConfig(**checkpoint['normalization']),gat_layers=depth)
     model.load_state_dict(checkpoint['models'][variant] if dataset == 'scale1000' else checkpoint['model'])
     model.eval(); model.trained = True
     return model, checkpoint
@@ -613,6 +718,213 @@ def run_one(split, name, taskset, seed, *, trial='main', time_limit=None, model=
 
 
 
+
+
+def depth_validation_tasksets():
+    """This experiment reads exactly the independent 500-layout file."""
+    tasksets = list(iter_tasksets('validation','scale1000'))
+    if len(tasksets) != 500 or len({name for name,_ in tasksets}) != 500:
+        raise ValueError('depth-validation requires 500 distinct scale1000 VALIDATION layouts')
+    return tasksets
+
+
+def _load_depth_validation_models(paths=None):
+    paths = paths or {depth:depth_weights(depth) for depth in (1,2,3,4)}
+    models = {depth:load_model('scale1000','full_gnn',path=paths[depth],gat_layers=depth)
+              for depth in (1,2,3,4)}
+    reference = models[2][1]
+    if reference['settings'] != asdict(BRConfig()):
+        raise ValueError('depth-validation requires the current BRConfig')
+    for _,checkpoint in models.values():
+        _depth_recipe(checkpoint,reference)
+    return models
+
+
+_DEPTH_VALIDATION_MODELS = {}
+
+
+def _initialize_depth_validation_worker(paths):
+    global _DEPTH_VALIDATION_MODELS
+    _initialize_label_worker()
+    _DEPTH_VALIDATION_MODELS = _load_depth_validation_models(paths)
+
+
+def _depth_error_result(item, error, *, runtime_s=0., selected_epoch=0):
+    depth,name,_,seed = item
+    return dict(gat_layers=depth,split='validation',layout_id=name,seed=seed,status='ERROR',
+                cmax_s=None,native_cmax_s=None,runtime_s=runtime_s,coordination_calls=0,rounds=0,
+                termination_reason='ERROR',selected_epoch=selected_epoch,error=repr(error)[:2000])
+
+
+def _depth_validation_case(item, model, checkpoint):
+    depth,name,taskset,seed = item
+    started = time.perf_counter()
+    selected = checkpoint['learning']['full_gnn']['selected_epoch']
+    try:
+        row = run_one('validation',name,taskset,seed,trial='gat_depth_validation',
+                      model=model,checkpoint=checkpoint,dataset='scale1000',source='scale1000',variant='full_gnn')
+        # Never fall back to a historical or substitute Cmax field.
+        value = row['native_cmax_s'] if row['status'] == 'FEASIBLE' else None
+        if row['status'] == 'FEASIBLE' and (value is None or not math.isfinite(float(value)) or float(value) <= 0.):
+            raise ValueError('FEASIBLE native result has no finite positive native_cmax_s')
+        return dict(gat_layers=depth,split='validation',layout_id=name,seed=seed,status=row['status'],
+                    cmax_s=value,native_cmax_s=value,runtime_s=row['runtime_s'],
+                    coordination_calls=row['coordination_calls'],rounds=row['iterations'],
+                    termination_reason=row['termination_reason'],selected_epoch=selected,error='')
+    except Exception as error:
+        return _depth_error_result(item,error,runtime_s=time.perf_counter()-started,selected_epoch=selected)
+
+
+def _depth_validation_job(item):
+    return _depth_validation_case(item,*_DEPTH_VALIDATION_MODELS[item[0]])
+
+
+def _depth_result_key(row):
+    return int(row['gat_layers']),row['layout_id'],int(row['seed'])
+
+
+def _complete_depth_result(row):
+    try:
+        depth,name,_ = _depth_result_key(row)
+        if depth not in (1,2,3,4) or not name or row['split'] != 'validation':
+            return False
+        if row['status'] not in {status.value for status in ScheduleStatus}:
+            return False
+        if not row['termination_reason'] or row['termination_reason'] == 'ERROR' or int(row['selected_epoch']) < 1:
+            return False
+        if (not math.isfinite(float(row['runtime_s'])) or float(row['runtime_s']) < 0
+                or int(row['coordination_calls']) < 1 or int(row['rounds']) < 0):
+            return False
+        if row['status'] == 'FEASIBLE':
+            value = float(row['native_cmax_s'])
+            return math.isfinite(value) and value > 0 and float(row['cmax_s']) == value
+        return row['native_cmax_s'] in (None,'') and row['cmax_s'] in (None,'')
+    except (ValueError,TypeError,KeyError):
+        return False
+
+
+def _completed_depth_results(rows, names, seed):
+    completed = {}
+    for row in rows:
+        if not _complete_depth_result(row):
+            continue
+        key = _depth_result_key(row)
+        if key[1] not in names or key[2] != seed:
+            continue
+        if key in completed:
+            raise ValueError(f'duplicate completed depth/layout/seed: {key}')
+        completed[key] = row
+    return completed
+
+
+def _bootstrap_median_interval(values, *, samples=10000, seed=20261126):
+    if len(values) == 0:
+        return None
+    values = np.asarray(values,dtype=float)
+    rng = np.random.default_rng(seed)
+    estimates = []
+    for start in range(0,samples,256):
+        indices = rng.integers(0,len(values),size=(min(256,samples-start),len(values)))
+        estimates.extend(np.median(values[indices],axis=1).tolist())
+    return np.percentile(estimates,[2.5,97.5]).tolist()
+
+
+def summarize_depth_validation(completed, names, seed):
+    summaries = []
+    base = {name:row for (depth,name,s),row in completed.items()
+            if depth == 2 and s == seed and row['status'] == 'FEASIBLE'}
+    for depth in (1,2,3,4):
+        rows = [row for (d,name,s),row in completed.items() if d == depth and s == seed and name in names]
+        feasible = {row['layout_id']:row for row in rows if row['status'] == 'FEASIBLE'}
+        costs = [float(row['native_cmax_s']) for row in feasible.values()]
+        times = [float(row['runtime_s']) for row in rows]
+        differences,changes = [],[]
+        for name in sorted(base.keys() & feasible.keys()):
+            reference = float(base[name]['native_cmax_s'])
+            difference = float(feasible[name]['native_cmax_s'])-reference
+            differences.append(difference)
+            changes.append(100.*difference/reference)
+        summary = dict(gat_layers=depth,target_layouts=len(names),completed_layouts=len(rows),
+            complete=len(rows)==len(names),feasible=len(feasible),feasible_rate=len(feasible)/len(rows) if rows else None,
+            cmax_mean_s=mean(costs) if costs else None,cmax_median_s=median(costs) if costs else None,
+            runtime_mean_s=mean(times) if times else None,runtime_median_s=median(times) if times else None,
+            common_feasible_with_gat2=len(changes),wins=sum(x < -1.e-6 for x in differences),
+            ties=sum(abs(x) <= 1.e-6 for x in differences),losses=sum(x > 1.e-6 for x in differences),
+            median_relative_cmax_change_pct=median(changes) if changes else None,
+            median_relative_cmax_change_bootstrap95_pct=_bootstrap_median_interval(changes),
+            bootstrap_samples=10000,bootstrap_seed=20261126,tie_tolerance_s=1.e-6)
+        summaries.append(summary)
+        print('BR_DEPTH_VALIDATION_SUMMARY',json_text(summary),flush=True)
+    return summaries
+
+
+def depth_validation(args):
+    if (args.dataset != 'scale1000' or args.layouts is not None or args.weights is not None
+            or args.variant != 'full_gnn' or args.seed != 20261110
+            or (args.depths is not None and (len(args.depths) != 4 or set(args.depths) != {1,2,3,4}))):
+        raise ValueError('depth-validation uses all four depths, 500 scale1000 VALIDATION layouts and seed 20261110')
+    if args.label_workers < 1 or (sys.platform == 'win32' and args.label_workers > 61):
+        raise ValueError('depth-validation workers must be positive and at most 61 on Windows')
+    tasksets = depth_validation_tasksets()
+    names = {name for name,_ in tasksets}
+    models = _load_depth_validation_models()
+    rows = read_results(path=DEPTH_CSV)
+    completed = _completed_depth_results(rows,names,args.seed)
+    pending = [(depth,name,taskset,args.seed) for name,taskset in tasksets for depth in (1,2,3,4)
+               if (depth,name,args.seed) not in completed]
+    workers = min(args.label_workers,len(pending)) if pending else 0
+    print('BR_DEPTH_VALIDATION_START',json_text(dict(target_cases=4*len(names),completed=len(completed),
+          pending=len(pending),workers=workers,threads_per_worker=1,seed=args.seed)),flush=True)
+    def save(item,row):
+        if _depth_result_key(row) != (item[0],item[1],item[3]):
+            raise RuntimeError('depth worker returned a different depth/layout/seed')
+        append_result(row,path=DEPTH_CSV,fieldnames=DEPTH_FIELDS)
+        if _complete_depth_result(row):
+            completed[_depth_result_key(row)] = row
+        print('BR_DEPTH_VALIDATION_PROGRESS',json_text(dict(gat_layers=item[0],layout_id=item[1],
+              status=row['status'],completed=len(completed),target_cases=4*len(names))),flush=True)
+    if workers == 1:
+        previous_numba = get_num_threads()
+        set_num_threads(1)
+        try:
+            with _torch_threads(1):
+                for item in pending:
+                    save(item,_depth_validation_case(item,*models[item[0]]))
+        finally:
+            set_num_threads(previous_numba)
+    elif workers:
+        paths = {depth:str(depth_weights(depth)) for depth in (1,2,3,4)}
+        pool = ProcessPoolExecutor(max_workers=workers,initializer=_initialize_depth_validation_worker,initargs=(paths,))
+        active,remaining = {},iter(pending)
+        try:
+            for _ in range(min(len(pending),2*workers)):
+                item = next(remaining)
+                active[pool.submit(_depth_validation_job,item)] = item
+            while active:
+                done,_ = wait(active,timeout=10.,return_when=FIRST_COMPLETED)
+                if not done:
+                    print('BR_DEPTH_VALIDATION_WAIT',json_text(dict(completed=len(completed),
+                          target_cases=4*len(names),in_flight=len(active))),flush=True)
+                for future in done:
+                    item = active.pop(future)
+                    try:
+                        row = future.result()
+                    except Exception as error:
+                        row = _depth_error_result(item,error,
+                            selected_epoch=models[item[0]][1]['learning']['full_gnn']['selected_epoch'])
+                    save(item,row)
+                    item = next(remaining,None)
+                    if item is not None:
+                        active[pool.submit(_depth_validation_job,item)] = item
+        finally:
+            for future in active:
+                future.cancel()
+            pool.shutdown(wait=True,cancel_futures=True)
+    summaries = summarize_depth_validation(completed,names,args.seed)
+    if len(completed) != 4*len(names):
+        raise RuntimeError('depth-validation incomplete; completed CSV rows are kept; rerun to retry missing/error cases')
+    print('BR_DEPTH_VALIDATION_DONE',json_text(dict(cases=len(completed),path=str(DEPTH_CSV))),flush=True)
+    return summaries
 
 
 def summarize_group(rows, *, source, split, variant):
@@ -794,13 +1106,15 @@ def prepare(args):
 
 def main():
     parser = argparse.ArgumentParser(__doc__)
-    parser.add_argument('stage', choices=('prepare', 'train', 'teacher-check', 'validation', 'test', 'summary', 'smoke'))
+    parser.add_argument('stage', choices=('prepare','train','teacher-check','depth-train','depth-validation',
+                                        'validation','test','summary','smoke'))
     parser.add_argument('--dataset', choices=('original', 'scale1000'), default='scale1000')
     parser.add_argument('--training-seed', type=int, default=20261126)
     parser.add_argument('--epochs', type=int, default=24)
     parser.add_argument('--label-workers','--workers',dest='label_workers',type=int,default=56,
-                        help='parallel TRAIN label processes; each uses one thread (Windows: 1..61)')
+                        help='TRAIN label or depth-validation processes, one thread each (Windows: 1..61)')
     parser.add_argument('--train-threads',type=int,default=56,help='CPU threads for the single GNN optimizer process')
+    parser.add_argument('--depths',nargs='+',type=int,choices=(1,2,3,4),help='depth-train: 1 3 4; depth-validation: all four')
     parser.add_argument('--variant', choices=MODEL_VARIANTS, default='full_gnn')
     parser.add_argument('--weights', type=Path, help='new atomic-model checkpoint; historical weights are incompatible')
     parser.add_argument('--layouts', nargs='+', help='distinct TRAIN layout IDs; omitted means all TRAIN for training')
@@ -816,6 +1130,10 @@ def main():
         check_training_teachers()
     elif args.stage == 'train':
         train(args)
+    elif args.stage == 'depth-train':
+        depth_train(args)
+    elif args.stage == 'depth-validation':
+        depth_validation(args)
     elif args.stage in ('validation', 'test'):
         if args.dataset != 'scale1000':
             raise ValueError('formal stages use the new scale1000 checkpoint; old experiments are preserved')
@@ -854,5 +1172,5 @@ if __name__ == '__main__':
     try:
         main()
     except KeyboardInterrupt:
-        print('BR_TRAIN_INTERRUPTED: in-memory progress was discarded; saved teachers/checkpoints are kept.',flush=True)
+        print('BR_INTERRUPTED: in-memory progress was discarded; saved teachers/checkpoints/results are kept.',flush=True)
         raise SystemExit(130)

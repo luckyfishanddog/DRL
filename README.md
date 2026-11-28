@@ -164,3 +164,40 @@ TRAIN 数据与必要历史结果原已齐全，继续复用现有 52 个 WAG、
 HPC 总离线耗时 5493.740272 秒（约 91.56 分钟），其中模型训练 5177.084110 秒（约 86.28 分钟），使用 56 个标签进程、模型训练 56 线程。样本和优化器未另存文件，训练信息已包含在同一模型中。
 
 模型已通过本项目默认 `load_model('scale1000', 'full_gnn')` 读取，参数全部有限；教师由现有 `teacher-check --dataset scale1000` 入口检查覆盖、预算及路线结构，不重新运行 WAG/HGA 或全量训练。
+
+## GAT 深度敏感性与独立 VALIDATION
+
+`BottleneckGAT` 支持 1/2/3/4 层，逐层 64 维、4 heads，保留原有 `layer1`/`layer2` 参数名、投影、反馈嵌入、边处理和评分头。旧 checkpoint 缺少 `gat_layers` 时按 2 层加载。其他控制模型不参与层数扩展。
+
+`depth-train --dataset scale1000 --depths 1 3 4 --epochs 24 --training-seed 20261126 --label-workers 56 --train-threads 56` 使用现有 3000 TRAIN 和教师，一次生成内存标签，依次训练三个新深度；保持现有 2400/600 排样划分和全部训练/候选设置，并核对两层记录中的监督生成设置和普通统计。
+已有两层模型直接复用。新模型分别保存为 `models/gnn_vns_br_atomic_16d_scale3000_gat1.pt`、`..._gat3.pt`、`..._gat4.pt`；各自按内部留出损失选择最佳轮次。可加载且设置一致的已完成模型跳过，其他历史权重不覆盖。
+
+`depth-validation --dataset scale1000 --workers 56 --seed 20261110` 只读取 `data/weld_layout/scale1000/validation.jsonl` 的 500 个独立排样，四深度共 2000 个组合，以相同 seed 调用现有 `run_one()` 和原生 GNN-VNS-BR。56 个进程每个 1 计算线程，不读取 TEST，不调用旧准入判断。
+唯一结果为 `results/native_priority/gnn_depth_sensitivity_validation.csv`，父进程逐组合追加，按“深度/排样/seed”恢复；错误可重试，完整结果跳过。不可行 Cmax 留空，不保存重复方案。
+控制台输出各深度可行率、可行 Cmax 和运行耗时均值/中位数；相对两层只比较共同可行排样，报告胜平负、相对变化中位数及按排样重采样 10000 次的 95% Bootstrap 中位数区间。负相对变化表示改善，平局容差为 1e-6 秒。
+
+HPC 直接使用已有 `commands/04_train_gnn_16d.cmd depth-train ...` 和 `depth-validation ...`，完整两步命令、增量迁移清单及恢复说明见同级迁移包的 `README_HPC_CMD.md`。本次只扩入一份 500 排样验证 JSONL；不重复复制 TRAIN、教师、依赖和已有模型。
+
+## 深度模型与独立验证结果回迁（2026-11-28）
+
+HPC 完成后的 3 个新深度模型和 1 个验证 CSV 已复制到本项目现有分类目录，迁移包源文件保留，原两层模型继续复用。
+
+|分类|本项目内文件|字节数|
+|---|---|---:|
+|GAT-1 模型|models/gnn_vns_br_atomic_16d_scale3000_gat1.pt|260214|
+|GAT-3 模型|models/gnn_vns_br_atomic_16d_scale3000_gat3.pt|298770|
+|GAT-4 模型|models/gnn_vns_br_atomic_16d_scale3000_gat4.pt|318016|
+|独立验证结果|results/native_priority/gnn_depth_sensitivity_validation.csv|246815|
+
+本次 4 个文件总计 1123815 字节，均小于 100000000 字节，无需压缩；复制后逐字节核对与源文件一致。三个新模型均完成 24 轮，最佳轮次分别为 GAT-1 第 21 轮、GAT-3 第 24 轮、GAT-4 第 23 轮；加载正常、参数全部有限，训练划分、归一化及监督生成记录与两层模型一致。
+
+验证结果恰有 2000 条完整且唯一的“深度/排样/seed”记录，四种深度各覆盖 500 个独立 VALIDATION 排样，seed 统一为 20261110。无缺失、重复完成键或 ERROR 记录；其中 1453 条 FEASIBLE、547 条 DEADLOCK，失败结果和空 Cmax 均原样保留。
+
+|GAT 层数|可行数/500|可行率|死锁数|可行原生 Cmax 均值（秒）|可行原生 Cmax 中位数（秒）|运行时间中位数（秒）|
+|---:|---:|---:|---:|---:|---:|---:|
+|1|362|72.4%|138|5804.630769|5744.576485|3.771829|
+|2|364|72.8%|136|5782.057072|5754.296128|3.665526|
+|3|361|72.2%|139|5777.210251|5758.589337|3.907758|
+|4|366|73.2%|134|5776.650396|5760.567767|3.789940|
+
+上表的 Cmax 仅统计各深度自身可行的排样，深度之间的比较应使用共同可行排样的配对统计。完整配对结果、胜平负及 Bootstrap 区间可由现有 `depth-validation` 入口重新输出；已在本地确认 completed=2000、pending=0、workers=0，仅汇总读取，未新增搜索，CSV 内容保持不变。
