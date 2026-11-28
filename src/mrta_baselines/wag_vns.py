@@ -471,6 +471,92 @@ def _numeric_conflict(a, b, ra, rb, dx, dy, eps):
     return near_lo <= near_hi
 
 
+# Optional observations only. Rows: header, upper initial/forward/reverse,
+# lower initial/forward/reverse, first cross-rail failure. No timeline replay.
+NATIVE_DIAGNOSTIC_FIELDS = (
+    'outcome','stage','same_rail_order','tcp','blocked_robot','blocker_robot',
+    'blocked_operation_kind','blocker_operation_kind','blocked_node','blocker_node',
+    'conflict_start','conflict_end','wait_start','wait_end','tcp_start','tcp_end',
+    'tcp_witness_time','tcp_blocked_x','tcp_blocked_y','tcp_blocker_x','tcp_blocker_y',
+    'order_witness_time','order_blocked_x','order_blocked_y','order_blocker_x','order_blocker_y',
+    'current_operation_kind','current_node','delay_same_rail_order','delay_tcp','projection_delay_count','reserved')
+
+
+@njit
+def _native_conflict_details(a, b, ra, rb, dx, dy, eps):
+    """Observe both original predicates, including TCP after an order failure."""
+    lo,hi = max(a[5],b[5]),min(a[6],b[6])
+    order,tcp = False,False
+    near_lo,near_hi,order_time = lo,hi,np.nan
+    if hi < lo:
+        return order,tcp,lo,hi,near_lo,near_hi,order_time
+    for axis in range(2):
+        va = (a[axis+3]-a[axis+1])/a[0] if a[0] else 0.
+        vb = (b[axis+3]-b[axis+1])/b[0] if b[0] else 0.
+        slope = va-vb
+        intercept = a[axis+1]-va*a[5]-b[axis+1]+vb*b[5]
+        if axis == 0 and ra//2 == rb//2:
+            sign = 1. if ra%2 == 0 else -1.
+            at_lo,at_hi = sign*(slope*lo+intercept),sign*(slope*hi+intercept)
+            order = max(at_lo,at_hi)+dx > eps
+            if order:
+                order_time = lo if at_lo >= at_hi else hi
+        limit = (dx if axis == 0 else dy)+eps
+        if abs(slope) <= 1.e-15:
+            if abs(intercept) > limit:
+                near_hi = -np.inf
+        else:
+            t0,t1 = (-limit-intercept)/slope,(limit-intercept)/slope
+            near_lo,near_hi = max(near_lo,min(t0,t1)),min(near_hi,max(t0,t1))
+    tcp = near_lo <= near_hi
+    return order,tcp,lo,hi,near_lo,near_hi,order_time
+
+
+@njit
+def _native_diagnostic_record(row, a, b, ra, rb, dx, dy, eps, stage, current_kind, current_node):
+    order,tcp,lo,hi,tcp_lo,tcp_hi,order_time = _native_conflict_details(a,b,ra,rb,dx,dy,eps)
+    row[0],row[1],row[2],row[3] = -1.,float(stage),1. if order else 0.,1. if tcp else 0.
+    row[4],row[5],row[6],row[7] = float(ra),float(rb),a[8],b[8]
+    row[8],row[9],row[10],row[11] = a[7],b[7],lo,hi
+    if a[8] == 4.:
+        row[12],row[13] = a[5],a[6]
+    elif b[8] == 4.:
+        row[12],row[13] = b[5],b[6]
+    row[26],row[27] = current_kind,current_node
+    if tcp:
+        row[14],row[15] = tcp_lo,tcp_hi
+        t = (tcp_lo+tcp_hi)/2.
+        row[16] = t
+        for axis in range(2):
+            va = (a[axis+3]-a[axis+1])/a[0] if a[0] else 0.
+            vb = (b[axis+3]-b[axis+1])/b[0] if b[0] else 0.
+            row[17+axis] = a[axis+1]+va*(t-a[5])
+            row[19+axis] = b[axis+1]+vb*(t-b[5])
+    if order:
+        row[21] = order_time
+        for axis in range(2):
+            va = (a[axis+3]-a[axis+1])/a[0] if a[0] else 0.
+            vb = (b[axis+3]-b[axis+1])/b[0] if b[0] else 0.
+            row[22+axis] = a[axis+1]+va*(order_time-a[5])
+            row[24+axis] = b[axis+1]+vb*(order_time-b[5])
+
+
+@njit
+def _native_diagnostic_initial(row, a, b, ra, rb, na, nb, dx, dy, eps, stage):
+    first,second = np.zeros(9),np.zeros(9)
+    first[1],first[2],first[3],first[4],first[7],first[8] = a[0],a[1],a[0],a[1],float(na),1.
+    second[1],second[2],second[3],second[4],second[7],second[8] = b[0],b[1],b[0],b[1],float(nb),1.
+    _native_diagnostic_record(row,first,second,ra,rb,dx,dy,eps,stage,1.,float(na))
+
+
+@njit
+def _native_diagnostic_failure(diagnostic, pair, stage, event):
+    if pair >= 0:
+        diagnostic[0,pair] = -1.
+    if diagnostic[0,2] == 0.:
+        diagnostic[0,2],diagnostic[0,3] = float(stage),float(event)
+
+
 @njit
 def _numeric_forbidden(a, b, ra, rb, ready, dx, dy, eps, order):
     constraints = np.empty((10, 3))
@@ -686,18 +772,22 @@ def _follow_reusable_prefix(fixed, following, old_fixed, old_following, old_outp
 
 @njit
 def _numeric_follow(fixed, following, rf, rr, dx, dy, eps, spatial_skip=False, time_window=False,
-                    cmax_limit=np.inf, lazy_projection=False, reuse=None, failure=None, early_reject=False):
+                    cmax_limit=np.inf, lazy_projection=False, reuse=None, failure=None, early_reject=False,
+                    diagnostic=None):
     output = np.empty((2 * len(following), 9))
     relevant = np.empty(len(fixed) if spatial_skip else 0, np.int64)
     intervals = np.empty((2 * len(fixed), 2))
     pending = np.empty((2 * len(fixed) if lazy_projection else 0, 2), np.int64)
     constraints = np.empty((10, 3))
+    interval_others = np.empty(2*len(fixed) if diagnostic is not None else 0,np.int64)
     candidate, wait = np.empty(9), np.empty(9)
     guard = 1.e-8 * max(1., abs(cmax_limit)) if math.isfinite(cmax_limit) else 0.
     count, ready, total_wait = 0, 0., 0.
     first, past = 0, 0
     if failure is not None:
         failure[0], failure[1] = -2., np.nan  # unknown or a Cmax-only cutoff
+    if diagnostic is not None:
+        diagnostic[0],diagnostic[1] = -1.,8.  # attempted; default is a Cmax-only cutoff
     if reuse is not None:
         old_fixed, old_following, old_output = reuse
         count, first, ready, total_wait = _follow_reusable_prefix(
@@ -705,6 +795,8 @@ def _numeric_follow(fixed, following, rf, rr, dx, dy, eps, spatial_skip=False, t
         output[:count] = old_output[:count]
     for op_index in range(first, len(following)):
         op = following[op_index]
+        if diagnostic is not None:
+            diagnostic[28],diagnostic[29],diagnostic[30] = 0.,0.,0.
         # Positive remaining durations give a lower bound after every committed
         # prefix. A finite limit is used only to reject non-improving VND moves;
         # the ordinary native scorer still constructs its complete timeline.
@@ -772,6 +864,8 @@ def _numeric_follow(fixed, following, rf, rr, dx, dy, eps, spatial_skip=False, t
                         continue
                     lo, hi = _numeric_forbidden_buffer(op, other, rr, rf, ready, dx, dy, eps, order, constraints, early_reject)
                     if lo <= hi:
+                        if diagnostic is not None:
+                            interval_others[n] = other_index
                         intervals[n] = (lo, hi)
                         n += 1
                         # Adding forbidden intervals can only delay this start.
@@ -784,6 +878,8 @@ def _numeric_follow(fixed, following, rf, rr, dx, dy, eps, spatial_skip=False, t
                                 wait[:] = op
                                 wait[0], wait[3], wait[4], wait[5], wait[6], wait[8] = hi - ready, op[1], op[2], ready, hi, 4.
                                 if _numeric_conflict(wait, other, rr, rf, dx, dy, eps):
+                                    if diagnostic is not None:
+                                        _native_diagnostic_record(diagnostic,wait,other,rr,rf,dx,dy,eps,3,op[8],op[7])
                                     if failure is not None:
                                         failure[0], failure[1] = float(op_index), max(hi + op[0], other[6])
                                     return output[:0], np.inf
@@ -797,6 +893,8 @@ def _numeric_follow(fixed, following, rf, rr, dx, dy, eps, spatial_skip=False, t
                     lo, hi = _numeric_forbidden_buffer(op, other, rr, rf, ready, dx, dy, eps, order, constraints, early_reject)
                     pending[j, 0] = -1
                     if lo <= hi:
+                        if diagnostic is not None:
+                            interval_others[n] = index
                         intervals[n] = (lo, hi)
                         n += 1
                         if early_reject and lo <= start <= hi:
@@ -807,6 +905,8 @@ def _numeric_follow(fixed, following, rf, rr, dx, dy, eps, spatial_skip=False, t
                                 wait[:] = op
                                 wait[0], wait[3], wait[4], wait[5], wait[6], wait[8] = hi - ready, op[1], op[2], ready, hi, 4.
                                 if _numeric_conflict(wait, other, rr, rf, dx, dy, eps):
+                                    if diagnostic is not None:
+                                        _native_diagnostic_record(diagnostic,wait,other,rr,rf,dx,dy,eps,3,op[8],op[7])
                                     if failure is not None:
                                         failure[0], failure[1] = float(op_index), max(hi + op[0], other[6])
                                     return output[:0], np.inf
@@ -814,6 +914,13 @@ def _numeric_follow(fixed, following, rf, rr, dx, dy, eps, spatial_skip=False, t
             for j in range(n):
                 if intervals[j, 0] <= start <= intervals[j, 1]:
                     furthest = max(furthest, intervals[j, 1])
+                    if diagnostic is not None:
+                        candidate[:] = op
+                        candidate[5],candidate[6] = start,start+op[0]
+                        flags = _native_conflict_details(candidate,fixed[interval_others[j]],rr,rf,dx,dy,eps)
+                        diagnostic[28] = max(diagnostic[28],1. if flags[0] else 0.)
+                        diagnostic[29] = max(diagnostic[29],1. if flags[1] else 0.)
+                        diagnostic[30] += 1.
             if furthest == -np.inf:
                 break
             start = max(np.nextafter(furthest, np.inf), furthest + eps * max(1., abs(furthest)))
@@ -828,10 +935,14 @@ def _numeric_follow(fixed, following, rf, rr, dx, dy, eps, spatial_skip=False, t
         for j in range(relevant_count if spatial_skip else len(fixed)):
             other = fixed[relevant[j] if spatial_skip else j]
             if _numeric_conflict(candidate, other, rr, rf, dx, dy, eps):
+                if diagnostic is not None:
+                    _native_diagnostic_record(diagnostic,candidate,other,rr,rf,dx,dy,eps,2,op[8],op[7])
                 if failure is not None:
                     failure[0], failure[1] = float(op_index), candidate[6]
                 return output[:0], np.inf
             if start > ready and _numeric_conflict(wait, other, rr, rf, dx, dy, eps):
+                if diagnostic is not None:
+                    _native_diagnostic_record(diagnostic,wait,other,rr,rf,dx,dy,eps,3,op[8],op[7])
                 if failure is not None:
                     failure[0], failure[1] = float(op_index), candidate[6]
                 return output[:0], np.inf
@@ -844,11 +955,14 @@ def _numeric_follow(fixed, following, rf, rr, dx, dy, eps, spatial_skip=False, t
         ready = candidate[6]
     if failure is not None:
         failure[0] = -1.  # complete; no failed operation
+    if diagnostic is not None:
+        diagnostic[0],diagnostic[1] = 1.,0.
     return output[:count], total_wait
 
 
 @njit
-def _priority_arrays(routes, travel, processing, points, parameters, fixed_directions=None, pair_status=None):
+def _priority_arrays(routes, travel, processing, points, parameters, fixed_directions=None, pair_status=None,
+                     diagnostic=None):
     """Same two-priority rule as WAG, plus four-robot initial/cross checks.
 
     This Numba scorer has no dispatch-tree recovery or certification.
@@ -858,6 +972,10 @@ def _priority_arrays(routes, travel, processing, points, parameters, fixed_direc
                   else [bits.copy() for bits in fixed_directions])
     operations = [np.empty((0, 9)) for _ in range(4)]
     completion = np.zeros(4)
+    if diagnostic is not None:
+        diagnostic[:] = np.nan
+        diagnostic[0,:] = 0.
+        diagnostic[:,0] = 0.
     failed=False
     for left in (0, 2):
         right = left + 1
@@ -868,6 +986,10 @@ def _priority_arrays(routes, travel, processing, points, parameters, fixed_direc
                 a, b = points[routes[left][0], bit0[0]], points[routes[right][0], bit1[0]]
                 if (a[0] + dx > b[0] + eps or
                         (abs(a[0] - b[0]) <= dx + eps and abs(a[1] - b[1]) <= dy + eps)):
+                    if diagnostic is not None:
+                        _native_diagnostic_initial(diagnostic[1+3*(left//2)],a,b,left,right,
+                            routes[left][0],routes[right][0],dx,dy,eps,1)
+                        _native_diagnostic_failure(diagnostic,left//2,1,1+3*(left//2))
                     if pair_status is None:
                         return np.inf, directions, operations, completion
                     pair_status[left//2]=-1
@@ -876,22 +998,34 @@ def _priority_arrays(routes, travel, processing, points, parameters, fixed_direc
         else:
             best, bit0, bit1 = _priority_pair_directions(routes, left, travel, processing, points, parameters)
         if not math.isfinite(best):
+            if diagnostic is not None:
+                _native_diagnostic_failure(diagnostic,left//2,6,1+3*(left//2))
             if pair_status is None:
                 return np.inf, directions, operations, completion
             pair_status[left//2]=-1
             failed=True
             continue
         directions[left], directions[right] = bit0, bit1
+        if diagnostic is not None:
+            diagnostic[1+3*(left//2),0] = 1.
         a = _numeric_templates(routes[left], bit0, points, processing, speed, pre, post)
         b = _numeric_templates(routes[right], bit1, points, processing, speed, pre, post)
         if not len(a) or not len(b):
             operations[left], operations[right] = a, b
         else:
-            followed, wait = _numeric_follow(a, b, left, right, dx, dy, eps)
+            if diagnostic is None:
+                followed, wait = _numeric_follow(a, b, left, right, dx, dy, eps)
+            else:
+                followed, wait = _numeric_follow(a,b,left,right,dx,dy,eps,diagnostic=diagnostic[2+3*(left//2)])
             reverse, reverse_wait = np.empty((0, 9)), np.inf
             if not math.isfinite(wait) or wait > 0.:
-                reverse, reverse_wait = _numeric_follow(b, a, right, left, dx, dy, eps)
+                if diagnostic is None:
+                    reverse, reverse_wait = _numeric_follow(b, a, right, left, dx, dy, eps)
+                else:
+                    reverse, reverse_wait = _numeric_follow(b,a,right,left,dx,dy,eps,diagnostic=diagnostic[3+3*(left//2)])
             if not math.isfinite(wait) and not math.isfinite(reverse_wait):
+                if diagnostic is not None:
+                    _native_diagnostic_failure(diagnostic,left//2,2,2+3*(left//2))
                 if pair_status is None:
                     return np.inf, directions, operations, completion
                 pair_status[left//2]=-1
@@ -905,6 +1039,8 @@ def _priority_arrays(routes, travel, processing, points, parameters, fixed_direc
                 operations[left], operations[right] = a, followed
         if pair_status is not None:
             pair_status[left//2]=1
+        if diagnostic is not None:
+            diagnostic[0,left//2] = 1.
     if failed:
         return np.inf, directions, operations, completion
     for r in range(4):
@@ -916,6 +1052,9 @@ def _priority_arrays(routes, travel, processing, points, parameters, fixed_direc
                 continue
             a, b = points[routes[r][0], directions[r][0]], points[routes[s][0], directions[s][0]]
             if abs(a[0] - b[0]) <= dx + eps and abs(a[1] - b[1]) <= dy + eps:
+                if diagnostic is not None:
+                    _native_diagnostic_initial(diagnostic[7],a,b,r,s,routes[r][0],routes[s][0],dx,dy,eps,4)
+                    _native_diagnostic_failure(diagnostic,-1,4,7)
                 return np.inf, directions, operations, completion
             j = 0
             for aop in operations[r]:
@@ -924,6 +1063,9 @@ def _priority_arrays(routes, travel, processing, points, parameters, fixed_direc
                 k = j
                 while k < len(operations[s]) and operations[s][k, 5] <= aop[6]:
                     if _numeric_conflict(aop, operations[s][k], r, s, dx, dy, eps):
+                        if diagnostic is not None:
+                            _native_diagnostic_record(diagnostic[7],aop,operations[s][k],r,s,dx,dy,eps,5,aop[8],aop[7])
+                            _native_diagnostic_failure(diagnostic,-1,5,7)
                         return np.inf, directions, operations, completion
                     k += 1
     return max(completion), directions, operations, completion

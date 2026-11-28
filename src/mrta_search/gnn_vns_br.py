@@ -21,7 +21,9 @@ from mrta_baselines.hga import (
     _materialize_segments, _merge_fixed_arrays, _move_segments,
     _oriented_route_cost, _put_oriented, _repair_oriented_first,
 )
-from mrta_baselines.wag_vns import _home, _numeric_templates, _priority_arrays, _schedule_from_arrays
+from mrta_baselines.wag_vns import (
+    NATIVE_DIAGNOSTIC_FIELDS,_home,_numeric_templates,_priority_arrays,_schedule_from_arrays,
+)
 from mrta_reference.fixed_taskset import FixedTaskset
 from mrta_reference.model import ScientificConfig, ScheduleStatus
 from mrta_reference.scope import FORMAL_SCOPE_V2
@@ -76,6 +78,7 @@ class State:
     loads: np.ndarray
     operations: list
     evaluation_status: ScheduleStatus | None = None
+    native_trace: np.ndarray | None = None
 
     @property
     def feasible(self):
@@ -327,11 +330,12 @@ def ranked_action_indices(scores, indices, budget, rng, *, uncertainty=None, tem
 class FixedWorkspace:
     """Reuse static fixed-task numeric tables, never HGA's search routines."""
 
-    def __init__(self, taskset, config=ScientificConfig(), *, normalization=FeatureConfig()):
+    def __init__(self, taskset, config=ScientificConfig(), *, normalization=FeatureConfig(), diagnose=False):
         if not isinstance(taskset, FixedTaskset):
             raise TypeError('GNN-VNS-BR requires a FixedTaskset with immutable atom boundaries')
         self.taskset, self.config = taskset, config
         self.normalization = normalization
+        self.diagnose = diagnose
         self.numeric = _HGAWorkspace(taskset.parents, config, FORMAL_SCOPE_V2,
                                      patterns=taskset.patterns)
         w = self.numeric
@@ -395,8 +399,16 @@ class FixedWorkspace:
                            [np.empty((0, 9)) for _ in range(4)], ScheduleStatus.INFEASIBLE)
             self._evaluated[key] = result
             return result
-        value, vectors, operations, completion = _priority_arrays(
-            routes, w.travel, w.processing, w.points, w.parameters, bits)
+        trace = None
+        if self.diagnose:
+            trace = np.empty((8,len(NATIVE_DIAGNOSTIC_FIELDS)))
+            # Do not supply pair_status: that would change the original early
+            # return and cause an unvisited rail to be evaluated after failure.
+            value,vectors,operations,completion = _priority_arrays(
+                routes,w.travel,w.processing,w.points,w.parameters,bits,diagnostic=trace)
+        else:
+            value,vectors,operations,completion = _priority_arrays(
+                routes,w.travel,w.processing,w.points,w.parameters,bits)
         self.evaluations += 1
         costs, loads = self.costs(routes, vectors)
         status = ScheduleStatus.FEASIBLE if math.isfinite(value) else ScheduleStatus.DEADLOCK
@@ -404,7 +416,7 @@ class FixedWorkspace:
                 or any(not np.isfinite(ops).all() for ops in operations)):
             status = ScheduleStatus.NUMERIC_FAILURE
         result = State([r.copy() for r in routes], [d.copy() for d in vectors], float(value),
-                       completion, costs, loads, operations, status)
+                       completion,costs,loads,operations,status,trace)
         self._evaluated[key] = result
         return result
 
@@ -423,6 +435,56 @@ class FixedWorkspace:
         result = _schedule_from_arrays(state.value, state.bits, state.operations, state.completion,
                                       self.numeric.ids, 'NATIVE_PRIORITY_FOUR_ROBOTS_EXPLICIT_DIRECTIONS')
         return replace(result, status=state.status, cmax=state.value if state.feasible else None)
+
+    def diagnostic_record(self, state):
+        """Decode the trace attached to this cached evaluation; no scheduling."""
+        trace = state.native_trace
+        if trace is None:
+            return dict(available=False,evaluation_status=state.status.value)
+        names = ('upper_initial','upper_forward','upper_reverse','lower_initial','lower_forward',
+                 'lower_reverse','cross_rail')
+        stages = {0:'NONE',1:'SAME_RAIL_INITIAL',2:'FOLLOW_CURRENT_OPERATION',3:'FOLLOW_WAIT',
+                  4:'CROSS_RAIL_INITIAL',5:'CROSS_RAIL_OPERATION',6:'DIRECTION_SELECTION',8:'CMAX_CUTOFF'}
+        integer_fields = {'outcome','stage','blocked_robot','blocker_robot','blocked_operation_kind',
+                          'blocker_operation_kind','blocked_node','blocker_node','current_operation_kind','current_node'}
+        events = {}
+        for index,name in enumerate(names,1):
+            row = trace[index]
+            event = {key:(int(value) if key in integer_fields else float(value)) if math.isfinite(value) else None
+                     for key,value in zip(NATIVE_DIAGNOSTIC_FIELDS,row)}
+            event['status'] = 'FAILED' if row[0] < 0 else 'SUCCESS' if row[0] > 0 else 'NOT_ATTEMPTED'
+            event['stage_name'] = stages.get(event['stage'],'NOT_ATTEMPTED')
+            for key in ('same_rail_order','tcp','delay_same_rail_order','delay_tcp'):
+                event[key] = event[key] == 1
+            for key in ('blocked','blocker','current'):
+                node = event[f'{key}_node']
+                event[f'{key}_weld_id'] = self.numeric.ids[node] if node is not None and 0 <= node < len(self.numeric.ids) else None
+            events[name] = event
+        stage,event_index = int(trace[0,2]),int(trace[0,3])
+        root = events[names[event_index-1]] if event_index else {}
+        failures = [event for event in events.values() if event['status'] == 'FAILED']
+        waits = [event for event in failures if 4 in (event['blocked_operation_kind'],event['blocker_operation_kind'])]
+        upper_both = all(events[key]['status']=='FAILED' for key in ('upper_forward','upper_reverse'))
+        lower_both = all(events[key]['status']=='FAILED' for key in ('lower_forward','lower_reverse'))
+        initial = [events[key] for key in ('upper_initial','lower_initial') if events[key]['status']=='FAILED']
+        primary_stage = {0:'NONE',1:'SAME_RAIL_INITIAL',2:'SAME_RAIL_BOTH_PRIORITIES',
+                         4:'CROSS_RAIL_INITIAL',5:'CROSS_RAIL_OPERATION',6:'DIRECTION_SELECTION'}.get(stage,'UNKNOWN')
+        reason = ('SAME_RAIL_ORDER_AND_TCP' if root.get('same_rail_order') and root.get('tcp') else
+                  'SAME_RAIL_ORDER' if root.get('same_rail_order') else 'TCP' if root.get('tcp') else primary_stage)
+        if stage == 2:
+            reason = 'BOTH_PRIORITY_ORDERS_FAILED'
+        decisive = ([events['upper_forward'],events['upper_reverse']] if stage==2 and event_index==2 else
+                    [events['lower_forward'],events['lower_reverse']] if stage==2 and event_index==5 else [root])
+        return dict(available=True,evaluation_status=state.status.value,pair_status=[int(trace[0,0]),int(trace[0,1])],
+            events=events,final_failure=root,failure_stage=primary_stage,failure_reason=reason,
+            same_rail_initial_order_conflict=any(e['same_rail_order'] for e in initial),
+            same_rail_initial_tcp_conflict=any(e['tcp'] for e in initial),
+            upper_both_priorities_failed=upper_both,lower_both_priorities_failed=lower_both,
+            has_wait_conflict=bool(waits),wait_conflict_same_rail_order=any(e['same_rail_order'] for e in waits),
+            wait_conflict_tcp=any(e['tcp'] for e in waits),
+            decisive_wait_conflict=any(4 in (e.get('blocked_operation_kind'),e.get('blocker_operation_kind')) for e in decisive),
+            cross_rail_initial_conflict=stage==4,cross_rail_operation_conflict=stage==5,
+            cross_rail_wait_conflict=stage==5 and 4 in (root.get('blocked_operation_kind'),root.get('blocker_operation_kind')))
 
     def validate(self, routes, bits):
         w = self.numeric
@@ -949,7 +1011,7 @@ def train_ranker(examples, *, seed=20261126, epochs=24, learning_rate=3.e-4,
                        action_feature_names=ACTION_FEATURES)
 
 
-def run_gnn_vns_br(taskset, model, *, seed, settings=BRConfig(), config=ScientificConfig(), progress=None):
+def run_gnn_vns_br(taskset, model, *, seed, settings=BRConfig(), config=ScientificConfig(), progress=None, diagnose=False):
     """Independent initialization, bottleneck VNS and bounded guided shaking.
 
     Returns the best native-feasible state with its cached native timeline.
@@ -958,7 +1020,10 @@ def run_gnn_vns_br(taskset, model, *, seed, settings=BRConfig(), config=Scientif
     started = time.perf_counter()
     deadline = started + settings.time_limit
     rng = random.Random(seed)
-    workspace = FixedWorkspace(taskset, config, normalization=getattr(model, 'normalization', FeatureConfig()))
+    options = dict(normalization=getattr(model,'normalization',FeatureConfig()))
+    if diagnose:
+        options['diagnose'] = True
+    workspace = FixedWorkspace(taskset,config,**options)
     current = workspace.initialize(rng, settings, deadline, model)
     if current is None:
         raise RuntimeError('initialization did not produce a complete fixed-task state')

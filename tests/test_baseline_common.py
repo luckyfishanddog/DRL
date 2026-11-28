@@ -441,6 +441,72 @@ def test_unified_native_deadlock_has_no_alternative_dispatch(monkeypatch):
     assert calls==[1] and result.diagnostics
 
 
+def test_deadlock_diagnostic_conflict_flags_keep_order_and_tcp_independent():
+    import numpy as np
+    from mrta_baselines.wag_vns import _numeric_conflict,_native_conflict_details
+    def op(x,y,start=0.,end=10.):return np.array([end-start,x,y,x,y,start,end,0.,2.])
+    for a,b,robots,expected in ((op(2,3),op(1,0),(0,1),(True,False)),
+        (op(.2,0),op(0,0),(0,1),(True,True)),(op(0,0),op(.5,0),(0,1),(False,True)),
+        (op(0,0),op(1,0),(0,1),(False,False)),(op(2,3),op(1,0),(0,2),(False,False)),
+        (op(0,0),op(0,0,11.,20.),(0,1),(False,False))):
+        flags=_native_conflict_details(a,b,*robots,.5,.5,1.e-10)
+        assert flags[:2]==expected
+        assert _numeric_conflict(a,b,*robots,.5,.5,1.e-10)==any(expected)
+
+
+def test_deadlock_diagnostic_priority_arrays_preserve_values_and_actual_branches():
+    import numpy as np
+    from mrta_baselines.wag_vns import _priority_arrays,NATIVE_DIAGNOSTIC_FIELDS
+    routes=[np.array([i],np.int64) for i in range(4)];bits=[np.zeros(1,np.int64) for _ in range(4)]
+    base=np.array([[[1.,9.],[2.,9.]],[[10.,9.],[11.,9.]],[[1.,2.],[2.,2.]],[[18.,2.],[19.,2.]]])
+    cases=[('FEASIBLE',base.copy(),0)]
+    order=base.copy();order[0,:,0]+=12.;cases.append(('ORDER',order,1))
+    both=base.copy();both[0]=[[10.,9.],[11.,9.]];both[1]=[[10.2,9.],[11.2,9.]];cases.append(('BOTH',both,1))
+    tcp=base.copy();tcp[0]=[[1.,9.],[2.,9.]];tcp[1]=[[1.5,9.],[2.5,9.]];cases.append(('TCP',tcp,1))
+    initial=base.copy();initial[0]=[[1.,6.4],[2.,6.4]];initial[2]=[[1.,6.1],[2.,6.1]];cases.append(('CROSS_INITIAL',initial,4))
+    cross=base.copy();cross[0]=[[1.,6.4],[5.,6.4]];cross[2]=[[8.,6.1],[2.,6.1]];cases.append(('CROSS_WELD',cross,5))
+    wait=base.copy();wait[0]=[[1.,6.4],[9.,6.4]];wait[1]=[[10.,6.4],[2.,6.4]];wait[2]=[[8.,6.1],[10.,6.1]]
+    cases.append(('CROSS_WAIT',wait,5))
+    follow=base.copy();follow[0]=[[0.,9.],[2.,9.]];follow[1]=[[1.,9.],[-1.,9.]]
+    cases.append(('BOTH_PRIORITIES',follow,2))
+    for label,points,stage in cases:
+        args=(routes,np.zeros((4,4,2,2)),np.full(4,100.),points,np.array([.2,20.,30.,.5,.5,1.e-10]),bits)
+        plain=_priority_arrays(*args);trace=np.empty((8,len(NATIVE_DIAGNOSTIC_FIELDS)))
+        observed=_priority_arrays(*args,diagnostic=trace)
+        assert plain[0]==observed[0],label
+        assert all(np.array_equal(a,b) for a,b in zip(plain[1],observed[1])),label
+        assert all(np.array_equal(a,b) for a,b in zip(plain[2],observed[2])),label
+        assert np.array_equal(plain[3],observed[3]),label
+        assert trace[0,2]==stage,(label,trace[0,:4])
+        if label in ('ORDER','BOTH','TCP','BOTH_PRIORITIES'):
+            assert trace[0,0]==-1 and trace[0,1]==0,label
+        if label=='FEASIBLE':assert trace[3,0]==trace[6,0]==0
+        if label=='ORDER':assert tuple(trace[1,2:4])==(1.,0.)
+        if label=='BOTH':assert tuple(trace[1,2:4])==(1.,1.)
+        if label=='TCP':assert tuple(trace[1,2:4])==(0.,1.)
+        if label=='CROSS_WAIT':
+            assert 4. in trace[7,6:8] and trace[7,3]==1.
+            assert trace[7,14]<=trace[7,16]<=trace[7,15]
+        if label=='BOTH_PRIORITIES':assert trace[2,0]==trace[3,0]==-1
+
+
+def test_deadlock_diagnostic_follow_wait_flags_and_current_move_are_separate():
+    import numpy as np
+    from mrta_baselines.wag_vns import _numeric_follow,NATIVE_DIAGNOSTIC_FIELDS
+    for label,y,fixed_end,start,end,expected in (
+        ('ORDER',3.,2.,1.,-1.,(1.,0.)),('BOTH',0.,2.,1.,-1.,(1.,1.)),
+        ('TCP',0.,0.,.5,.6,(0.,1.))):
+        fixed=np.array([[10.,0.,0.,fixed_end,0.,0.,10.,1.,2.]])
+        following=np.array([[10.,start,y,end,y,0.,10.,2.,0.]])
+        a=_numeric_follow(fixed,following,0,1,.5,.5,1.e-10)
+        trace=np.full(len(NATIVE_DIAGNOSTIC_FIELDS),np.nan)
+        b=_numeric_follow(fixed,following,0,1,.5,.5,1.e-10,diagnostic=trace)
+        assert a[1]==b[1]==np.inf and np.array_equal(a[0],b[0]),label
+        assert trace[1]==3 and tuple(trace[2:4])==expected,(label,trace)
+        assert trace[6]==4 and trace[26]==0 and trace[7]==2,label
+        assert trace[12]==0 and trace[13]>0 and trace[10]<=trace[11],label
+
+
 def test_native_wait_contributes_to_each_robot_completion():
     import pytest
     from mrta_reference.scheduler import native_schedule

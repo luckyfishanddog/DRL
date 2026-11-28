@@ -50,6 +50,20 @@ SCALE_DATA = ROOT / 'data/weld_layout/scale1000'
 DEPTH_CSV = ROOT / 'results/native_priority/gnn_depth_sensitivity_validation.csv'
 DEPTH_FIELDS = ('gat_layers','split','layout_id','seed','status','cmax_s','native_cmax_s','runtime_s',
                 'coordination_calls','rounds','termination_reason','selected_epoch','error')
+DEADLOCK_CSV = ROOT / 'results/native_priority/gnn_deadlock_diagnosis.csv'
+DEADLOCK_FLAGS = ('same_rail_initial_order_conflict','same_rail_initial_tcp_conflict',
+    'upper_both_priorities_failed','lower_both_priorities_failed','has_wait_conflict',
+    'wait_conflict_same_rail_order','wait_conflict_tcp','decisive_wait_conflict',
+    'cross_rail_initial_conflict','cross_rail_operation_conflict','cross_rail_wait_conflict')
+DEADLOCK_EVENTS = ('upper_initial','upper_forward','upper_reverse','lower_initial','lower_forward',
+                   'lower_reverse','cross_rail')
+DEADLOCK_FIELDS = ('layout_id','gat_layers','split','seed','original_status','reproduced_status',
+    'reproduction_result','upper_pair_status','lower_pair_status',
+    *(f'{name}_failure' for name in DEADLOCK_EVENTS),'failure_stage','failure_reason',*DEADLOCK_FLAGS,
+    'blocked_robot','blocker_robot','blocked_operation_kind','blocker_operation_kind',
+    'blocked_weld_id','blocker_weld_id','conflict_start','conflict_end','wait_start','wait_end',
+    'tcp_start','tcp_end','runtime_s','original_rounds','rounds','original_coordination_calls',
+    'coordination_calls','search_counters_match','termination_reason','selected_epoch','error')
 OUTPUT_FIELDS = ('trial', *FIELDS)
 SCALE_FIELDS = ('dataset', 'variant', *OUTPUT_FIELDS)
 SECTION = '\n## GNN-VNS-BR 边特征与搜索改进（TRAIN Smoke）\n'
@@ -677,7 +691,7 @@ def load_model(dataset='original', variant='full_gnn', *, checkpoint=None, path=
 
 
 def run_one(split, name, taskset, seed, *, trial='main', time_limit=None, model=None, checkpoint=None,
-            dataset='original', source='original', variant='full_gnn'):
+            dataset='original', source='original', variant='full_gnn', diagnose=False):
     if dataset == 'original' and split != 'train':
         raise ValueError('this round runs TRAIN smoke only; VALIDATION and TEST are untouched')
     started = time.perf_counter()
@@ -688,7 +702,12 @@ def run_one(split, name, taskset, seed, *, trial='main', time_limit=None, model=
     settings = BRConfig(**checkpoint['settings'])
     if time_limit is not None:
         settings = replace(settings, time_limit=time_limit)
-    workspace, state, diagnostic = run_gnn_vns_br(taskset, model, seed=seed, settings=settings, config=CONFIG)
+    options = dict(seed=seed,settings=settings,config=CONFIG)
+    if diagnose:
+        options['diagnose'] = True
+    workspace,state,diagnostic = run_gnn_vns_br(taskset,model,**options)
+    if diagnose:
+        diagnostic['native_failure'] = workspace.diagnostic_record(state)
     solution = workspace.solution(state)
     schedule = workspace.schedule_result(state)  # Reuse native arrays; no final scheduling call.
     learning = checkpoint['learning'][variant] if dataset == 'scale1000' else checkpoint['training']['learning']
@@ -927,6 +946,254 @@ def depth_validation(args):
     return summaries
 
 
+def deadlock_diagnosis_targets(depths=(1,2,3,4)):
+    expected = {1:138,2:136,3:139,4:134}
+    original = {}
+    for row in read_results(path=DEPTH_CSV):
+        try:
+            selected = (int(row['gat_layers']) in depths and row['split']=='validation'
+                        and int(row['seed'])==20261110 and row['status']=='DEADLOCK')
+        except (KeyError,ValueError,TypeError):
+            selected = False
+        if not selected:
+            continue
+        key = _depth_result_key(row)
+        if key in original:
+            raise ValueError(f'duplicate original depth/layout/seed DEADLOCK: {key}')
+        if not _complete_depth_result(row):
+            raise ValueError(f'incomplete original DEADLOCK record: {key}')
+        original[key] = row
+    actual = {depth:sum(key[0]==depth for key in original) for depth in depths}
+    if actual != {depth:expected[depth] for depth in depths}:
+        raise ValueError(f'expected per-depth DEADLOCK counts {expected}, got {actual}')
+    tasksets = depth_validation_tasksets()
+    if not {key[1] for key in original} <= {name for name,_ in tasksets}:
+        raise ValueError('original DEADLOCK layout is missing from the 500-layout VALIDATION file')
+    return original,[(depth,name,ts) for name,ts in tasksets for depth in depths
+                     if (depth,name,20261110) in original]
+
+
+def _deadlock_error_result(item, error):
+    depth,name,_,original,seed = item
+    row = dict.fromkeys(DEADLOCK_FIELDS,'')
+    row.update(layout_id=name,gat_layers=depth,split='validation',seed=seed,original_status=original['status'],
+        reproduced_status='ERROR',reproduction_result='ERROR',error=repr(error)[:2000])
+    return row
+
+
+def _deadlock_diagnosis_case(item, model, checkpoint):
+    depth,name,taskset,original,seed = item
+    try:
+        result = run_one('validation',name,taskset,seed,trial='gat_depth_deadlock_diagnosis',
+            dataset='scale1000',source='scale1000',variant='full_gnn',model=model,checkpoint=checkpoint,diagnose=True)
+        detail = json.loads(result['diagnostic'])
+        native = detail['native_failure']
+        reproduced = result['status']=='DEADLOCK'
+        if reproduced and (not native.get('available') or native.get('failure_stage') in (None,'NONE')):
+            raise RuntimeError('reproduced DEADLOCK has no trace from its actual cached native evaluation')
+        row = dict.fromkeys(DEADLOCK_FIELDS,'')
+        row.update(layout_id=name,gat_layers=depth,split='validation',seed=seed,original_status=original['status'],
+            reproduced_status=result['status'],reproduction_result='REPRODUCED' if reproduced else 'REPRODUCTION_MISMATCH',
+            runtime_s=result['runtime_s'],original_rounds=original['rounds'],rounds=result['iterations'],
+            original_coordination_calls=original['coordination_calls'],coordination_calls=result['coordination_calls'],
+            search_counters_match=(int(original['rounds'])==result['iterations']
+                and int(original['coordination_calls'])==result['coordination_calls']),
+            termination_reason=result['termination_reason'],selected_epoch=checkpoint['learning']['full_gnn']['selected_epoch'])
+        pairs = native.get('pair_status',('',''))
+        row.update(upper_pair_status=pairs[0],lower_pair_status=pairs[1],
+                   failure_stage=native.get('failure_stage','') if reproduced else 'REPRODUCTION_MISMATCH',
+                   failure_reason=native.get('failure_reason','') if reproduced else 'REPRODUCTION_MISMATCH')
+        for key in DEADLOCK_FLAGS:
+            row[key] = bool(native.get(key,False)) if reproduced else False
+        events = native.get('events',{})
+        for key in DEADLOCK_EVENTS:
+            row[f'{key}_failure'] = json_text(events.get(key,{}))
+        root = native.get('final_failure',{})
+        for key in ('blocked_robot','blocker_robot','blocked_operation_kind','blocker_operation_kind',
+                    'blocked_weld_id','blocker_weld_id','conflict_start','conflict_end','wait_start','wait_end',
+                    'tcp_start','tcp_end'):
+            row[key] = root.get(key)
+        return row
+    except Exception as error:
+        return _deadlock_error_result(item,error)
+
+
+_DEADLOCK_MODELS = {}
+
+
+def _initialize_deadlock_worker(paths):
+    global _DEADLOCK_MODELS
+    _initialize_label_worker()
+    _DEADLOCK_MODELS = _load_depth_validation_models(paths)
+
+
+def _deadlock_diagnosis_job(item):
+    return _deadlock_diagnosis_case(item,*_DEADLOCK_MODELS[item[0]])
+
+
+def _flag(row, key):
+    return str(row.get(key,'')).lower() in ('true','1')
+
+
+def _completed_deadlock_diagnoses(rows, keys):
+    completed = {}
+    for row in rows:
+        try:
+            key = _depth_result_key(row)
+            if (key not in keys or row['split']!='validation'
+                    or int(row['seed'])!=20261110 or row['original_status']!='DEADLOCK'):
+                continue
+            status,outcome = row['reproduced_status'],row['reproduction_result']
+            if outcome=='REPRODUCED':
+                if status!='DEADLOCK' or row['failure_stage'] in ('','NONE','REPRODUCTION_MISMATCH'):
+                    continue
+                if int(row['upper_pair_status']) not in (-1,0,1) or int(row['lower_pair_status']) not in (-1,0,1):
+                    continue
+            elif outcome=='REPRODUCTION_MISMATCH':
+                if status not in ('FEASIBLE','INFEASIBLE','NUMERIC_FAILURE'):
+                    continue
+            else:
+                continue
+            if int(row['coordination_calls']) < 1 or not math.isfinite(float(row['runtime_s'])):
+                continue
+            for event_name in DEADLOCK_EVENTS:
+                event = json.loads(row[f'{event_name}_failure'])
+                if not isinstance(event,dict):
+                    raise ValueError('diagnostic event must be an object')
+                if outcome=='REPRODUCED' and event.get('status') not in ('FAILED','SUCCESS','NOT_ATTEMPTED'):
+                    raise ValueError('missing native branch outcome')
+        except (ValueError,TypeError,KeyError):
+            continue
+        if key in completed:
+            raise ValueError(f'duplicate completed deadlock diagnosis: {key}')
+        completed[key] = row
+    return completed
+
+
+def summarize_deadlock_diagnoses(completed, original):
+    from collections import Counter
+    rows = list(completed.values())
+    original_count = len(original)
+    original_counts = dict(Counter(key[0] for key in original))
+    reproduced = [r for r in rows if r['reproduction_result']=='REPRODUCED']
+    counts = {key:sum(_flag(row,key) for row in reproduced) for key in DEADLOCK_FLAGS}
+    stages = dict(Counter(row['failure_stage'] for row in reproduced))
+    by_depth = {}
+    for depth in sorted(original_counts):
+        selected = [r for r in rows if int(r['gat_layers'])==depth]
+        failed = [r for r in selected if r['reproduction_result']=='REPRODUCED']
+        by_depth[depth] = dict(gat_layers=depth,original_deadlock_cases=original_counts[depth],completed=len(selected),
+            reproduced_deadlocks=len(failed),reproduced_feasible=sum(r['reproduced_status']=='FEASIBLE' for r in selected),
+            reproduction_mismatches=sum(r['reproduction_result']=='REPRODUCTION_MISMATCH' for r in selected),
+            **{key:sum(_flag(r,key) for r in failed) for key in DEADLOCK_FLAGS},
+            failure_stages=dict(Counter(r['failure_stage'] for r in failed)))
+        print('BR_DEADLOCK_DIAGNOSIS_DEPTH_SUMMARY',json_text(by_depth[depth]),flush=True)
+    original_sets = [{key[1] for key in original if key[0]==d} for d in sorted(original_counts)]
+    common = set.intersection(*original_sets) if original_sets else set()
+    common_reproduced,same_stage,same_wait = 0,0,0
+    for name in sorted(common):
+        group = [completed.get((d,name,20261110)) for d in sorted(original_counts)]
+        if not all(r is not None and r['reproduction_result']=='REPRODUCED' for r in group):
+            continue
+        common_reproduced += 1
+        same_stage += len({r['failure_stage'] for r in group})==1
+        same_wait += len({_flag(r,'decisive_wait_conflict') for r in group})==1
+    summary = dict(original_deadlock_cases=original_count,original_by_depth=original_counts,
+        original_distinct_layouts=len({key[1] for key in original}),completed=len(rows),reproduced_deadlocks=len(reproduced),
+        reproduced_feasible=sum(r['reproduced_status']=='FEASIBLE' for r in rows),
+        reproduction_mismatches=sum(r['reproduction_result']=='REPRODUCTION_MISMATCH' for r in rows),
+        missing_or_error=original_count-len(rows),**counts,
+        both_priority_orders_failed=sum(_flag(r,'upper_both_priorities_failed') or _flag(r,'lower_both_priorities_failed') for r in reproduced),
+        search_counter_mismatches=sum(not _flag(r,'search_counters_match') for r in rows),failure_stages=stages,
+        by_depth=by_depth,common_original_deadlock_layouts=len(common),common_reproduced_deadlock_layouts=common_reproduced,
+        common_failure_stage_agreement=same_stage,common_decisive_wait_agreement=same_wait,
+        layouts_with_any_wait_conflict=len({r['layout_id'] for r in reproduced if _flag(r,'has_wait_conflict')}))
+    print('BR_DEADLOCK_DIAGNOSIS_SUMMARY',json_text(summary),flush=True)
+    primary = [key for key,value in stages.items() if value==max(stages.values())] if stages else []
+    for label,value in (
+        ('原始DEADLOCK深度/排样组合',original_count),('成功重现',len(reproduced)),
+        ('重现为FEASIBLE',summary['reproduced_feasible']),
+        ('同轨初始顺序冲突',counts['same_rail_initial_order_conflict']),
+        ('同轨初始TCP干涉',counts['same_rail_initial_tcp_conflict']),
+        ('同轨两种优先级均失败',summary['both_priority_orders_failed']),
+        ('WAIT与同轨不越位冲突',counts['wait_conflict_same_rail_order']),
+        ('WAIT与TCP干涉冲突',counts['wait_conflict_tcp']),
+        ('跨轨初始TCP干涉',counts['cross_rail_initial_conflict']),
+        ('跨轨操作时间线干涉',counts['cross_rail_operation_conflict'])):
+        print(f'{label}: {value}',flush=True)
+    print('BR_DEADLOCK_DIAGNOSIS_CONCLUSION',json_text(dict(
+        wait_related=counts['has_wait_conflict'],wait_same_rail_order=counts['wait_conflict_same_rail_order'],
+        wait_tcp=counts['wait_conflict_tcp'],decisive_wait_related=counts['decisive_wait_conflict'],
+        cross_rail_operation_failures=counts['cross_rail_operation_conflict'],most_frequent_failure_stages=primary,
+        interpretation='计数描述原生固定优先级策略实际拒绝方案的环节。跨轨检查发生在两条轨道独立排好时间线之后，不插入跨轨WAIT或重新派工。失败集中在哪个阶段，能指出当前策略的主要失败环节；仅凭这些记录不能证明排样物理无解，也不能证明必有另一可行调度。被其他优先级替代的WAIT失败与决定性WAIT失败分别统计。')),
+        flush=True)
+    return summary
+
+
+def deadlock_diagnose(args):
+    if (args.dataset!='scale1000' or args.seed!=20261110 or args.layouts is not None
+            or args.weights is not None or args.variant!='full_gnn'):
+        raise ValueError('deadlock-diagnose only replays recorded depth/VALIDATION failures with seed 20261110')
+    if args.depth is not None and args.depths is not None:
+        raise ValueError('specify --depth or --depths, not both')
+    depths = tuple(args.depths if args.depths is not None else (args.depth,) if args.depth is not None else (1,2,3,4))
+    if not depths or len(depths)!=len(set(depths)) or not set(depths)<={1,2,3,4}:
+        raise ValueError('diagnosis depths must be distinct values from 1, 2, 3, 4')
+    if args.label_workers<1 or (sys.platform=='win32' and args.label_workers>61):
+        raise ValueError('deadlock diagnosis workers must be positive and at most 61 on Windows')
+    original,tasksets = deadlock_diagnosis_targets(depths)
+    models = _load_depth_validation_models()
+    completed = _completed_deadlock_diagnoses(read_results(path=DEADLOCK_CSV),original.keys())
+    pending = [(depth,name,ts,original[depth,name,args.seed],args.seed) for depth,name,ts in tasksets
+               if (depth,name,args.seed) not in completed]
+    workers = min(args.label_workers,len(pending)) if pending else 0
+    print('BR_DEADLOCK_DIAGNOSIS_START',json_text(dict(depths=list(depths),original_deadlocks=len(original),completed=len(completed),
+          pending=len(pending),workers=workers,threads_per_worker=1)),flush=True)
+    def save(item,row):
+        if _depth_result_key(row)!=(item[0],item[1],item[4]):
+            raise RuntimeError('deadlock worker returned a different depth/layout/seed')
+        append_result(row,path=DEADLOCK_CSV,fieldnames=DEADLOCK_FIELDS)
+        completed.update(_completed_deadlock_diagnoses([row],original.keys()))
+        print('BR_DEADLOCK_DIAGNOSIS_PROGRESS',json_text(dict(gat_layers=item[0],layout_id=item[1],
+              result=row['reproduction_result'],completed=len(completed),target=len(original))),flush=True)
+    if workers==1:
+        with _torch_threads(1):
+            for item in pending:
+                save(item,_deadlock_diagnosis_case(item,*models[item[0]]))
+    elif workers:
+        pool = ProcessPoolExecutor(max_workers=workers,initializer=_initialize_deadlock_worker,
+                                   initargs=({d:str(depth_weights(d)) for d in (1,2,3,4)},))
+        active,remaining = {},iter(pending)
+        try:
+            for _ in range(min(len(pending),2*workers)):
+                item = next(remaining)
+                active[pool.submit(_deadlock_diagnosis_job,item)] = item
+            while active:
+                done,_ = wait(active,timeout=10.,return_when=FIRST_COMPLETED)
+                if not done:
+                    print('BR_DEADLOCK_DIAGNOSIS_WAIT',json_text(dict(completed=len(completed),
+                          target=len(original),in_flight=len(active))),flush=True)
+                for future in done:
+                    item = active.pop(future)
+                    try:
+                        row = future.result()
+                    except Exception as error:
+                        row = _deadlock_error_result(item,error)
+                    save(item,row)
+                    item = next(remaining,None)
+                    if item is not None:
+                        active[pool.submit(_deadlock_diagnosis_job,item)] = item
+        finally:
+            for future in active:
+                future.cancel()
+            pool.shutdown(wait=True,cancel_futures=True)
+    summary = summarize_deadlock_diagnoses(completed,original)
+    if len(completed)!=len(original):
+        raise RuntimeError('deadlock diagnosis incomplete; completed rows are kept; rerun to retry errors/missing cases')
+    print('BR_DEADLOCK_DIAGNOSIS_DONE',str(DEADLOCK_CSV),flush=True)
+    return summary
+
+
 def summarize_group(rows, *, source, split, variant):
     group = [r for r in rows if r['dataset'] == source and r['split'] == split
              and r['variant'] == variant and r['trial'] == 'main']
@@ -1106,15 +1373,16 @@ def prepare(args):
 
 def main():
     parser = argparse.ArgumentParser(__doc__)
-    parser.add_argument('stage', choices=('prepare','train','teacher-check','depth-train','depth-validation',
+    parser.add_argument('stage', choices=('prepare','train','teacher-check','depth-train','depth-validation','deadlock-diagnose',
                                         'validation','test','summary','smoke'))
     parser.add_argument('--dataset', choices=('original', 'scale1000'), default='scale1000')
     parser.add_argument('--training-seed', type=int, default=20261126)
     parser.add_argument('--epochs', type=int, default=24)
     parser.add_argument('--label-workers','--workers',dest='label_workers',type=int,default=56,
-                        help='TRAIN label or depth-validation processes, one thread each (Windows: 1..61)')
+                        help='TRAIN label, validation or diagnosis processes, one thread each (Windows: 1..61)')
     parser.add_argument('--train-threads',type=int,default=56,help='CPU threads for the single GNN optimizer process')
-    parser.add_argument('--depths',nargs='+',type=int,choices=(1,2,3,4),help='depth-train: 1 3 4; depth-validation: all four')
+    parser.add_argument('--depths',nargs='+',type=int,choices=(1,2,3,4),help='depth-train: 1 3 4; validation/diagnosis: all four')
+    parser.add_argument('--depth',type=int,choices=(1,2,3,4),help='optional single diagnosis depth; default: all four')
     parser.add_argument('--variant', choices=MODEL_VARIANTS, default='full_gnn')
     parser.add_argument('--weights', type=Path, help='new atomic-model checkpoint; historical weights are incompatible')
     parser.add_argument('--layouts', nargs='+', help='distinct TRAIN layout IDs; omitted means all TRAIN for training')
@@ -1134,6 +1402,8 @@ def main():
         depth_train(args)
     elif args.stage == 'depth-validation':
         depth_validation(args)
+    elif args.stage == 'deadlock-diagnose':
+        deadlock_diagnose(args)
     elif args.stage in ('validation', 'test'):
         if args.dataset != 'scale1000':
             raise ValueError('formal stages use the new scale1000 checkpoint; old experiments are preserved')

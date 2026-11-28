@@ -1824,3 +1824,190 @@ def test_br_depth_rejects_other_depths_and_non_full_rankers():
         with pytest.raises(ValueError):BottleneckGAT(gat_layers=depth)
     for variant in ('no_edge_gnn','action_mlp'):
         with pytest.raises(ValueError,match='only support full_gnn'):make_ranker(variant,gat_layers=1)
+
+
+def test_deadlock_diagnostic_cached_trace_and_run_one_do_not_reschedule(monkeypatch):
+    import json
+    from mrta_search import gnn_vns_br as br
+    runner=_depth_runner(monkeypatch)
+    old,state=_br_fixed_fixture()
+    w=br.FixedWorkspace(old.taskset,diagnose=True)
+    calls=[];kernel=br._priority_arrays
+    def observed(*a,**kw):
+        assert 'diagnostic' in kw and 'pair_status' not in kw
+        calls.append(1)
+        return kernel(*a,**kw)
+    monkeypatch.setattr(br,'_priority_arrays',observed)
+    traced=w.evaluate(state.routes,state.bits)
+    assert w.evaluate(state.routes,state.bits) is traced and calls==[1]
+    def forbidden(*a,**kw):raise AssertionError('diagnosis scheduled an already evaluated final state')
+    monkeypatch.setattr(br,'_priority_arrays',forbidden)
+    detail=w.diagnostic_record(traced)
+    assert detail['available'] and detail['evaluation_status']==traced.status.value
+    _,checkpoint=runner.load_model('scale1000','full_gnn')
+    def run(*a,**kw):
+        assert kw['diagnose'] is True
+        return w,traced,dict(rounds=0,termination_reason='SMOKE')
+    monkeypatch.setattr(runner,'run_gnn_vns_br',run)
+    row=runner.run_one('validation','toy',w.taskset,20261110,model=object(),checkpoint=checkpoint,
+                       dataset='scale1000',source='scale1000',diagnose=True)
+    saved=json.loads(row['diagnostic'])
+    assert saved['native_failure']==detail and saved['final_scheduler_extra_calls']==0
+    assert w.evaluations==1 and calls==[1]
+
+
+def test_deadlock_diagnosis_selects_four_depth_547_cases_and_rejects_duplicates(monkeypatch):
+    runner=_depth_runner(monkeypatch)
+    original,tasksets=runner.deadlock_diagnosis_targets()
+    assert len(original)==len(tasksets)==547
+    assert set(original)=={(depth,name,20261110) for depth,name,_ in tasksets}
+    assert {d:sum(key[0]==d for key in original) for d in (1,2,3,4)}=={1:138,2:136,3:139,4:134}
+    assert len({key[1] for key in original})==140
+    assert all(row['status']=='DEADLOCK' and int(row['gat_layers']) in (1,2,3,4) and row['split']=='validation'
+               and int(row['seed'])==20261110 for row in original.values())
+    rows=runner.read_results(path=runner.DEPTH_CSV)
+    duplicate=next(iter(original.values()))
+    monkeypatch.setattr(runner,'read_results',lambda **kw:[*rows,duplicate])
+    with pytest.raises(ValueError,match='duplicate original'):runner.deadlock_diagnosis_targets()
+    monkeypatch.setattr(runner,'read_results',lambda **kw:[r for r in rows if r is not duplicate and
+        not (r['layout_id']==duplicate['layout_id'] and r['status']=='DEADLOCK' and r['gat_layers']==duplicate['gat_layers'])])
+    with pytest.raises(ValueError,match='per-depth DEADLOCK counts'):runner.deadlock_diagnosis_targets()
+
+
+def _diagnostic_test_row(runner,name,status='DEADLOCK',depth=2):
+    import json
+    row=dict.fromkeys(runner.DEADLOCK_FIELDS,'')
+    row.update(layout_id=name,gat_layers=depth,split='validation',seed=20261110,original_status='DEADLOCK',
+        reproduced_status=status,reproduction_result='REPRODUCED' if status=='DEADLOCK' else 'REPRODUCTION_MISMATCH',
+        upper_pair_status=1,lower_pair_status=1,failure_stage='CROSS_RAIL_OPERATION' if status=='DEADLOCK' else 'REPRODUCTION_MISMATCH',
+        failure_reason='TCP',runtime_s=1.,original_rounds=4,rounds=4,original_coordination_calls=10,
+        coordination_calls=10,search_counters_match=True,termination_reason='LOCAL_OPTIMUM',selected_epoch=23)
+    row.update({key:False for key in runner.DEADLOCK_FLAGS})
+    if status=='DEADLOCK':row['cross_rail_operation_conflict']=True
+    for name in runner.DEADLOCK_EVENTS:row[f'{name}_failure']=json.dumps({'status':'NOT_ATTEMPTED'})
+    return row
+
+
+def test_deadlock_diagnosis_mismatch_is_excluded_from_reason_counts(monkeypatch):
+    import json
+    runner=_depth_runner(monkeypatch)
+    native=dict(available=True,pair_status=[1,1],failure_stage='NONE',has_wait_conflict=True,
+                wait_conflict_tcp=True,events={},final_failure={})
+    def run(*a,**kwargs):
+        assert kwargs['diagnose'] is True and a[0]=='validation' and a[3]==20261110
+        return dict(status='FEASIBLE',diagnostic=json.dumps({'native_failure':native}),runtime_s=1.,
+                    iterations=4,coordination_calls=10,termination_reason='LOCAL_OPTIMUM')
+    monkeypatch.setattr(runner,'run_one',run)
+    source=dict(status='DEADLOCK',rounds='4',coordination_calls='10')
+    row=runner._deadlock_diagnosis_case((2,'validation_A',None,source,20261110),None,
+                                      {'learning':{'full_gnn':{'selected_epoch':23}}})
+    assert row['reproduction_result']=='REPRODUCTION_MISMATCH' and row['reproduced_status']=='FEASIBLE'
+    assert not row['has_wait_conflict'] and not row['wait_conflict_tcp']
+    summary=runner.summarize_deadlock_diagnoses({(2,'validation_A',20261110):row},{(2,'validation_A',20261110):source})
+    assert summary['reproduced_feasible']==1 and summary['reproduced_deadlocks']==0
+    assert summary['has_wait_conflict']==summary['cross_rail_operation_conflict']==0
+
+
+def test_deadlock_diagnosis_csv_retries_errors_and_resumes_by_layout(monkeypatch,tmp_path):
+    import csv
+    from concurrent.futures import Future
+    from types import SimpleNamespace
+    runner=_depth_runner(monkeypatch)
+    sources,_=runner.deadlock_diagnosis_targets()
+    common=sorted({key[1] for key in sources if all((d,key[1],20261110) in sources for d in (1,2,3,4))})[0]
+    missing={(1,common,20261110),(3,common,20261110)}
+    path=tmp_path/'diagnosis.csv';monkeypatch.setattr(runner,'DEADLOCK_CSV',path)
+    with path.open('w',encoding='utf-8',newline='') as stream:
+        writer=csv.DictWriter(stream,fieldnames=runner.DEADLOCK_FIELDS);writer.writeheader()
+        writer.writerows(_diagnostic_test_row(runner,n,depth=d) for d,n,seed in sources if (d,n,seed) not in missing)
+    with path.open('ab') as stream:stream.write(b'validation,partial')
+    monkeypatch.setattr(runner,'deadlock_diagnosis_targets',lambda depths:(sources,[(d,n,None) for d,n,s in sources]))
+    monkeypatch.setattr(runner,'_load_depth_validation_models',lambda:{d:(None,{}) for d in (1,2,3,4)})
+    def forbidden(*a,**kw):raise AssertionError('diagnosis reached training or full validation')
+    for key in ('train_ranker','build_supervision','depth_validation','run_experiment','validation_admission'):
+        monkeypatch.setattr(runner,key,forbidden)
+    pool_sizes=[]
+    class Pool:
+        def __init__(self,**kw):
+            assert kw['initializer'] is runner._initialize_deadlock_worker
+            pool_sizes.append(kw['max_workers'])
+        def submit(self,fn,item):
+            assert fn is runner._deadlock_diagnosis_job
+            future=Future()
+            if item[0]==1:future.set_exception(RuntimeError('worker failed'))
+            else:future.set_result(_diagnostic_test_row(runner,item[1],depth=item[0]))
+            return future
+        def shutdown(self,**kw):assert kw==dict(wait=True,cancel_futures=True)
+    monkeypatch.setattr(runner,'ProcessPoolExecutor',Pool)
+    monkeypatch.setattr(runner,'_deadlock_diagnosis_case',lambda item,*a:_diagnostic_test_row(runner,item[1],'FEASIBLE',depth=item[0]))
+    args=SimpleNamespace(dataset='scale1000',depth=None,seed=20261110,depths=None,layouts=None,weights=None,
+                         variant='full_gnn',label_workers=56)
+    with pytest.raises(RuntimeError,match='incomplete'):runner.deadlock_diagnose(args)
+    summary=runner.deadlock_diagnose(args)
+    assert summary['completed']==547 and summary['reproduced_deadlocks']==546 and summary['reproduced_feasible']==1
+    assert summary['common_original_deadlock_layouts']==134
+    saved=path.read_bytes();runner.deadlock_diagnose(args)
+    assert path.read_bytes()==saved and pool_sizes==[2]
+    rows=runner.read_results(path=path)
+    assert len(rows)==548 and len(runner._completed_deadlock_diagnoses(rows,sources.keys()))==547
+    assert sum(row['reproduction_result']=='ERROR' for row in rows)==1
+    assert saved.count(b'layout_id,gat_layers,split,seed')==1 and b'partial' not in saved
+    with pytest.raises(ValueError,match='duplicate completed'):
+        runner._completed_deadlock_diagnoses([*rows,rows[0]],sources.keys())
+
+
+def test_deadlock_diagnostic_real_feasible_and_deadlock_smoke_preserves_search(monkeypatch):
+    import json
+    import numpy as np
+    import torch
+    from mrta_search import gnn_vns_br as br
+    runner=_depth_runner(monkeypatch);torch.set_num_threads(1)
+    models=runner._load_depth_validation_models()
+    rows=runner.read_results(path=runner.DEPTH_CSV)
+    deadsets=[{r['layout_id'] for r in rows if int(r['gat_layers'])==d and r['status']=='DEADLOCK'} for d in (1,2,3,4)]
+    common=sorted(set.intersection(*deadsets))[0]
+    selected=[next(r for r in rows if int(r['gat_layers'])==2 and r['status']=='FEASIBLE')]
+    selected += [next(r for r in rows if int(r['gat_layers'])==d and r['layout_id']==common) for d in (1,2,3,4)]
+    tasksets=dict(runner.depth_validation_tasksets())
+    for row in selected:
+        model,checkpoint=models[int(row['gat_layers'])]
+        ts=tasksets[row['layout_id']]
+        options=dict(seed=20261110,settings=br.BRConfig(**checkpoint['settings']),config=runner.CONFIG)
+        plain,a,record_a=br.run_gnn_vns_br(ts,model,**options)
+        traced,b,record_b=br.run_gnn_vns_br(ts,model,**options,diagnose=True)
+        assert a.status==b.status and a.value==b.value
+        assert all(np.array_equal(x,y) for x,y in zip(a.routes,b.routes))
+        assert all(np.array_equal(x,y) for x,y in zip(a.bits,b.bits))
+        assert all(np.array_equal(x,y) for x,y in zip(a.operations,b.operations))
+        assert np.array_equal(a.completion,b.completion)
+        assert plain.evaluations==traced.evaluations and record_a['rounds']==record_b['rounds']
+        detail=traced.diagnostic_record(b)
+        assert detail['available']
+        json.dumps(detail,allow_nan=False)
+        print('DEADLOCK_SMOKE',row['layout_id'],row['status'],b.status.value,detail['failure_stage'],traced.evaluations)
+
+
+def test_deadlock_diagnosis_real_windows_worker_initialization(monkeypatch):
+    from concurrent.futures import ProcessPoolExecutor
+    import torch
+    runner=_depth_runner(monkeypatch);torch.set_num_threads(1)
+    w,_=_br_fixed_fixture()
+    source=dict(status='DEADLOCK',rounds='0',coordination_calls='1')
+    items=[(d,f'diagnostic_toy_{d}',w.taskset,source,20261110) for d in (1,4)]
+    with ProcessPoolExecutor(max_workers=2,initializer=runner._initialize_deadlock_worker,
+                             initargs=({d:str(runner.depth_weights(d)) for d in (1,2,3,4)},)) as pool:
+        futures=[pool.submit(runner._deadlock_diagnosis_job,item) for item in items]
+        rows=[f.result(timeout=150) for f in futures]
+    assert {(r['gat_layers'],r['layout_id']) for r in rows}=={(item[0],item[1]) for item in items}
+    assert all(r['reproduction_result'] in ('REPRODUCED','REPRODUCTION_MISMATCH') for r in rows)
+    assert all(int(r['coordination_calls'])>0 for r in rows)
+
+
+def test_deadlock_diagnosis_cli_defaults(monkeypatch):
+    import sys
+    runner=_depth_runner(monkeypatch);observed=[]
+    monkeypatch.setattr(sys,'argv',['run_gnn_vns_br.py','deadlock-diagnose'])
+    monkeypatch.setattr(runner,'deadlock_diagnose',lambda args:observed.append(args))
+    runner.main()
+    args=observed[0]
+    assert args.depth is None and args.depths is None and args.seed==20261110 and args.label_workers==56 and args.dataset=='scale1000'
