@@ -11,6 +11,7 @@ from mrta_reference.geometry import oriented_endpoints
 from mrta_reference.model import CanonicalSolution, ScheduleResult, ScheduleStatus, ScientificConfig, FormalScope
 from mrta_reference.scheduler import ReferenceDeadlineExceeded, resolve_reference_evaluator
 from mrta_reference.solution import block_map, official_metrics
+from mrta_reference.scope import scope_for_config
 
 
 DirectionVectors = tuple[
@@ -68,6 +69,18 @@ def _fixed_first_dp(blocks, first: int, config: ScientificConfig):
 
 
 def _initial_error(points: dict[int, tuple[float, float]], config: ScientificConfig):
+    if config.tcp_constraints:
+        for r, a in points.items():
+            for s, b in points.items():
+                if s <= r:
+                    continue
+                if r//2 == s//2:
+                    if a[0]+config.same_rail_sd > b[0]+config.numeric_epsilon:
+                        return f'illegal first-task same-rail order R{r}/R{s}'
+                elif (abs(a[0]-b[0]) <= config.opposing_rail_dd+config.numeric_epsilon
+                      and abs(a[1]-b[1]) < config.opposing_rail_dd-config.numeric_epsilon):
+                    return f'initial theoretical interference R{r}/R{s}'
+        return None
     for left, right in ((0, 1), (2, 3)):
         if left in points and right in points:
             if points[left][0] + config.interference_dx > points[right][0] + config.numeric_epsilon:
@@ -171,6 +184,7 @@ def refine_directions_bounded(
     """
     from mrta_reference.certifier import certify_schedule
 
+    scope = scope_for_config(scope,config)
     reference_evaluator = resolve_reference_evaluator(scope, reference_evaluator)
 
     if max_calls <= 0 or base_schedule.status is not ScheduleStatus.FEASIBLE:

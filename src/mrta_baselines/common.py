@@ -249,6 +249,9 @@ class CommonBaselineEvaluator:
     ) -> None:
         if time_limit <= 0.0:
             raise ValueError("time_limit must be positive")
+        if config.tcp_constraints:
+            from mrta_reference.scope import TCP_SCOPE_V1
+            scope = TCP_SCOPE_V1
         scope.validate_implemented()
         self.parents = tuple(parents)
         self.config = config
@@ -347,7 +350,7 @@ class CommonBaselineEvaluator:
         # Explicit-direction individuals can share task order but have different
         # timelines. A precomputed result must therefore retain its directions
         # in this ordinary run-local memoization key.
-        key = (solution.parents, solution.patterns, solution.routes,
+        key = (self.config, self.scope, solution.parents, solution.patterns, solution.routes,
                None if native_schedule is None else tuple(tuple(bits) for bits in native_schedule.directions))
         previous = self._evaluated_routes.get(key)
         if previous is not None:

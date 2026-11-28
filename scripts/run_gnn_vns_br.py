@@ -35,11 +35,14 @@ from mrta_search.gnn_vns_br import (
     BRConfig, FeatureConfig, FixedWorkspace, LocalGraph,
     candidate_actions, local_graph, make_ranker, ranking_pairs, run_gnn_vns_br, train_ranker,
 )
+if 'deadlock-diagnose' in sys.argv:
+    os.environ.setdefault('MRTA_SCIENCE_VERSION','native_priority')
+
 from run_fixed_taskset_experiment import (
     CONFIG, FIELDS, LIMIT, REPORT, RESULTS, SEEDS, json_text, load_tasksets,
     read_rows as read_baselines, solution_record,
     TEACHER_RESULTS, feasible_teacher, teacher_coverage, scale3000_tasksets, hga_training_selection,
-    restore_solution,
+    restore_solution, SCIENCE_VERSION, EXPERIMENT_SCOPE,
 )
 
 WEIGHTS = ROOT / 'models/gnn_vns_br_atomic_16d.pt'
@@ -51,6 +54,13 @@ DEPTH_CSV = ROOT / 'results/native_priority/gnn_depth_sensitivity_validation.csv
 DEPTH_FIELDS = ('gat_layers','split','layout_id','seed','status','cmax_s','native_cmax_s','runtime_s',
                 'coordination_calls','rounds','termination_reason','selected_epoch','error')
 DEADLOCK_CSV = ROOT / 'results/native_priority/gnn_deadlock_diagnosis.csv'
+if CONFIG.tcp_constraints:
+    WEIGHTS = ROOT/'models/tcp_event_v1/gnn_vns_br_atomic_16d.pt'
+    SCALE_WEIGHTS = ROOT/'models/tcp_event_v1/gnn_vns_br_atomic_16d_scale3000.pt'
+    CSV = ROOT/'results/tcp_event_v1/new_dataset_final/gnn_vns_br_atomic_16d.csv'
+    SCALE_CSV = ROOT/'results/tcp_event_v1/new_dataset_final/gnn_vns_br_atomic_16d_scale3000.csv'
+    DEPTH_CSV = ROOT/'results/tcp_event_v1/gnn_depth_sensitivity_validation.csv'
+    DEADLOCK_CSV = ROOT/'results/tcp_event_v1/gnn_deadlock_diagnosis.csv'
 DEADLOCK_FLAGS = ('same_rail_initial_order_conflict','same_rail_initial_tcp_conflict',
     'upper_both_priorities_failed','lower_both_priorities_failed','has_wait_conflict',
     'wait_conflict_same_rail_order','wait_conflict_tcp','decisive_wait_conflict',
@@ -671,8 +681,17 @@ def check_model_features(checkpoint):
 
 def load_model(dataset='original', variant='full_gnn', *, checkpoint=None, path=None, gat_layers=None):
     if checkpoint is None:
-        checkpoint = torch.load(path or (SCALE_WEIGHTS if dataset == 'scale1000' else WEIGHTS),
+        selected_path = Path(path or (SCALE_WEIGHTS if dataset == 'scale1000' else WEIGHTS))
+        if CONFIG.tcp_constraints and path is None and not selected_path.exists():
+            # Inference may read a historical checkpoint; training always writes
+            # to the new version's path and cannot replace the historical file.
+            selected_path = ROOT/'models'/selected_path.name
+        checkpoint = torch.load(selected_path,
                                  map_location='cpu', weights_only=False)
+        if CONFIG.tcp_constraints:
+            checkpoint['inference_source_path']=str(selected_path)
+            checkpoint['inference_source_science']=('TCP_SCIENTIFIC_CONFIG_V1' if
+                selected_path.parent.name=='tcp_event_v1' else 'LEGACY_CHECKPOINT_READ_ONLY')
     check_model_features(checkpoint)
     if dataset == 'original' and checkpoint.get('variant', 'full_gnn') != variant:
         raise ValueError('requested ranking variant differs from the saved model')
@@ -717,7 +736,12 @@ def run_one(split, name, taskset, seed, *, trial='main', time_limit=None, model=
                       robot_waiting_s=schedule.robot_waiting_time,
                       native_feasible=state.feasible, selected_epoch=learning['selected_epoch'],
                       offline_training_s=checkpoint['training']['total_offline_s'],
-                      input_adapter='FIXED_ATOMIC_HETEROGAT_NATIVE_PRIORITY', evaluation_policy='NATIVE_PRIORITY_FOUR_ROBOTS',
+                      input_adapter='FIXED_ATOMIC_HETEROGAT',
+                      evaluation_policy=EXPERIMENT_SCOPE.reference_scheduler_policy_id,
+                      scientific_configuration=CONFIG.configuration_id,scope_id=EXPERIMENT_SCOPE.scope_id,
+                      scientific_parameters=CONFIG.scientific_mapping(),
+                      checkpoint_path=checkpoint.get('inference_source_path'),
+                      checkpoint_science=checkpoint.get('inference_source_science','LEGACY_CHECKPOINT_READ_ONLY'),
                       single_thread=True, cold_jit_included=True)
     method = f'gnn_vns_br_{variant}_atomic_scale3000' if dataset == 'scale1000' else 'gnn_vns_br_atomic'
     row = dict(trial=trial, split=split, layout_id=name, seed=seed, method=method,
@@ -1317,7 +1341,7 @@ def update_scale_report(*, checkpoint=None, result_rows=None):
     summaries = [summarize_group(rows, source=source, split=split, variant=variant)
                  for source in ('original', 'scale1000') for split in ('validation', 'test')
                  for variant in MODEL_VARIANTS]
-    summary=dict(evaluation_policy='NATIVE_PRIORITY_FOUR_ROBOTS',
+    summary=dict(evaluation_policy=EXPERIMENT_SCOPE.reference_scheduler_policy_id,
                  summaries=[item for item in summaries if item['runs']],
                  admission=validation_admission(rows))
     print('BR_NATIVE_SUMMARY',json_text(summary),flush=True)

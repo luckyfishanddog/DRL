@@ -1,0 +1,1010 @@
+{
+  "date": "2026-11-29",
+  "workspace": "D:\\pybullet_test\\MRTA_GA\\DRL",
+  "interpreter": "D:\\pybullet_test\\.venv\\Scripts\\python.exe",
+  "modified_files": [
+    "src/mrta_reference/model.py",
+    "src/mrta_reference/scope.py",
+    "src/mrta_reference/geometry.py",
+    "src/mrta_reference/scheduler.py",
+    "src/mrta_reference/tcp_scheduler.py",
+    "src/mrta_reference/fixed_taskset.py",
+    "src/mrta_reference/certifier.py",
+    "src/mrta_reference/__init__.py",
+    "src/mrta_baselines/common.py",
+    "src/mrta_baselines/wag_vns.py",
+    "src/mrta_baselines/hga.py",
+    "src/mrta_search/gnn_vns_br.py",
+    "src/mrta_search/direction.py",
+    "src/mrta_search/pipeline.py",
+    "src/mrta_search/initialization.py",
+    "scripts/run_fixed_taskset_experiment.py",
+    "scripts/run_gnn_vns_br.py",
+    "scripts/benchmark_tcp_scheduler.py",
+    "tests/test_scheduler_equivalence.py",
+    "README.md",
+    "docs/UNIFIED_NATIVE_CMAX_REPORT.md",
+    "results/tcp_event_v1/upgrade_report.json"
+  ],
+  "approved_new_files": [
+    "src/mrta_reference/tcp_scheduler.py",
+    "scripts/benchmark_tcp_scheduler.py",
+    "results/tcp_event_v1/upgrade_report.json"
+  ],
+  "audit": {
+    "legacy_native_chain": "native_schedule -> priority_schedule -> _priority_arrays -> _legacy_priority_arrays",
+    "oracle": "reference_schedule_optimized -> operation-level dispatch -> earliest_safe_start_optimized",
+    "dispatch_recovery": "Reviewed; unchanged. Production does not call run_dispatch_rollout, forced decisions, state identities or branch recovery.",
+    "legacy_problem": "Two same-rail route priority orders followed by cross-rail rejection; no operation-level cross-rail delay.",
+    "wait": "Stationary at the current TCP; no posture search, independent axes or joint states."
+  },
+  "scientific_versions": {
+    "legacy": {
+      "configuration": "LEGACY_SCIENTIFIC_CONFIG_V1",
+      "scope": "FORMAL_SCOPE_V2",
+      "policy": "NATIVE_PRIORITY_FOUR_ROBOTS",
+      "parameters": {
+        "delta_x": 0.5,
+        "delta_y": 0.5,
+        "empty_speed": 0.2,
+        "interference_dx": 0.5,
+        "interference_dy": 0.5,
+        "min_child_length": 0.5,
+        "numeric_epsilon": 1e-10,
+        "t_post": 30,
+        "t_pre": 20,
+        "weld_speed": 0.0108,
+        "workspace_x": [
+          0,
+          20
+        ],
+        "workspace_y": [
+          0,
+          12
+        ]
+      }
+    },
+    "current": {
+      "configuration": "TCP_SCIENTIFIC_CONFIG_V1",
+      "scope": "TCP_SCOPE_V1",
+      "policy": "NATIVE_TCP_OPERATION_EVENT_V1",
+      "parameters": {
+        "delta_x": 0.5,
+        "delta_y": 1,
+        "empty_speed": 0.2,
+        "interference_dx": 0.5,
+        "interference_dy": 0.5,
+        "min_child_length": 0.5,
+        "numeric_epsilon": 1e-10,
+        "t_post": 30,
+        "t_pre": 20,
+        "weld_speed": 0.0108,
+        "workspace_x": [
+          0,
+          20
+        ],
+        "workspace_y": [
+          0,
+          12
+        ],
+        "configuration_id": "TCP_SCIENTIFIC_CONFIG_V1",
+        "interference_model": "TCP_SD_DD_V1",
+        "same_rail_sd": 3.5,
+        "opposing_rail_dd": 3,
+        "y_split_policy": "WHOLE_FIRST_MAX_MIN_V1"
+      }
+    }
+  },
+  "constraints": {
+    "workspace_m": [
+      20,
+      12
+    ],
+    "rails": {
+      "upper": [
+        0,
+        1
+      ],
+      "lower": [
+        2,
+        3
+      ]
+    },
+    "same_rail": "x_right - x_left >= SD; no rectangular proximity overlay",
+    "opposing_rail_conflict": "abs(dx) <= DD AND abs(dy) < DD; no same-rail order constraint",
+    "epsilon": "same-rail conflict gap < SD-epsilon; opposing conflict abs(dx)<=DD+epsilon AND abs(dy)<DD-epsilon; closed temporal endpoints",
+    "initial_order": "Retains project deployment convention R0/R2 left, R1/R3 right.",
+    "time_space": "All operations are linear TCP segments; SETUP/POST/WAIT stationary; empty routes undeployed; final POST occupies closed endpoint then task-horizon release."
+  },
+  "y_split": {
+    "band_m": [
+      5,
+      7
+    ],
+    "rule": "Whole allocation first. Otherwise t*=clamp(0.5, shared-band parameter interval); maximizes min(t,1-t)*parent_length. Y before the unchanged long-segment splitting.",
+    "other_splits": "X offset 0.5 and existing long-segment (>5m, strict >1m equal atoms) rules unchanged."
+  },
+  "dispatcher": [
+    "Propose only each robot's next operation.",
+    "Compute continuous earliest safe starts, including stationary WAIT legality.",
+    "Select (earliest_start, -remaining_processing_suffix, -current_completion_time, robot_id).",
+    "Insert stationary WAIT if needed; commit operation; update completion/cursor.",
+    "Reconsider all four candidates. Reuse a candidate only if newly added operations conflict with neither it nor its WAIT; added constraints cannot create an earlier start.",
+    "Terminate on complete coverage or no finite safe next operation."
+  ],
+  "implementation": {
+    "representation": "Numba nopython arrays; duration,x0,y0,x1,y1,start,end,node,kind",
+    "geometry": "Analytic half-plane clipping in local elapsed-time coordinates, projection to forbidden start intervals; no sampling, fastmath or reduced safety precision.",
+    "index": "Per-robot chronological operation arrays; binary search by end time; scan only overlapping time ranges.",
+    "cache": "Full frozen ScientificConfig/scope/geometry/routes/directions in persistent caches; exact call-local dispatch cache; no extra hashes, branch traces or diagnostics in the scoring loop.",
+    "hga": "New policy recomputes all four robots; fixed-priority pair/prefix pruning is retained only for legacy policy, since a changed rail can change opposite-rail waiting."
+  },
+  "correctness": {
+    "final_default_profile_run": {
+      "profile": "tcp_event_v1",
+      "command": "python -B -m pytest tests/test_scheduler_equivalence.py -q -x -p no:cacheprovider --disable-warnings",
+      "passed": 71,
+      "pytest_runtime_s": 50.19,
+      "exit_code": 0
+    },
+    "targeted_unique_passed": 71,
+    "legacy_regressions_passed": 8,
+    "total_distinct_passed": 79,
+    "oracle_candidate_comparisons": 3000,
+    "oracle_mismatches": 0,
+    "commands": [
+      "python -B -m pytest tests/test_scheduler_equivalence.py -q -x -p no:cacheprovider --disable-warnings (70 passed before last loader test)",
+      "python -B -m pytest tests/test_scheduler_equivalence.py -q -x -p no:cacheprovider --disable-warnings -k 'tcp_formal_task_loader or tcp_formal_entry_profiles' (2 passed, 1 overlap; 71 unique)",
+      "legacy-profile selected WAG/HGA priority, time-window, direction-DP and merged-prefix regressions (8 passed)"
+    ],
+    "coverage": [
+      "same-rail order/spacing/overtaking",
+      "opposing X/Y open/closed boundaries, grazing and epsilon",
+      "stationary WAIT and blocked WAIT",
+      "continuous MOVE/WELD crossing",
+      "simultaneous and zero-duration operations",
+      "initial conflicts",
+      "mixed four-robot random trajectories (240 cases)",
+      "GNN/WAG/HGA numeric and public evaluator equality, no Python production oracle",
+      "independent certification of fixed-task schedules",
+      "Y whole-first/max-min split, reversed seam direction, unchanged long splitting",
+      "legacy/new profile identities, fresh task-domain loader and versioned paths"
+    ],
+    "full_historical_suite_claimed_green": false,
+    "historical_test_limitation": "An exploratory broader legacy run stopped at test_interference_scheduler.py::test_formal_task_horizon_empty_initial_post_and_same_rail_release, whose assertion equates historical fixed-priority canonical JSON with Python operation-dispatch IDs. This legacy assertion is unchanged. No claim that the entire historical repository test suite passes."
+  },
+  "benchmark": {
+    "phase": "benchmark",
+    "elapsed_s": 512.9342049999977,
+    "interpreter": "D:\\pybullet_test\\.venv\\Scripts\\python.exe",
+    "configuration_id": "TCP_SCIENTIFIC_CONFIG_V1",
+    "scope_id": "TCP_SCOPE_V1",
+    "scheduler_policy": "NATIVE_TCP_OPERATION_EVENT_V1",
+    "result": {
+      "candidate_count": 3000,
+      "selection": "TRAIN parent-count quartiles; 50% real fixed tasks, 48% analytic feasible corridors, 2% analytic dynamic TCP; seeded routes",
+      "layouts": [
+        {
+          "layout_id": "train_15",
+          "weld_count": 56
+        },
+        {
+          "layout_id": "train_35",
+          "weld_count": 85
+        },
+        {
+          "layout_id": "train_21",
+          "weld_count": 99
+        },
+        {
+          "layout_id": "train_28",
+          "weld_count": 132
+        }
+      ],
+      "compilation_including_first_call_s": {
+        "A_legacy_numba": 7.890372499998193,
+        "C_tcp_numba": 6.409819500011508
+      },
+      "timings": {
+        "A_legacy_numba": {
+          "count": 3000,
+          "median_ms": 1.0717500044847839,
+          "p95_ms": 3.020690008270321,
+          "evaluations_per_second": 745.7017934985189,
+          "total_s": 4.023055900033796
+        },
+        "B_python_tcp_oracle": {
+          "count": 3000,
+          "median_ms": 43.43869999866001,
+          "p95_ms": 251.452230003633,
+          "evaluations_per_second": 6.5714892411711325,
+          "total_s": 456.5175243998965
+        },
+        "C_tcp_numba": {
+          "count": 3000,
+          "median_ms": 0.3756000005523674,
+          "p95_ms": 0.5735150007240002,
+          "evaluations_per_second": 2723.5669433905437,
+          "total_s": 1.1014966998627642
+        }
+      },
+      "by_weld_count": {
+        "A_legacy_numba": {
+          "56": {
+            "count": 750,
+            "median_ms": 0.4832499980693683,
+            "p95_ms": 0.730865004879888,
+            "evaluations_per_second": 1960.489087012735,
+            "total_s": 0.3825576000235742
+          },
+          "85": {
+            "count": 750,
+            "median_ms": 0.9984999924199656,
+            "p95_ms": 1.4015949978784192,
+            "evaluations_per_second": 987.6485986395343,
+            "total_s": 0.7593793997511966
+          },
+          "99": {
+            "count": 750,
+            "median_ms": 1.303199998801574,
+            "p95_ms": 2.0959100023901556,
+            "evaluations_per_second": 687.3848743702112,
+            "total_s": 1.0910918001900427
+          },
+          "132": {
+            "count": 750,
+            "median_ms": 2.3669000001973473,
+            "p95_ms": 3.3051899976271666,
+            "evaluations_per_second": 418.98807005273665,
+            "total_s": 1.7900271000689827
+          }
+        },
+        "B_python_tcp_oracle": {
+          "56": {
+            "count": 750,
+            "median_ms": 39.375300002575386,
+            "p95_ms": 232.0828099960636,
+            "evaluations_per_second": 9.028912962947405,
+            "total_s": 83.06647799993516
+          },
+          "85": {
+            "count": 750,
+            "median_ms": 101.29130000132136,
+            "p95_ms": 285.46077999490046,
+            "evaluations_per_second": 6.717661852987351,
+            "total_s": 111.64598879987898
+          },
+          "99": {
+            "count": 750,
+            "median_ms": 16.198050005186815,
+            "p95_ms": 36.16420499965897,
+            "evaluations_per_second": 12.61100017391925,
+            "total_s": 59.471888799991575
+          },
+          "132": {
+            "count": 750,
+            "median_ms": 124.8868000038783,
+            "p95_ms": 318.2356000041176,
+            "evaluations_per_second": 3.7067575447356087,
+            "total_s": 202.3331688000908
+          }
+        },
+        "C_tcp_numba": {
+          "56": {
+            "count": 750,
+            "median_ms": 0.2881500040530227,
+            "p95_ms": 0.4229200043482706,
+            "evaluations_per_second": 3375.2691778019166,
+            "total_s": 0.22220449999440461
+          },
+          "85": {
+            "count": 750,
+            "median_ms": 0.3660000002128072,
+            "p95_ms": 0.5618750052235553,
+            "evaluations_per_second": 2718.270801669349,
+            "total_s": 0.275910700118402
+          },
+          "99": {
+            "count": 750,
+            "median_ms": 0.24760000087553635,
+            "p95_ms": 0.47572499897796655,
+            "evaluations_per_second": 3495.6544358311826,
+            "total_s": 0.2145520999765722
+          },
+          "132": {
+            "count": 750,
+            "median_ms": 0.5067999954917468,
+            "p95_ms": 0.6905249967530834,
+            "evaluations_per_second": 1928.8664911581,
+            "total_s": 0.3888293997733854
+          }
+        }
+      },
+      "status_counts": {
+        "A_legacy_numba": {
+          "FEASIBLE": 2105,
+          "FAILED": 895
+        },
+        "B_python_tcp_oracle": {
+          "FEASIBLE": 1440,
+          "DEADLOCK": 1185,
+          "INFEASIBLE": 375
+        },
+        "C_tcp_numba": {
+          "FEASIBLE": 1440,
+          "FAILED": 1560
+        }
+      },
+      "oracle_mismatches": [],
+      "ratios": {
+        "median": 0.3504548625898326,
+        "p95": 0.18986224973558308
+      },
+      "by_candidate_origin": {
+        "A_legacy_numba": {
+          "analytic_feasible_corridors": {
+            "count": 1440,
+            "median_ms": 0.9404499942320399,
+            "p95_ms": 1.793390004604589,
+            "evaluations_per_second": 1005.5734607086794,
+            "total_s": 1.4320187000412261
+          },
+          "TRAIN_fixed_task_candidates": {
+            "count": 1500,
+            "median_ms": 1.6141000014613383,
+            "p95_ms": 3.1783399994310453,
+            "evaluations_per_second": 592.6829496689986,
+            "total_s": 2.530864100001054
+          },
+          "analytic_dynamic_TCP": {
+            "count": 60,
+            "median_ms": 0.9431500002392568,
+            "p95_ms": 1.7356200012727638,
+            "evaluations_per_second": 997.1232994221568,
+            "total_s": 0.06017309999151621
+          }
+        },
+        "B_python_tcp_oracle": {
+          "analytic_feasible_corridors": {
+            "count": 1440,
+            "median_ms": 32.18234999803826,
+            "p95_ms": 47.37398500001291,
+            "evaluations_per_second": 30.53652936575052,
+            "total_s": 47.15663599986874
+          },
+          "TRAIN_fixed_task_candidates": {
+            "count": 1500,
+            "median_ms": 148.73434999753954,
+            "p95_ms": 262.87453999902925,
+            "evaluations_per_second": 7.629775166252158,
+            "total_s": 196.598191600031
+          },
+          "analytic_dynamic_TCP": {
+            "count": 60,
+            "median_ms": 2689.8408499982907,
+            "p95_ms": 9480.139059999781,
+            "evaluations_per_second": 0.28200432172751494,
+            "total_s": 212.76269679999677
+          }
+        },
+        "C_tcp_numba": {
+          "analytic_feasible_corridors": {
+            "count": 1440,
+            "median_ms": 0.42190000385744497,
+            "p95_ms": 0.6103400046413298,
+            "evaluations_per_second": 2280.1456627057764,
+            "total_s": 0.6315386001660954
+          },
+          "TRAIN_fixed_task_candidates": {
+            "count": 1500,
+            "median_ms": 0.26950000028591603,
+            "p95_ms": 0.5272999995213468,
+            "evaluations_per_second": 3305.636509389123,
+            "total_s": 0.4537703996611526
+          },
+          "analytic_dynamic_TCP": {
+            "count": 60,
+            "median_ms": 0.24935000692494214,
+            "p95_ms": 0.4200649935228283,
+            "evaluations_per_second": 3706.517903615626,
+            "total_s": 0.016187700035516173
+          }
+        }
+      },
+      "performance_target_passed": true,
+      "timing_scope": "uncached complete numeric evaluation; Python templates prebuilt; input directions identical",
+      "science_A": {
+        "delta_x": 0.5,
+        "delta_y": 0.5,
+        "empty_speed": 0.2,
+        "interference_dx": 0.5,
+        "interference_dy": 0.5,
+        "min_child_length": 0.5,
+        "numeric_epsilon": 1e-10,
+        "t_post": 30,
+        "t_pre": 20,
+        "weld_speed": 0.0108,
+        "workspace_x": [
+          0,
+          20
+        ],
+        "workspace_y": [
+          0,
+          12
+        ]
+      },
+      "science_B_C": {
+        "delta_x": 0.5,
+        "delta_y": 1,
+        "empty_speed": 0.2,
+        "interference_dx": 0.5,
+        "interference_dy": 0.5,
+        "min_child_length": 0.5,
+        "numeric_epsilon": 1e-10,
+        "t_post": 30,
+        "t_pre": 20,
+        "weld_speed": 0.0108,
+        "workspace_x": [
+          0,
+          20
+        ],
+        "workspace_y": [
+          0,
+          12
+        ],
+        "configuration_id": "TCP_SCIENTIFIC_CONFIG_V1",
+        "interference_model": "TCP_SD_DD_V1",
+        "same_rail_sd": 3.5,
+        "opposing_rail_dd": 3,
+        "y_split_policy": "WHOLE_FIRST_MAX_MIN_V1"
+      }
+    }
+  },
+  "complete_feasible_cohort_ratios": {
+    "median": 0.4486150315753507,
+    "p95": 0.34032753783296515
+  },
+  "history": {
+    "phase": "history",
+    "elapsed_s": 98.23730550000619,
+    "interpreter": "D:\\pybullet_test\\.venv\\Scripts\\python.exe",
+    "configuration_id": "TCP_SCIENTIFIC_CONFIG_V1",
+    "scope_id": "TCP_SCOPE_V1",
+    "scheduler_policy": "NATIVE_TCP_OPERATION_EVENT_V1",
+    "result": {
+      "source": "results\\gnn_weld_layout_comparison.csv",
+      "recorded_count": 11,
+      "cases": [
+        {
+          "layout_id": "test_05",
+          "method": "RULE/BEAM",
+          "recorded_status": "DEADLOCK",
+          "original_full_routes_saved": false,
+          "reconstruction": "AGGREGATE_METRICS_MATCH",
+          "aggregate_metrics_match": true,
+          "legacy_native_status": "DEADLOCK",
+          "new_status": "INFEASIBLE",
+          "new_cmax_s": null,
+          "oracle_status": "INFEASIBLE",
+          "reason": [
+            "initial TCP constraints R0/R1"
+          ],
+          "new_task_domain_status": "INFEASIBLE",
+          "task_domain_reason": [
+            "TCP_SCOPE_V1: pattern is absent from legal catalog: P10-W03-S01:Y_SPLIT:BY_OUTER_UPPER"
+          ],
+          "processing_s": [
+            5978.031822859073,
+            6014.835476345481,
+            5927.055936032359,
+            5768.163237537395
+          ],
+          "move_s": [
+            207.32600524503846,
+            87.65076639898967,
+            140.9792410264365,
+            150.2343725098317
+          ],
+          "caveat": "Historical B32 dispatch is no longer present; metric equality is necessary but does not prove route identity.",
+          "elapsed_s": 58.74605539999902
+        },
+        {
+          "layout_id": "test_06",
+          "method": "GNN_VNEXT_WORKLOAD",
+          "recorded_status": "DEADLOCK",
+          "original_full_routes_saved": false,
+          "reconstruction": "AGGREGATE_METRICS_MATCH",
+          "aggregate_metrics_match": true,
+          "legacy_native_status": "DEADLOCK",
+          "new_status": "DEADLOCK",
+          "new_cmax_s": null,
+          "oracle_status": "DEADLOCK",
+          "reason": [
+            "wait-for cycles=()",
+            "R0 blocked by ('R2:B1:POST', 'R2:B1:WELD', 'R2:B2:MOVE')",
+            "R1 blocked by ('R2:B28:POST', 'R2:B28:WELD', 'R2:B29:MOVE')",
+            "R3 blocked by ('R1:B2:POST', 'R1:B2:WELD', 'R1:B3:MOVE')"
+          ],
+          "new_task_domain_status": "INFEASIBLE",
+          "task_domain_reason": [
+            "TCP_SCOPE_V1: pattern is absent from legal catalog: P06-W09-S01:Y_SPLIT:MIDPOINT"
+          ],
+          "processing_s": [
+            5719.658470931443,
+            8582.939213032443,
+            6213.363122890167,
+            8046.39291767127
+          ],
+          "move_s": [
+            419.29544549779655,
+            600.201493046118,
+            567.7130821673984,
+            481.94097396564746
+          ],
+          "caveat": "Historical B32 dispatch is no longer present; metric equality is necessary but does not prove route identity.",
+          "elapsed_s": 3.2858545999915805
+        },
+        {
+          "layout_id": "test_11",
+          "method": "GNN_VNEXT_WORKLOAD",
+          "recorded_status": "DEADLOCK",
+          "original_full_routes_saved": false,
+          "reconstruction": "AGGREGATE_METRICS_MATCH",
+          "aggregate_metrics_match": true,
+          "legacy_native_status": "DEADLOCK",
+          "new_status": "INFEASIBLE",
+          "new_cmax_s": null,
+          "oracle_status": "INFEASIBLE",
+          "reason": [
+            "initial TCP constraints R1/R3"
+          ],
+          "new_task_domain_status": "INFEASIBLE",
+          "task_domain_reason": [
+            "TCP_SCOPE_V1: pattern is absent from legal catalog: P07-W03-S01:Y_SPLIT:BY_OUTER_UPPER"
+          ],
+          "processing_s": [
+            4648.55502416031,
+            7520.648369212158,
+            7012.286966805592,
+            5894.09611216629
+          ],
+          "move_s": [
+            255.65780841603225,
+            644.3070866068747,
+            551.6250351028466,
+            294.5752545546465
+          ],
+          "caveat": "Historical B32 dispatch is no longer present; metric equality is necessary but does not prove route identity.",
+          "elapsed_s": 2.297865299988189
+        },
+        {
+          "layout_id": "test_13",
+          "method": "GNN_VNEXT",
+          "recorded_status": "DEADLOCK",
+          "original_full_routes_saved": false,
+          "reconstruction": "AGGREGATE_METRICS_MATCH",
+          "aggregate_metrics_match": true,
+          "legacy_native_status": "DEADLOCK",
+          "new_status": "DEADLOCK",
+          "new_cmax_s": null,
+          "oracle_status": "DEADLOCK",
+          "reason": [
+            "wait-for cycles=()",
+            "R2 blocked by ('R0:B6:MOVE',)",
+            "R3 blocked by ('R1:B5:MOVE', 'R1:B5:SETUP', 'R1:B5:WELD')"
+          ],
+          "new_task_domain_status": "DEADLOCK",
+          "task_domain_reason": [
+            "no safe next operation: committed motion or stationary WAIT conflict"
+          ],
+          "processing_s": [
+            4724.081803349545,
+            8971.89629085076,
+            5960.347748332574,
+            5813.137129581225
+          ],
+          "move_s": [
+            230.927153863807,
+            587.6527019993191,
+            415.73982131493835,
+            435.70594428678913
+          ],
+          "caveat": "Historical B32 dispatch is no longer present; metric equality is necessary but does not prove route identity.",
+          "elapsed_s": 1.0048489999899175
+        },
+        {
+          "layout_id": "test_16",
+          "method": "RULE/BEAM",
+          "recorded_status": "DEADLOCK",
+          "original_full_routes_saved": false,
+          "reconstruction": "AGGREGATE_METRICS_MATCH",
+          "aggregate_metrics_match": true,
+          "legacy_native_status": "DEADLOCK",
+          "new_status": "INFEASIBLE",
+          "new_cmax_s": null,
+          "oracle_status": "INFEASIBLE",
+          "reason": [
+            "initial TCP constraints R2/R3"
+          ],
+          "new_task_domain_status": "INFEASIBLE",
+          "task_domain_reason": [
+            "initial TCP constraints violated"
+          ],
+          "processing_s": [
+            6091.600305607237,
+            6425.755548949134,
+            5990.591665573825,
+            6197.214714010755
+          ],
+          "move_s": [
+            127.73211813312335,
+            173.69892326174534,
+            149.5452950263351,
+            96.00306671470275
+          ],
+          "caveat": "Historical B32 dispatch is no longer present; metric equality is necessary but does not prove route identity.",
+          "elapsed_s": 1.3363234999997076
+        },
+        {
+          "layout_id": "test_17",
+          "method": "GNN_VNEXT",
+          "recorded_status": "DEADLOCK",
+          "original_full_routes_saved": false,
+          "reconstruction": "AGGREGATE_METRICS_MATCH",
+          "aggregate_metrics_match": true,
+          "legacy_native_status": "DEADLOCK",
+          "new_status": "DEADLOCK",
+          "new_cmax_s": null,
+          "oracle_status": "DEADLOCK",
+          "reason": [
+            "wait-for cycles=()",
+            "R1 blocked by ('R0:B14:MOVE', 'R0:B14:POST', 'R0:B14:SETUP', 'R0:B14:WELD', 'R0:B15:MOVE')",
+            "R3 blocked by ('R1:B1:POST', 'R1:B1:WELD', 'R1:B2:MOVE')"
+          ],
+          "new_task_domain_status": "INFEASIBLE",
+          "task_domain_reason": [
+            "TCP_SCOPE_V1: pattern is absent from legal catalog: P05-W03-S01:Y_SPLIT:BY_OUTER_LOWER"
+          ],
+          "processing_s": [
+            5033.711107807899,
+            9404.73998002627,
+            5207.970692238438,
+            6090.279627668786
+          ],
+          "move_s": [
+            281.9766316027543,
+            737.1460592713538,
+            319.01237825802,
+            466.95891701289435
+          ],
+          "caveat": "Historical B32 dispatch is no longer present; metric equality is necessary but does not prove route identity.",
+          "elapsed_s": 1.0290905000001658
+        },
+        {
+          "layout_id": "test_17",
+          "method": "GNN_VNEXT_WORKLOAD",
+          "recorded_status": "DEADLOCK",
+          "original_full_routes_saved": false,
+          "reconstruction": "AGGREGATE_METRICS_MATCH",
+          "aggregate_metrics_match": true,
+          "legacy_native_status": "DEADLOCK",
+          "new_status": "INFEASIBLE",
+          "new_cmax_s": null,
+          "oracle_status": "INFEASIBLE",
+          "reason": [
+            "initial TCP constraints R1/R3"
+          ],
+          "new_task_domain_status": "INFEASIBLE",
+          "task_domain_reason": [
+            "TCP_SCOPE_V1: pattern is absent from legal catalog: P05-W03-S01:Y_SPLIT:BY_OUTER_LOWER"
+          ],
+          "processing_s": [
+            5915.482664520861,
+            8254.079534424414,
+            6102.229951497693,
+            5464.9092572984155
+          ],
+          "move_s": [
+            368.34494712245134,
+            660.6526858169482,
+            350.2523559499849,
+            385.1889458839305
+          ],
+          "caveat": "Historical B32 dispatch is no longer present; metric equality is necessary but does not prove route identity.",
+          "elapsed_s": 2.289203099993756
+        },
+        {
+          "layout_id": "test_19",
+          "method": "RULE/BEAM",
+          "recorded_status": "DEADLOCK",
+          "original_full_routes_saved": false,
+          "reconstruction": "AGGREGATE_METRICS_MATCH",
+          "aggregate_metrics_match": true,
+          "legacy_native_status": "FEASIBLE",
+          "new_status": "DEADLOCK",
+          "new_cmax_s": null,
+          "oracle_status": "DEADLOCK",
+          "reason": [
+            "wait-for cycles=()",
+            "R1 blocked by ('R0:B1:POST', 'R0:B1:WELD', 'R0:B2:MOVE', 'R0:B2:SETUP', 'R0:B2:WELD')",
+            "R3 blocked by ('R2:B1:POST', 'R2:B1:WELD', 'R2:B2:MOVE', 'R2:B2:SETUP', 'R2:B2:WELD')"
+          ],
+          "new_task_domain_status": "DEADLOCK",
+          "task_domain_reason": [
+            "no safe next operation: committed motion or stationary WAIT conflict"
+          ],
+          "processing_s": [
+            6675.64542344094,
+            6860.552318238912,
+            6697.777777777775,
+            6863.7427114936045
+          ],
+          "move_s": [
+            130.67966754823397,
+            176.14936575936628,
+            112.46358050272636,
+            207.7632232355478
+          ],
+          "caveat": "Historical B32 dispatch is no longer present; metric equality is necessary but does not prove route identity.",
+          "elapsed_s": 16.001143100002082
+        },
+        {
+          "layout_id": "test_19",
+          "method": "GNN_VNEXT",
+          "recorded_status": "DEADLOCK",
+          "original_full_routes_saved": false,
+          "reconstruction": "AGGREGATE_METRICS_MATCH",
+          "aggregate_metrics_match": true,
+          "legacy_native_status": "DEADLOCK",
+          "new_status": "DEADLOCK",
+          "new_cmax_s": null,
+          "oracle_status": "DEADLOCK",
+          "reason": [
+            "wait-for cycles=()",
+            "R1 blocked by ('R3:B5:MOVE', 'R3:B5:POST', 'R3:B5:SETUP', 'R3:B5:WELD', 'R3:B6:MOVE')",
+            "R2 blocked by ('R0:B16:MOVE', 'R0:B16:SETUP', 'R0:B16:WELD')"
+          ],
+          "new_task_domain_status": "DEADLOCK",
+          "task_domain_reason": [
+            "no safe next operation: committed motion or stationary WAIT conflict"
+          ],
+          "processing_s": [
+            4627.034312329831,
+            9685.556021850029,
+            5332.872699456537,
+            7452.255197314836
+          ],
+          "move_s": [
+            244.6868351271009,
+            623.9687270321717,
+            254.8649311227192,
+            563.7090821950643
+          ],
+          "caveat": "Historical B32 dispatch is no longer present; metric equality is necessary but does not prove route identity.",
+          "elapsed_s": 0.88360630000534
+        },
+        {
+          "layout_id": "test_19",
+          "method": "GNN_VNEXT_WORKLOAD",
+          "recorded_status": "DEADLOCK",
+          "original_full_routes_saved": false,
+          "reconstruction": "AGGREGATE_METRICS_MATCH",
+          "aggregate_metrics_match": true,
+          "legacy_native_status": "DEADLOCK",
+          "new_status": "DEADLOCK",
+          "new_cmax_s": null,
+          "oracle_status": "DEADLOCK",
+          "reason": [
+            "wait-for cycles=()",
+            "R1 blocked by ('R3:B5:MOVE', 'R3:B5:POST', 'R3:B5:SETUP', 'R3:B5:WELD', 'R3:B6:MOVE')",
+            "R3 blocked by ('R2:B14:POST', 'R2:B14:WELD', 'R2:B15:MOVE')"
+          ],
+          "new_task_domain_status": "DEADLOCK",
+          "task_domain_reason": [
+            "no safe next operation: committed motion or stationary WAIT conflict"
+          ],
+          "processing_s": [
+            5742.407011786372,
+            8869.257396467563,
+            7252.137033733825,
+            5233.916788963474
+          ],
+          "move_s": [
+            330.74099079028554,
+            599.675646060797,
+            437.0704297277044,
+            280.0948660547051
+          ],
+          "caveat": "Historical B32 dispatch is no longer present; metric equality is necessary but does not prove route identity.",
+          "elapsed_s": 2.4580674000026193
+        },
+        {
+          "layout_id": "test_20",
+          "method": "RULE/BEAM",
+          "recorded_status": "DEADLOCK",
+          "original_full_routes_saved": false,
+          "reconstruction": "AGGREGATE_METRICS_MATCH",
+          "aggregate_metrics_match": true,
+          "legacy_native_status": "DEADLOCK",
+          "new_status": "DEADLOCK",
+          "new_cmax_s": null,
+          "oracle_status": "DEADLOCK",
+          "reason": [
+            "wait-for cycles=()",
+            "R1 blocked by ('R3:B16:POST', 'R3:B16:WELD', 'R3:B17:MOVE', 'R3:B17:SETUP', 'R3:B17:WELD')",
+            "R2 blocked by ('R0:B16:POST', 'R0:B16:WELD', 'R0:B17:MOVE')",
+            "R3 blocked by ('R0:B17:POST', 'R0:B17:WELD', 'R0:B18:MOVE', 'R0:B18:SETUP', 'R0:B18:WELD')"
+          ],
+          "new_task_domain_status": "DEADLOCK",
+          "task_domain_reason": [
+            "no safe next operation: committed motion or stationary WAIT conflict"
+          ],
+          "processing_s": [
+            6776.944444444438,
+            6720.666975577107,
+            5739.542102057446,
+            5876.645104417783
+          ],
+          "move_s": [
+            150.75996856869563,
+            127.35904777664814,
+            100.5785350479843,
+            163.32086998665787
+          ],
+          "caveat": "Historical B32 dispatch is no longer present; metric equality is necessary but does not prove route identity.",
+          "elapsed_s": 5.821466400011559
+        }
+      ],
+      "reconstructed_metrics_match": 11,
+      "reconstructed_new_feasible": 0,
+      "verified_exact_route_recovery_count": null,
+      "limitation": "Original CSV lacks routes/directions and original B32 was removed before this upgrade. Exact historical recovery cannot be certified from aggregate metrics."
+    }
+  },
+  "experiments": {
+    "phase": "experiments",
+    "interpreter": "D:\\pybullet_test\\.venv\\Scripts\\python.exe",
+    "tests": {
+      "passed": 70,
+      "elapsed_s": 52.945154200002435
+    },
+    "configuration_id": "TCP_SCIENTIFIC_CONFIG_V1",
+    "scope_id": "TCP_SCOPE_V1",
+    "scheduler_policy": "NATIVE_TCP_OPERATION_EVENT_V1",
+    "result": {
+      "budget_s": 60,
+      "scope_id": "TCP_SCOPE_V1",
+      "configuration_id": "TCP_SCIENTIFIC_CONFIG_V1",
+      "warmup_excluded_s": 40.82581290000235,
+      "checkpoint": "models/gnn_vns_br_atomic_16d_scale3000.pt (read only; no retraining)",
+      "results": [
+        {
+          "layout_id": "train_15",
+          "weld_count": 56,
+          "method": "GNN",
+          "budget_s": 60,
+          "elapsed_s": 1.4784934999916004,
+          "status": "DEADLOCK",
+          "cmax_s": null,
+          "coordination_calls": 61,
+          "termination": "LOCAL_OPTIMUM",
+          "policy": "NATIVE_TCP_OPERATION_EVENT_V1",
+          "common_evaluator_equal": true,
+          "independently_certified": false,
+          "certificate_errors": [
+            "schedule is not FEASIBLE"
+          ]
+        },
+        {
+          "layout_id": "train_15",
+          "weld_count": 56,
+          "method": "WAG+VNS",
+          "budget_s": 60,
+          "elapsed_s": 60.016213099996094,
+          "status": "FEASIBLE",
+          "cmax_s": 4549.922684297323,
+          "coordination_calls": 2174,
+          "termination": "TIME_LIMIT",
+          "policy": "NATIVE_TCP_OPERATION_EVENT_V1",
+          "common_evaluator_equal": true,
+          "independently_certified": true,
+          "certificate_errors": []
+        },
+        {
+          "layout_id": "train_15",
+          "method": "HGA",
+          "budget_s": 60,
+          "elapsed_s": 60.01851599999645,
+          "status": "NO_TIMELY_FEASIBLE_SOLUTION",
+          "calls": 16984,
+          "termination": "TIME_LIMIT"
+        },
+        {
+          "layout_id": "train_34",
+          "weld_count": 90,
+          "method": "GNN",
+          "budget_s": 60,
+          "elapsed_s": 1.8630186999944272,
+          "status": "DEADLOCK",
+          "cmax_s": null,
+          "coordination_calls": 92,
+          "termination": "LOCAL_OPTIMUM",
+          "policy": "NATIVE_TCP_OPERATION_EVENT_V1",
+          "common_evaluator_equal": true,
+          "independently_certified": false,
+          "certificate_errors": [
+            "schedule is not FEASIBLE"
+          ]
+        },
+        {
+          "layout_id": "train_34",
+          "method": "WAG+VNS",
+          "budget_s": 60,
+          "elapsed_s": 0.4483375999989221,
+          "status": "NO_TIMELY_FEASIBLE_SOLUTION",
+          "calls": 399,
+          "termination": "INITIALIZATION_FAILED"
+        },
+        {
+          "layout_id": "train_34",
+          "method": "HGA",
+          "budget_s": 60,
+          "elapsed_s": 60.02194079999754,
+          "status": "NO_TIMELY_FEASIBLE_SOLUTION",
+          "calls": 11020,
+          "termination": "TIME_LIMIT"
+        }
+      ]
+    }
+  },
+  "default_profile_verification": {
+    "default": "tcp_event_v1",
+    "scope": "TCP_SCOPE_V1",
+    "policy": "NATIVE_TCP_OPERATION_EVENT_V1",
+    "shared_band": [
+      5,
+      7
+    ],
+    "results": "D:\\pybullet_test\\MRTA_GA\\DRL\\results\\tcp_event_v1\\fixed_euclidean_split",
+    "weights": "D:\\pybullet_test\\MRTA_GA\\DRL\\models\\tcp_event_v1\\gnn_vns_br_atomic_16d_scale3000.pt",
+    "inference_checkpoint": "D:\\pybullet_test\\MRTA_GA\\DRL\\models\\gnn_vns_br_atomic_16d_scale3000.pt",
+    "checkpoint_science": "LEGACY_CHECKPOINT_READ_ONLY",
+    "old_checkpoint_unchanged": true,
+    "dataset": {
+      "train": {
+        "layouts": 40,
+        "parents": 3749,
+        "atoms": 6418,
+        "y_splits": 21
+      },
+      "validation": {
+        "layouts": 10,
+        "parents": 936,
+        "atoms": 1669,
+        "y_splits": 3
+      },
+      "test": {
+        "layouts": 20,
+        "parents": 2060,
+        "atoms": 3200,
+        "y_splits": 40
+      }
+    }
+  },
+  "release": {
+    "default_current_formal_entrypoints": "tcp_event_v1; switched only after targeted correctness, oracle and performance acceptance.",
+    "entrypoints": [
+      "scripts/run_fixed_taskset_experiment.py (WAG/HGA)",
+      "scripts/run_gnn_vns_br.py (GNN)"
+    ],
+    "legacy_replay": "Set MRTA_SCIENCE_VERSION=native_priority; explicit ScientificConfig() and historical scopes/parameters remain unchanged.",
+    "historical_data": "Parent TRAIN/VALIDATION/TEST files and checkpoints preserved. New tasksets reconstructed in memory from the same parents; result/training destinations use tcp_event_v1 subdirectories. Historical teachers with other scientific inputs are not reused as new-version labels.",
+    "scope_of_work": "No training, 3000-layout teacher generation, full SCI campaign, large parameter optimization, new hash/manifest/contract/gate, Git commit or external publication."
+  },
+  "limitations": [
+    "Zero recovered among eleven metric-matched reconstructed historical failures: 4 initial conflicts and 7 greedy next-operation/WAIT deadlocks. Original CSV has no routes/directions, so exact historical route identity cannot be certified.",
+    "Benchmark A uses legacy interference while B/C use new TCP interference; same numeric routes/directions, not a scientific objective-quality comparison. Half the candidates are real TRAIN candidates, 48% analytic feasible corridors, 2% analytic dynamic TCP. All 1500 real candidates in this predefined construction batch fail under the new constraints.",
+    "60 seconds is a wall-clock cap; original algorithms can terminate early. Existing nonpreemptible work causes at most 0.022s overshoot here. GNN read-only weights were trained under the legacy science; this is not a newly trained GNN quality claim.",
+    "Only the WAG train_15 run returned a feasible solution; it passed independent continuous certification. GNN returned two DEADLOCK candidates equal to the common evaluator. HGA returned no timely feasible solution; its shared numeric branches are covered by tests."
+  ]
+}

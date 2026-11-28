@@ -10,15 +10,21 @@
 
 主方法使用GNN监督学习排序，结合固定任务域上的瓶颈重构与原生调度评价。
 
+2026-11-29：正式 GNN、WAG+VNS、HGA 入口在正确性和测速验收后，默认升级为 `tcp_event_v1`：`TCP_SCIENTIFIC_CONFIG_V1` / `TCP_SCOPE_V1` / `NATIVE_TCP_OPERATION_EVENT_V1`。同轨仅保持 TCP 纵向间距 SD=3.5m，对轨冲突为 `abs(dx)<=3.0 AND abs(dy)<3.0`；采用连续时间、操作级最早安全开始派工，WAIT 原地保持 TCP。Python reference 继续只作 oracle。
+
+Y 共享带改为 `[5,7]`：能整条分配就不做 Y 拆分，否则选带内最接近等长的切点，使最短子焊缝最长；先 Y、后原长段拆分，其他切分规则不变。新任务域由原父几何在内存重建。新结果/未来新训练目标分别使用 `results/tcp_event_v1/` 和 `models/tcp_event_v1/`；旧数据和权重保留。旧实验入口设置 `MRTA_SCIENCE_VERSION=native_priority` 复现，底层 `ScientificConfig()` 仍保留历史默认。
+
+本次有79项不同的针对性测试通过，3000候选 Python/Numba 状态和完整轨迹零差异；新内核中位0.376ms、P95 0.574ms。历史11例重建恢复0例，60秒对照仅WAG的train_15返回独立认证可行解；不声称算法质量提升。完整审查、数学语义、文件清单、逐例复放、分组测速与实际限制见[升级报告](docs/UNIFIED_NATIVE_CMAX_REPORT.md)及[原始测量](results/tcp_event_v1/upgrade_report.json)。
+
 ## 固定任务域与调度
 
 [src/mrta_reference/fixed_taskset.py](src/mrta_reference/fixed_taskset.py)是唯一切分来源。先按整条父焊缝的轨道可达性确定责任区域，无法由单侧承担时在共享带固定切分；区域段欧氏长度L>5m时使用n=ceil(L)-1等分，新生成子段严格大于1m。优化过程中不增删或移动切分点。
 
-以固定原子任务确定机器人归属；同父焊缝中由同机器人承担的连续原子任务，在排序与评价前强制合并为实际作业。排序和方向作用于这些合并作业。原始TRAIN/VALIDATION/TEST分别有40/10/20个排样，共6446/1671/3201个固定原子任务。
+以固定原子任务确定机器人归属；同父焊缝中由同机器人承担的连续原子任务，在排序与评价前强制合并为实际作业。排序和方向作用于这些合并作业。TRAIN/VALIDATION/TEST仍为40/10/20个原排样；新 `[5,7]` 域分别有6418/1669/3200个原子任务，旧 `[5.5,6.5]` 域的6446/1671/3201个原子任务记录保留。
 
-当前正式评价统一使用原有Numba `_priority_arrays()` 内核。公共接口为 `native_schedule()` → `priority_schedule()` → `_priority_arrays()`；GNN搜索直接调用数组接口。WAG/HGA复用已选中的原生ScheduleResult，GNN最终封装已保存的数组，不再重复调度。可行方案的Cmax为四台机器人实际完工时间的最大值，等待时间计入完工时间。
+当前正式评价统一使用Numba `tcp_event_arrays()` 操作级内核。公共 `native_schedule()` 与WAG/HGA/GNN数组路径按同一完整科学配置选择该内核，历史配置经 `_priority_arrays()` 转到保留的 `_legacy_priority_arrays()`。WAG/HGA复用已选中的ScheduleResult，GNN最终封装已保存的数组，不再重复调度。可行方案的Cmax为四台机器人实际完工时间的最大值，等待时间计入完工时间。
 
-B32正式入口、bounded/limited-discrepancy恢复及其预算和状态字段已删除。同轨双优先级、方向组合、跨轨干涉、准备/处理时间和连续原子合并规则保持不变。DEADLOCK只表示当前固定调度规则未完成派工，不证明物理上绝对不可行。通用Python参考调度器仅供独立几何工具、exact/oracle诊断和测试，不是当前实验的第二条正式评价路径。
+B32正式入口、bounded/limited-discrepancy恢复及其预算和状态字段已删除。旧同轨双优先级和跨轨直接拒绝保留在历史policy；新policy按操作事件计算安全开始时刻，不引入等待姿态或回溯。准备/处理时间及连续原子合并规则保持不变。DEADLOCK只表示当前确定性规则未完成派工，不证明物理上绝对不可行。通用Python参考调度器仅供独立几何工具、exact/oracle诊断和测试。
 
 ## GNN-VNS-BR
 

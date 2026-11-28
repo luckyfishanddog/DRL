@@ -8,6 +8,8 @@ from typing import Mapping, Sequence
 
 import numpy as np
 from numba import njit
+from mrta_reference.tcp_scheduler import numeric_parameters, tcp_event_arrays, tcp_fixed_arrays, initial_pair_conflict
+from mrta_reference.scope import TCP_EVENT_POLICY_ID
 
 from .wag_vns import (
     _array_route_cost, _interval_costs,
@@ -543,10 +545,7 @@ def _legal_first_arrays(routes, points, parameters):
                 if not len(routes[s]):
                     continue
                 b = points[routes[s][0], (mask >> s) & 1]
-                if r // 2 == s // 2 and a[0] + dx > b[0] + eps:
-                    valid = False
-                    break
-                if abs(a[0] - b[0]) <= dx + eps and abs(a[1] - b[1]) <= dy + eps:
+                if initial_pair_conflict(a, b, r, s, parameters):
                     valid = False
                     break
             if not valid:
@@ -783,6 +782,12 @@ def _native_update(routes, travel, processing, points, parameters,
     policy is independent of the other rail, which only rejects cross-rail
     interference after both pair timelines have been constructed.
     """
+    if len(parameters) > 6:
+        value, bits, ops, completion = tcp_event_arrays(routes, travel, processing, points, parameters)
+        scores = np.array([max(completion[0], completion[1]), max(completion[2], completion[3])])
+        if not math.isfinite(value):
+            scores[:] = np.inf
+        return value, bits, ops, scores
     bits, ops, scores = list(directions), list(operations), pair_scores.copy()
     for pair in range(2):
         if not dirty[2 * pair] and not dirty[2 * pair + 1]:
@@ -895,7 +900,7 @@ def _vnd_arrays(routes, travel, processing, points, eligible, parent_index, near
                         route_cache[0][r, first], route_cache[1][2 * r + first] = option_value, option_bits
                         route_cache[2][2 * r + first] = _numeric_templates(
                             current[r], option_bits, points, processing, parameters[0], parameters[1], parameters[2])
-        if conflict_aware:
+        if conflict_aware and len(parameters) == 6:
             for left in (0, 2):
                 right = left + 1
                 if not dirty[left] and not dirty[right]:
@@ -967,7 +972,7 @@ def _vnd_arrays(routes, travel, processing, points, eligible, parent_index, near
                             untouched = max(untouched, costs[r])
                     if untouched >= current_score - 1.e-8:
                         continue
-                    if conflict_aware and ru // 2 == rv // 2 and pair_scores[1 - ru // 2] >= current_score - 1.e-8:
+                    if len(parameters) == 6 and conflict_aware and ru // 2 == rv // 2 and pair_scores[1 - ru // 2] >= current_score - 1.e-8:
                         continue
                     pu, pv = processing_prefix[ru, lengths[ru]], processing_prefix[rv, lengths[rv]]
                     if move == 1:
@@ -1222,6 +1227,14 @@ def _fixed_native_pair(routes, directions, left, points, processing, parameters,
 def _fixed_native_update(routes, directions, points, processing, parameters,
                           operations, pair_scores, nominal, follows, dirty, incumbent, skip_priorities=None,
                           failure_out=None):
+    if len(parameters) > 6:
+        value, ops, completion = tcp_fixed_arrays(routes, directions, points, processing, parameters)
+        scores = np.array([max(completion[0], completion[1]), max(completion[2], completion[3])])
+        if not math.isfinite(value):
+            scores[:] = np.inf
+        templates = [_numeric_templates(routes[r], directions[r], points, processing,
+                      parameters[0], parameters[1], parameters[2]) for r in range(4)]
+        return value, ops, scores, templates, [np.empty((0, 9)) for _ in range(4)]
     ops, scores, templates, following = list(operations), pair_scores.copy(), list(nominal), list(follows)
     for pair in range(2):
         left, right = 2 * pair, 2 * pair + 1
@@ -1551,6 +1564,9 @@ def _vnd_oriented_arrays(routes, directions, travel, processing, points, eligibl
     Route-cycle mode never schedules a candidate. Coordinated mode retains its
     native rejected-pair progress rule for nonfinite objectives.
     """
+    # Fixed-priority prefix bounds are invalid under four-robot dispatch.
+    # Processing/travel lower bounds below remain valid for both policies.
+    use_schedule_bound = use_schedule_bound and len(parameters) == 6
     current, bits = [r.copy() for r in routes], [d.copy() for d in directions]
     ops = [np.empty((0, 9)) for _ in range(4)]
     nominal, follows = list(ops), list(ops)
@@ -1666,7 +1682,7 @@ def _vnd_oriented_arrays(routes, directions, travel, processing, points, eligibl
                     # travel after a union. Materialize the original M1--M6
                     # move, merge owned atoms, then apply the configured
                     # route-cycle or native coordinated objective.
-                    if not route_objective and math.isfinite(score) and ru//2 == rv//2 and pairs[1-ru//2] >= score-1.e-8:
+                    if len(parameters) == 6 and not route_objective and math.isfinite(score) and ru//2 == rv//2 and pairs[1-ru//2] >= score-1.e-8:
                         continue
                     seg_a, seg_b = _move_segments(current, move, ru, iu, rv, iv)
                     candidate, candidate_bits = list(current), list(bits)
@@ -1748,7 +1764,7 @@ def _vnd_oriented_arrays(routes, directions, travel, processing, points, eligibl
                     continue
                 untouched = 0.
                 if math.isfinite(score):
-                    if not route_objective and ru // 2 == rv // 2 and pairs[1 - ru // 2] >= score - 1.e-8:
+                    if len(parameters) == 6 and not route_objective and ru // 2 == rv // 2 and pairs[1 - ru // 2] >= score - 1.e-8:
                         continue
                     for r in range(4):
                         if r != ru and r != rv:
@@ -1894,8 +1910,7 @@ def _repair_first_arrays(routes, points, parameters):
                 for d in range(2):
                     for e in range(2):
                         a, b = points[current[left][i], d], points[current[right][j], e]
-                        if a[0] + dx <= b[0] + eps and not (
-                                abs(a[0] - b[0]) <= dx + eps and abs(a[1] - b[1]) <= dy + eps):
+                        if not initial_pair_conflict(a, b, left, right, parameters):
                             found, bi, bj, best = True, i, j, i + j
         if found:
             for r, pos in ((left, bi), (right, bj)):
@@ -2367,8 +2382,7 @@ def _repair_oriented_first(routes, directions, points, travel, parameters, unive
                     if not len(current[s]):
                         continue
                     other = points[current[s][0], (mask >> s) & 1]
-                    if ((r // 2 == s // 2 and start[0] + dx > other[0] + eps) or
-                            (abs(start[0] - other[0]) <= dx + eps and abs(start[1] - other[1]) <= dy + eps)):
+                    if initial_pair_conflict(start, other, r, s, parameters):
                         valid = False
                         break
                 if not valid:
@@ -2567,8 +2581,7 @@ class _HGAWorkspace:
         # filtered before counting the 20 actual alpha-neighbors.
         self.nearest = np.array([sorted(range(len(blocks)), key=lambda j: (distance[i, j], self.ids[j], j))
                                  for i in range(len(blocks))], np.int64)
-        self.parameters = np.array([config.empty_speed, config.t_pre, config.t_post,
-                                    config.interference_dx, config.interference_dy, config.numeric_epsilon])
+        self.parameters = numeric_parameters(config)
         self.vnd_scratch = _vnd_scratch(2 * len(parents), len(self.processing))
         self.oriented_scratch = _oriented_scratch(2 * len(parents), len(self.processing), self.vnd_scratch[4])
 
@@ -2619,7 +2632,7 @@ class _HGAWorkspace:
         distance = self.travel.min(axis=(2, 3)); np.fill_diagonal(distance, np.inf)
         self.nearest = np.argsort(distance, axis=1, kind='stable').astype(np.int64)
         c = self.config
-        self.parameters = np.array([c.empty_speed, c.t_pre, c.t_post, c.interference_dx, c.interference_dy, c.numeric_epsilon])
+        self.parameters = numeric_parameters(c)
         self.vnd_scratch = _vnd_scratch(total, len(blocks))
         self.oriented_scratch = _oriented_scratch(total, len(blocks), self.vnd_scratch[4])
 
@@ -2905,6 +2918,7 @@ def _run_hga_oriented_native(parents, config, settings, *, seed, scope, checkpoi
         if not math.isfinite(value) or abs(value - score) > 1.e-8:
             raise RuntimeError('oriented individual and native timeline disagree')
         schedule = _schedule_from_arrays(value, vectors, ops, completion, workspace.ids,
+                                         TCP_EVENT_POLICY_ID if config.tcp_constraints else
                                          'NATIVE_PRIORITY_FOUR_ROBOTS_EXPLICIT_DIRECTIONS')
         evaluator.evaluate(solution, source=source, native_schedule=schedule)
 

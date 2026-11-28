@@ -9,7 +9,7 @@ from dataclasses import asdict, dataclass
 import math
 from collections import defaultdict
 
-from .geometry import blocks_for_pattern, whole_eligible_rails, robot_is_eligible
+from .geometry import blocks_for_pattern, whole_eligible_rails, robot_is_eligible, max_min_y_split_parameter
 from .model import ParentWeld, Rail, Route, ScientificConfig, SplitKind, FixedSplitPattern, FixedWeldingBlock, canonical_routes
 
 
@@ -77,16 +77,7 @@ def generate_taskset(parents, config=ScientificConfig()):
                 raise ValueError(f'{parent.parent_id}: outside workspace: {parent.start}, {parent.end}')
         regions = (0., 1.)
         if not whole_eligible_rails(parent.start, parent.end, config):
-            dy = parent.end[1]-parent.start[1]
-            lo, hi = sorted((y-parent.start[1])/dy for y in config.by)
-            t = max(0., lo, min(.5, hi, 1.))
-            # Keep a boundary intersection inside the actual floating-point
-            # shared band too, rather than accepting an epsilon-outside cut.
-            while not config.by[0] <= parent.point(t)[1] <= config.by[1]:
-                adjusted = math.nextafter(t,(lo+hi)/2.)
-                if adjusted == t:
-                    raise ValueError(f'{parent.parent_id}: Y intersection is not representable inside shared band')
-                t = adjusted
+            t = max_min_y_split_parameter(parent, config)
             short = min(math.dist(parent.start,parent.point(t)),math.dist(parent.point(t),parent.end))
             if short <= .5 or not (0. < t < 1.):
                 raise ValueError(f'{parent.parent_id}: no legal fixed Y cut with both lengths >0.5m; '

@@ -178,6 +178,13 @@ def generate_y_split_patterns(
     parent: ParentWeld, config: ScientificConfig
 ) -> tuple[SplitPattern, ...]:
     """Return the finite Y line intersections and legal midpoint, deduplicated by t."""
+    if config.y_split_policy == 'WHOLE_FIRST_MAX_MIN_V1':
+        if whole_eligible_rails(parent.start, parent.end, config):
+            return ()
+        t = max_min_y_split_parameter(parent, config)
+        if (not 0. < t < 1. or min(t,1.-t)*parent.length+config.numeric_epsilon < config.min_child_length):
+            return ()
+        return (SplitPattern(parent.parent_id, SplitKind.Y_SPLIT, t, 'BY_MAX_MIN_V1', True),)
     dy = parent.end[1] - parent.start[1]
     sources: list[tuple[float, str]] = []
     if dy != 0.0:
@@ -207,6 +214,21 @@ def generate_y_split_patterns(
         SplitPattern(parent.parent_id, SplitKind.Y_SPLIT, t, point_id, mandatory)
         for t, point_id in kept
     )
+
+
+def max_min_y_split_parameter(parent: ParentWeld, config: ScientificConfig) -> float:
+    """Clamp the equal-length point to the segment's shared-Y interval."""
+    dy = parent.end[1]-parent.start[1]
+    if dy == 0.:
+        raise ValueError('horizontal weld needs no mandatory Y split')
+    lo, hi = sorted((y-parent.start[1])/dy for y in config.by)
+    t = min(min(1.,hi), max(max(0.,lo), .5))
+    while not config.by[0] <= parent.point(t)[1] <= config.by[1]:
+        adjusted = math.nextafter(t, (lo+hi)/2.)
+        if adjusted == t:
+            raise ValueError(f'{parent.parent_id}: Y intersection is not representable inside shared band')
+        t = adjusted
+    return t
 
 
 def generate_x_split_patterns(
@@ -516,6 +538,22 @@ def _global_line(operation: Operation, axis: int) -> tuple[float, float]:
 def continuous_interference(
     first: Operation, second: Operation, config: ScientificConfig
 ) -> bool:
+    if config.tcp_constraints:
+        if first.robot_id == second.robot_id or robot_rail(first.robot_id) is robot_rail(second.robot_id):
+            return False
+        lo, hi = max(first.start_time, second.start_time), min(first.end_time, second.end_time)
+        if hi < lo:
+            return False
+        vx, bx = _global_line(first, 0)
+        wx, cx = _global_line(second, 0)
+        band = _axis_band_interval(vx-wx, bx-cx, config.opposing_rail_dd+config.numeric_epsilon, lo, hi)
+        if band is None or band[0] > band[1]:
+            return False
+        vy, by = _global_line(first, 1)
+        wy, cy = _global_line(second, 1)
+        y0, y1 = (vy-wy)*band[0]+by-cy, (vy-wy)*band[1]+by-cy
+        minimum = 0.0 if y0*y1 <= 0.0 else min(abs(y0), abs(y1))
+        return minimum < config.opposing_rail_dd-config.numeric_epsilon
     lo = max(first.start_time, second.start_time)
     hi = min(first.end_time, second.end_time)
     if hi < lo:
@@ -547,7 +585,7 @@ def same_rail_order_violation(
         return False
     vl, bl = _global_line(left, 0)
     vr, br = _global_line(right, 0)
-    a, b = vl - vr, bl - br + config.interference_dx
+    a, b = vl - vr, bl - br + (config.same_rail_sd if config.tcp_constraints else config.interference_dx)
     if abs(a) <= 1.0e-15:
         maximum = b
     else:
@@ -556,7 +594,53 @@ def same_rail_order_violation(
 
 
 def operations_conflict(first: Operation, second: Operation, config: ScientificConfig) -> bool:
+    if config.tcp_constraints and first.robot_id == second.robot_id:
+        return False
     return continuous_interference(first, second, config) or same_rail_order_violation(first, second, config)
+
+
+def _tcp_forbidden_projection(robot_id, duration, start, end, fixed, config):
+    """Independent Python oracle: clip local operation-time rectangle.
+
+    u is candidate elapsed time, v is fixed elapsed time; start_time =
+    fixed.start_time + v - u. Strict unsafe faces must have an interior witness.
+    """
+    if robot_id == fixed.robot_id:
+        return None
+    va = tuple((end[k]-start[k])/duration if duration else 0.0 for k in range(2))
+    vb = tuple((fixed.end[k]-fixed.start[k])/fixed.duration if fixed.duration else 0.0 for k in range(2))
+    delta = tuple(start[k]-fixed.start[k] for k in range(2))
+    same = robot_id//2 == fixed.robot_id//2
+    if same:
+        sign = 1.0 if robot_id % 2 == 0 else -1.0
+        faces = [(-sign*va[0], sign*vb[0], sign*delta[0]+config.same_rail_sd-config.numeric_epsilon)]
+    else:
+        faces = []
+        for k in range(2):
+            limit = config.opposing_rail_dd + (config.numeric_epsilon if k == 0 else -config.numeric_epsilon)
+            faces.extend(((va[k], -vb[k], limit-delta[k]), (-va[k], vb[k], limit+delta[k])))
+    polygon = [(0.0, 0.0), (duration, 0.0), (duration, fixed.duration), (0.0, fixed.duration)]
+    for a, b, c in faces:
+        clipped = []
+        for p, q in zip(polygon, polygon[1:]+polygon[:1]):
+            fp, fq = a*p[0]+b*p[1]-c, a*q[0]+b*q[1]-c
+            if fp <= 0.0:
+                clipped.append(p)
+            if (fp <= 0.0) != (fq <= 0.0):
+                fraction = fp/(fp-fq)
+                clipped.append((p[0]+fraction*(q[0]-p[0]), p[1]+fraction*(q[1]-p[1])))
+        polygon = clipped
+        if not polygon:
+            return None
+    u = sum(p[0] for p in polygon)/len(polygon)
+    v = sum(p[1] for p in polygon)/len(polygon)
+    if same:
+        if sign*(delta[0]+va[0]*u-vb[0]*v)+config.same_rail_sd <= config.numeric_epsilon:
+            return None
+    elif abs(delta[1]+va[1]*u-vb[1]*v) >= config.opposing_rail_dd-config.numeric_epsilon:
+        return None
+    values = [fixed.start_time+p[1]-p[0] for p in polygon]
+    return min(values), max(values)
 
 
 def _polygon_projection(constraints: Sequence[tuple[float, float, float]], epsilon: float) -> tuple[float, float] | None:
@@ -613,6 +697,9 @@ def forbidden_start_intervals(
     config: ScientificConfig,
 ) -> tuple[tuple[float, float], ...]:
     """Project continuous conflict half-planes onto the candidate start-time axis."""
+    if config.tcp_constraints:
+        interval = _tcp_forbidden_projection(robot_id, duration, start, end, fixed, config)
+        return () if interval is None or interval[1] < ready else (interval,)
     base = _proximity_constraints(duration, start, end, fixed, ready, config)
     intervals: list[tuple[float, float]] = []
     projected = _polygon_projection(base, config.numeric_epsilon)

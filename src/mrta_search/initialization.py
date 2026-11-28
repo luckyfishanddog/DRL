@@ -1522,6 +1522,8 @@ def build_initial_solution(
     scope: FormalScope | None = None,
     certify: bool = True,
 ) -> InitializationResult:
+    from mrta_reference.scope import scope_for_config
+    scope = scope_for_config(scope,config)
     reference_evaluator = resolve_reference_evaluator(scope, reference_evaluator)
     if scope is not None and certifier is not certify_schedule:
         raise ValueError("formal initialization requires the common certifier")

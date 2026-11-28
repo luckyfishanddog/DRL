@@ -35,6 +35,7 @@ from .model import (
     ScheduleStatus,
     ScientificAmbiguityError,
     ScientificConfig,
+    TCP_SCIENTIFIC_CONFIG_V1,
     SplitKind,
     SplitPattern,
     WeldingBlock,
@@ -48,6 +49,7 @@ from .model import (
     DEVELOPMENT_NO_REPAIR_V1,
     NATIVE_PRIORITY_POLICY_ID,
 )
+from .scope import TCP_SCOPE_V1, TCP_EVENT_POLICY_ID
 from .oracle import (
     TinyOracleResult,
     tiny_scheduler_oracle,
@@ -84,6 +86,7 @@ from .scheduler import (
 )
 
 __all__ = [
+    "TCP_SCIENTIFIC_CONFIG_V1", "TCP_SCOPE_V1", "TCP_EVENT_POLICY_ID",
     "FormalScope", "FORMAL_SCOPE_V1", "FORMAL_SCOPE_V1_1", "FORMAL_SCOPE_V2",
     "EXPERIMENTAL_X_SPLIT_SCOPE_V1",
     "ACTIVE_FORMAL_SCOPE", "RunScientificIdentity",

@@ -86,7 +86,7 @@ def certify_template_schedule(templates_by_robot, schedule, config) -> Certifica
         completion.append(ready)
     for left, right in ((0, 1), (2, 3)):
         if left in first and right in first and (
-            first[left][0] + config.interference_dx > first[right][0] + config.numeric_epsilon
+            first[left][0] + (config.same_rail_sd if config.tcp_constraints else config.interference_dx) > first[right][0] + config.numeric_epsilon
         ):
             errors.append("illegal initial rail order")
     for index, a in enumerate(schedule.operations):
@@ -125,6 +125,22 @@ def _band(a: float, b: float, limit: float, lo: float, hi: float):
 
 
 def _interferes(first: Operation, second: Operation, config: ScientificConfig) -> bool:
+    if config.tcp_constraints:
+        if first.robot_id//2 == second.robot_id//2:
+            return False
+        lo, hi = max(first.start_time, second.start_time), min(first.end_time, second.end_time)
+        if hi < lo:
+            return False
+        a, b = _line(first, 0)
+        c, d = _line(second, 0)
+        interval = _band(a-c, b-d, config.opposing_rail_dd+config.numeric_epsilon, lo, hi)
+        if interval is None or interval[0] > interval[1]:
+            return False
+        a, b = _line(first, 1)
+        c, d = _line(second, 1)
+        y0, y1 = (a-c)*interval[0]+b-d, (a-c)*interval[1]+b-d
+        minimum = 0. if y0*y1 <= 0. else min(abs(y0), abs(y1))
+        return minimum < config.opposing_rail_dd-config.numeric_epsilon
     lo = max(first.start_time, second.start_time)
     hi = min(first.end_time, second.end_time)
     if hi < lo:
@@ -151,7 +167,7 @@ def _order_violation(first: Operation, second: Operation, config: ScientificConf
     vl, bl = _line(left, 0)
     vr, br = _line(right, 0)
     a = vl - vr
-    b = bl - br + config.interference_dx
+    b = bl - br + (config.same_rail_sd if config.tcp_constraints else config.interference_dx)
     return max(a * lo + b, a * hi + b) > config.numeric_epsilon
 
 
@@ -217,6 +233,30 @@ def certify_schedule(
         if parent is None:
             errors.append(f"{pattern.parent_id}: unknown parent")
             continue
+        if pattern.kind is SplitKind.FIXED:
+            # Reconstruct routed unions from declared immutable atom intervals,
+            # independently of the production block-map/merging implementation.
+            from .fixed_taskset import job_span
+            coverage = [0]*(len(pattern.cuts)-1)
+            for route in solution.routes:
+                for identifier in route.block_ids:
+                    if identifier.rsplit('::',1)[0] != parent.parent_id:
+                        continue
+                    try:
+                        _, lo, hi = job_span(identifier)
+                        if hi > len(coverage):
+                            raise ValueError('fixed interval outside parent')
+                        for j in range(lo,hi):
+                            coverage[j] += 1
+                            if route.robot_id not in pattern.fixed_eligible[j]:
+                                errors.append(f'R{route.robot_id}: fixed eligibility {identifier}')
+                        start, end = parent.point(pattern.cuts[lo]), parent.point(pattern.cuts[hi])
+                        blocks[identifier] = (parent.parent_id,start,end,math.dist(start,end))
+                    except (ValueError,IndexError):
+                        errors.append(f'invalid fixed job: {identifier}')
+            if any(count != 1 for count in coverage):
+                errors.append(f'{parent.parent_id}: fixed atomic coverage mismatch')
+            continue
         if formal_catalog is not None and not pattern_in_catalog(
             parent, pattern, formal_catalog, config
         ):
@@ -262,6 +302,12 @@ def certify_schedule(
                 midpoint = parent.point(0.5)
                 if config.by[0] - config.numeric_epsilon <= midpoint[1] <= config.by[1] + config.numeric_epsilon:
                     candidate_t.append((0.5, "MIDPOINT"))
+                if config.y_split_policy == 'WHOLE_FIRST_MAX_MIN_V1':
+                    if upper_whole or lower_whole:
+                        errors.append(f'{parent.parent_id}: Y split despite legal whole assignment')
+                    if dy:
+                        lo, hi = sorted((y-parent.start[1])/dy for y in config.by)
+                        candidate_t = [(min(hi,max(lo,.5)), 'BY_MAX_MIN_V1')]
                 kept = []
                 for value, point_id in candidate_t:
                     if not (0.0 < value < 1.0):
@@ -432,7 +478,7 @@ def certify_schedule(
             first_points[robot] = setup.start
     for left, right in ((0, 1), (2, 3)):
         if left in first_points and right in first_points:
-            if first_points[left][0] + config.interference_dx > first_points[right][0] + config.numeric_epsilon:
+            if first_points[left][0] + (config.same_rail_sd if config.tcp_constraints else config.interference_dx) > first_points[right][0] + config.numeric_epsilon:
                 errors.append(f"R{left}/R{right}: illegal initial order")
 
     all_operations = tuple(schedule.operations)

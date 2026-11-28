@@ -1,5 +1,153 @@
 # 原生调度统一 Cmax 重构记录
 
+## 2026-11-29：TCP 理论约束与操作级事件调度升级
+
+当前正式入口 `scripts/run_fixed_taskset_experiment.py`（WAG/HGA）和 `scripts/run_gnn_vns_br.py`（GNN）在本次正确性、oracle 和性能验收通过后，默认选择 `tcp_event_v1`。公共入口与各算法数组快速路径使用同一 Numba 内核；Python reference 仅作为 oracle。完整原始测量、逐例阻塞和文件清单见 [upgrade_report.json](../results/tcp_event_v1/upgrade_report.json)。
+
+### 审查结论与版本
+
+旧链为 `native_schedule → priority_schedule → _priority_arrays`；旧内核现原样保留为 `_legacy_priority_arrays`。它分别选择同轨两种路线优先级，再对跨轨冲突直接返回失败。原 `reference_schedule_optimized` 已有操作级事件派工并调用 `earliest_safe_start_optimized`；`dispatch_recovery.py` 已审查、无需修改，新生产循环不调用它，也不生成分支树或状态哈希。两条实现中的 WAIT 都保持当前 TCP。
+
+| 项目 | 历史版本 | 新正式版本 |
+|---|---|---|
+| 科学配置 | LEGACY_SCIENTIFIC_CONFIG_V1 | TCP_SCIENTIFIC_CONFIG_V1 |
+| scope | FORMAL_SCOPE_V2 | TCP_SCOPE_V1 |
+| policy | NATIVE_PRIORITY_FOUR_ROBOTS | NATIVE_TCP_OPERATION_EVENT_V1 |
+| 同轨 | 0.5m 顺序约束，另叠加 0.5×0.5m 邻近矩形 | 仅 `x_right-x_left >= SD=3.5m` |
+| 对轨 | `abs(dx)<=0.5 AND abs(dy)<=0.5` | 冲突为 `abs(dx)<=DD=3.0 AND abs(dy)<DD`，不施加同轨顺序 |
+| Y 共享带 | [5.5,6.5] | [5,7] |
+| Y 拆分 | 历史有限候选/固定任务规则 | 能整条分配就不做 Y 拆分；否则最大化最短子段 |
+
+工作区仍为 20m×12m；上轨 R0/R1，下轨 R2/R3。同轨沿用项目初始部署中的 R0/R2 在左、R1/R3 在右的约定。没有增加独立外部轴、关节状态或等待姿态。
+
+数值语义：同轨冲突为间距 `<SD-epsilon`；对轨冲突为 `abs(dx)<=DD+epsilon AND abs(dy)<DD-epsilon`。时间端点闭合；MOVE/WELD 按连续匀速 TCP 线段检查，SETUP/POST/WAIT 原地占位。空路线不部署；最终 POST 的闭端点之后按既有任务期策略释放占位。没有采样近似或 fastmath。
+
+Y 切点先把共享带投影为父焊缝参数区间，再取 `t*=clamp(0.5,lo,hi)`，因此最大化 `min(t,1-t)*L`。之后继续使用原长段规则（L>5m，n=ceil(L)-1，等分子段严格大于1m）；X 的 0.5m 偏移规则不变。原父几何与排样划分未改变，新原子域从原 JSONL 在内存中重建，不复用旧原子快照。
+
+| 划分 | 排样数 | 父焊缝数 | 新原子数 | 新 Y 拆分父数 |
+|---|---:|---:|---:|---:|
+| train | 40 | 3749 | 6418 | 21 |
+| validation | 10 | 936 | 1669 | 3 |
+| test | 20 | 2060 | 3200 | 40 |
+
+### 调度与生产实现
+
+1. 每机仅提出下一操作，预计算 SETUP+WELD+POST 的 remaining_processing suffix。
+2. 在其他机器已提交轨迹上计算最早安全开始时刻，并验证延迟期间的当前 TCP WAIT。
+3. 按 `(earliest_start,-remaining_processing,-current_completion_time,robot_id)` 选一项。
+4. 插入原地 WAIT，提交操作并更新游标、完工时间；重新考虑全部四机，直到完成或无可用候选。
+
+Numba 循环使用九列数值操作数组与时间状态。连续干涉由局部操作时间矩形的半平面裁剪及起始时刻投影解析求解；逐机时间数组通过完工时间二分索引定位有关操作。候选缓存只有在新提交操作与候选及其 WAIT 都不冲突时复用；持续缓存包含完整科学配置、scope、几何、路线和方向。显式方向原样保留；没有显式方向时，共用最小空走 DP、全四机初始合法性和字典序规则。
+
+WAG 的路线组合快速评分、HGA 的整条个体评分/协调 VND、GNN 的 FixedWorkspace 和其他公共正式评价路径均已接通。HGA 的旧同轨 pair/prefix 剪枝只在旧 policy 生效：对轨会互相改变 WAIT 后，该独立性假设不再成立。GNN 网络结构、M1–M6、原搜索算子与权重未改。
+
+### 正确性结果
+
+共 **79 项不同的针对性测试通过**：默认切换后整个 `tests/test_scheduler_equivalence.py` **71 passed，50.19秒**，另有 8 项旧 WAG/HGA 数值快速路径回归。覆盖要求中的同轨顺序/越位、对轨闭 X/开 Y 边界、epsilon、擦边、原地 WAIT、MOVE/WELD 连续交叉、同时操作、零时长、初始冲突、240 组四机随机轨迹，以及三算法数值入口与公共入口一致、固定任务独立认证、新 Y 规则和版本化加载。
+
+3000 个候选逐一比较了 Python/Numba 的状态、操作种类、完整 TCP 时间线与四机完工时间，**0 项不一致**。正常搜索没有调用 Python oracle。新旧正式 profile、结果/模型路径及新任务加载也完成了实际只读 smoke；读取旧 checkpoint 前后的大小与修改时间不变。
+
+未声称全仓历史测试全绿。早期扩展回归在旧 `test_interference_scheduler.py::test_formal_task_horizon_empty_initial_post_and_same_rail_release` 的“旧固定优先级 canonical JSON 等于 Python 操作级 ID”断言处失败；该历史断言仍保留。这里报告的是上述明确范围的通过结果。
+
+### 十一个历史 DEADLOCK 重建复放
+
+来源是 `results/gnn_weld_layout_comparison.csv` 中全部 11 条失败。按原模型/规则重建后，**11/11 的逐机加工量和 MOVE 总量吻合**；没有用这些案例调整正式测试集。旧 CSV 未保存路线与方向，且原 B32 在升级前已被删除，因此不能证明逐条原始路线身份。以下是保留历史任务分段、只替换调度物理约束的重建结果；新 Y 任务域兼容性在 JSON 另列。
+
+| 排样 | 原方法 | 新调度结果 | 剩余原因 |
+|---|---|---|---|
+| test_05 | RULE/BEAM | INFEASIBLE | initial TCP constraints R0/R1 |
+| test_06 | GNN_VNEXT_WORKLOAD | DEADLOCK | 已提交轨迹阻塞下一操作或其原地 WAIT；逐机操作 ID 见 JSON |
+| test_11 | GNN_VNEXT_WORKLOAD | INFEASIBLE | initial TCP constraints R1/R3 |
+| test_13 | GNN_VNEXT | DEADLOCK | 已提交轨迹阻塞下一操作或其原地 WAIT；逐机操作 ID 见 JSON |
+| test_16 | RULE/BEAM | INFEASIBLE | initial TCP constraints R2/R3 |
+| test_17 | GNN_VNEXT | DEADLOCK | 已提交轨迹阻塞下一操作或其原地 WAIT；逐机操作 ID 见 JSON |
+| test_17 | GNN_VNEXT_WORKLOAD | INFEASIBLE | initial TCP constraints R1/R3 |
+| test_19 | RULE/BEAM | DEADLOCK | 已提交轨迹阻塞下一操作或其原地 WAIT；逐机操作 ID 见 JSON |
+| test_19 | GNN_VNEXT | DEADLOCK | 已提交轨迹阻塞下一操作或其原地 WAIT；逐机操作 ID 见 JSON |
+| test_19 | GNN_VNEXT_WORKLOAD | DEADLOCK | 已提交轨迹阻塞下一操作或其原地 WAIT；逐机操作 ID 见 JSON |
+| test_20 | RULE/BEAM | DEADLOCK | 已提交轨迹阻塞下一操作或其原地 WAIT；逐机操作 ID 见 JSON |
+
+重建恢复 **0/11**：4 条初始位置违反 SD/DD，7 条在该确定性派工下无法继续。DEADLOCK 不证明物理上不存在其他顺序的解。本次没有引入回溯或等待姿态搜索来改写这一结果。
+
+### 三内核实际测速
+
+指定解释器、单线程、同一 3000 个数值候选及显式方向，无解缓存命中；输入几何表预先准备，A/C 含模板生成，B 的 Python 模板预建。A 仍采用旧干涉模型，B/C 采用新 TCP 模型，因此不能把这张速度表解释为模型质量或可行率优劣。候选预先由 TRAIN 焊缝数四分位、1500 个真实构造候选、1440 个解析可行走廊候选与 60 个动态冲突候选组成。
+
+| 实现 | 中位 ms | P95 ms | evaluations/s | 3000 条合计 s |
+|---|---:|---:|---:|---:|
+| A 旧 Numba 固定优先级 | 1.072 | 3.021 | 745.70 | 4.023 |
+| B Python 操作级 oracle | 43.439 | 251.452 | 6.57 | 456.518 |
+| C 新 Numba 操作级 | 0.376 | 0.574 | 2723.57 | 1.101 |
+
+首次调用（含该显式方向签名的 JIT）另计：旧 Numba **7.890s**，新 Numba **6.410s**。Python 无 JIT。首次编译未计入表中稳态统计；算法其他签名另在对照预热中编译。
+
+新/旧中位比 **0.350**，P95 比 **0.190**，通过 <=1.3 / <=1.5 目标。1440 条完整可行子集的中位比 **0.449**、P95 比 **0.340**，因此验收不依赖初始冲突的快速拒绝。
+
+| 父焊缝数（各750条） | A 中位 ms | B 中位 ms | C 中位 ms | C P95 ms |
+|---|---:|---:|---:|---:|
+| 56 | 0.483 | 39.375 | 0.288 | 0.423 |
+| 85 | 0.998 | 101.291 | 0.366 | 0.562 |
+| 99 | 1.303 | 16.198 | 0.248 | 0.476 |
+| 132 | 2.367 | 124.887 | 0.507 | 0.691 |
+
+B/C 均为 1440 FEASIBLE、1185 DEADLOCK、375 初始 INFEASIBLE。此批 1500 个真实构造候选在新约束下均失败；完整可行子集来自解析构造。该范围限制已保留，不能外推 SCI 整体吞吐量或实际求解成功率。
+
+### 同60秒上限的算法对照
+
+独立选择原 TRAIN 中最小/中位父焊缝数的 train_15（56）/train_34（90），seed=20261129；三算法传入同一个 TCP 配置和 scope。额外预热 40.826s 不计入在线上限。GNN 只读旧 `gnn_vns_br_atomic_16d_scale3000.pt`，没有重训，也没有把旧训练标签混为新配置标签。
+
+| 排样 | 算法 | 状态 | Cmax s | 实际在线 s | 协调调用 |
+|---|---|---|---:|---:|---:|
+| train_15 | GNN | DEADLOCK | — | 1.478 | 61 |
+| train_15 | WAG+VNS | FEASIBLE | 4549.923 | 60.016 | 2174 |
+| train_15 | HGA | NO_TIMELY_FEASIBLE_SOLUTION | — | 60.019 | 16984 |
+| train_34 | GNN | DEADLOCK | — | 1.863 | 92 |
+| train_34 | WAG+VNS | NO_TIMELY_FEASIBLE_SOLUTION | — | 0.448 | 399 |
+| train_34 | HGA | NO_TIMELY_FEASIBLE_SOLUTION | — | 60.022 | 11020 |
+
+60秒是上限：GNN 按原逻辑在局部最优提前结束，train_34 的 WAG 初始化失败后结束；没有补时或隐瞒早停。最长不可抢占工作超限约 0.022s。三个返回候选（两个 GNN DEADLOCK 与一个 WAG FEASIBLE）均与公共评价器复算一致；WAG 可行解另通过独立连续认证。HGA 无及时可行解，其固定/方向优化数值分支的公共内核等价性由单测验证。没有把无解填为有限 Cmax，也不声称算法质量通过。
+
+### 复现与历史保护
+
+正式入口默认 `MRTA_SCIENCE_VERSION=tcp_event_v1`；旧入口复现设置 `MRTA_SCIENCE_VERSION=native_priority`。底层 `ScientificConfig()` 的历史默认和历史 JSON 身份保留；新代码可显式导入 `TCP_SCIENTIFIC_CONFIG_V1`、`TCP_SCOPE_V1`。新结果使用 `results/tcp_event_v1/`，未来新训练目标使用 `models/tcp_event_v1/`，当前没有创建 checkpoint。只读推理回用旧权重时，输出明确记录来源。
+
+```powershell
+& 'D:\pybullet_test\.venv\Scripts\python.exe' -B -u -X utf8 scripts/benchmark_tcp_scheduler.py --phase benchmark --count 3000
+& 'D:\pybullet_test\.venv\Scripts\python.exe' -B -u -X utf8 scripts/benchmark_tcp_scheduler.py --phase history
+& 'D:\pybullet_test\.venv\Scripts\python.exe' -B -u -X utf8 scripts/benchmark_tcp_scheduler.py --phase experiments --budget 60
+```
+
+上述验证脚本只向 stdout 输出，当前结果由已批准的单个 JSON 报告集中保存。没有训练、3000排样教师生成、完整 SCI、参数大优化、Git 提交/推送，或新增 hash/manifest/冻结 contract/gate。
+
+### 修改文件清单
+
+- `src/mrta_reference/model.py`
+- `src/mrta_reference/scope.py`
+- `src/mrta_reference/geometry.py`
+- `src/mrta_reference/scheduler.py`
+- `src/mrta_reference/tcp_scheduler.py`（已确认必要后新增）
+- `src/mrta_reference/fixed_taskset.py`
+- `src/mrta_reference/certifier.py`
+- `src/mrta_reference/__init__.py`
+- `src/mrta_baselines/common.py`
+- `src/mrta_baselines/wag_vns.py`
+- `src/mrta_baselines/hga.py`
+- `src/mrta_search/gnn_vns_br.py`
+- `src/mrta_search/direction.py`
+- `src/mrta_search/pipeline.py`
+- `src/mrta_search/initialization.py`
+- `scripts/run_fixed_taskset_experiment.py`
+- `scripts/run_gnn_vns_br.py`
+- `scripts/benchmark_tcp_scheduler.py`（已确认必要后新增）
+- `tests/test_scheduler_equivalence.py`
+- `README.md`
+- `docs/UNIFIED_NATIVE_CMAX_REPORT.md`
+- `results/tcp_event_v1/upgrade_report.json`（已确认必要后新增）
+
+仅新增已批准的三个文件，均远小于100MB；其余为既有文件修改。下文为原2026-11-26历史记录，数值与当时口径保留。
+
+## 2026-11-26历史记录
+
 日期：2026-11-26。目录：`D:\pybullet_test\MRTA_GA\DRL`。解释器：`D:\pybullet_test\.venv\Scripts\python.exe`。
 
 本轮删除 B32，实现当前算法搜索与最终输出共用已有 Numba 原生调度内核。未训练模型、未生成排样、未运行完整算法实验、未提交或推送 GitHub。固定原子任务切分、资格、连续合并、准备/处理时间和 GNN 图及网络保持原有实现。旧 ALNS 后续不使用，按用户最新要求停止相关工作，撤回为其额外调整的测试时限，不计入下述验证结果。

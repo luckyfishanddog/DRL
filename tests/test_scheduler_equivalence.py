@@ -25,6 +25,330 @@ from mrta_search import SearchConfig, run_bounded_sa_oi
 
 FAST = ScientificConfig(weld_speed=1.0, empty_speed=1.0, t_pre=1.0, t_post=1.0)
 
+TCP_FAST = replace(FAST, interference_model='TCP_SD_DD_V1')
+
+
+def _tcp_row(operation, node=0):
+    import numpy as np
+    kinds = (OperationKind.MOVE, OperationKind.SETUP, OperationKind.WELD, OperationKind.POST, OperationKind.WAIT)
+    return np.array((operation.duration, *operation.start, *operation.end,
+                     operation.start_time, operation.end_time, node, kinds.index(operation.kind)), float)
+
+
+def _tcp_pair(a, b, expected, config=TCP_FAST):
+    from mrta_reference.geometry import operations_conflict
+    from mrta_reference.tcp_scheduler import tcp_conflict
+    assert operations_conflict(a, b, config) is expected
+    assert bool(tcp_conflict(_tcp_row(a), _tcp_row(b), a.robot_id, b.robot_id,
+                            config.same_rail_sd, config.opposing_rail_dd, config.numeric_epsilon)) is expected
+
+
+def _tcp_compare(templates, config=TCP_FAST):
+    import numpy as np
+    from mrta_reference.tcp_scheduler import tcp_dispatch_templates, numeric_parameters
+    from mrta_reference.certifier import certify_template_schedule
+    oracle = reference_schedule_from_templates_optimized(templates, config)
+    arrays = [np.array([_tcp_row(op, k) for k, op in enumerate(templates.get(r, ()))], float).reshape((-1, 9))
+              for r in range(4)]
+    value, rows, completion, code = tcp_dispatch_templates(arrays, numeric_parameters(config))
+    expected = ScheduleStatus.FEASIBLE if code == 0 else ScheduleStatus.INFEASIBLE if code == 1 else ScheduleStatus.DEADLOCK
+    assert oracle.status is expected
+    if code == 1:
+        return oracle, rows
+    assert completion == pytest.approx(oracle.robot_completion, abs=1.e-7)
+    assert (math.isfinite(value)) == oracle.feasible
+    if oracle.feasible:
+        assert value == pytest.approx(oracle.cmax, abs=1.e-7)
+        if not any(op.kind is OperationKind.WAIT for group in templates.values() for op in group):
+            report = certify_template_schedule(templates, oracle, config)
+            assert report.certified, report.errors
+    kinds = (OperationKind.MOVE, OperationKind.SETUP, OperationKind.WELD, OperationKind.POST, OperationKind.WAIT)
+    for r in range(4):
+        python_rows = sorted((op for op in oracle.operations if op.robot_id == r),
+                             key=lambda op: (op.start_time, op.end_time, op.sequence_index))
+        assert len(rows[r]) == len(python_rows)
+        for row, op in zip(rows[r], python_rows):
+            assert kinds[int(row[8])] is op.kind
+            assert row[:7] == pytest.approx(_tcp_row(op)[:7], abs=1.e-7)
+    return oracle, rows
+
+
+def _tcp_stationary(robot, point, begin=0., end=10., kind=OperationKind.WAIT):
+    return Operation(f'R{robot}:stationary', robot, kind, begin, end, point, point, 0)
+
+
+def _assert_native_matches_legacy_arrays(solution, directions):
+    from mrta_baselines.wag_vns import priority_schedule
+    actual = scheduler_module.native_schedule(solution, FAST, orientations=directions)
+    expected = priority_schedule(solution, FAST,
+        directions=tuple(tuple(directions.get(r, ())) for r in range(4)))
+    assert actual.status is expected.status
+    assert actual.operations == expected.operations
+    assert actual.cmax == expected.cmax
+    assert actual.robot_completion == expected.robot_completion
+    assert actual.directions == expected.directions
+
+
+def test_tcp_same_rail_spacing_equality_and_y_independence():
+    _tcp_pair(_tcp_stationary(0, (1., 10.)), _tcp_stationary(1, (4.5, 10.)), False)
+    _tcp_pair(_tcp_stationary(0, (1., 10.)), _tcp_stationary(1, (4.4, 0.)), True)
+    _tcp_pair(_tcp_stationary(2, (1., 0.)), _tcp_stationary(3, (4.5, 0.)), False)
+    # This also proves the legacy 0.5 x 0.5 rectangle is not overlaid.
+    _tcp_pair(_tcp_stationary(0,(1.,10.)),_tcp_stationary(1,(1.2,10.)),False,
+              replace(TCP_FAST,same_rail_sd=.1))
+
+
+def test_tcp_overtaking_is_rejected_continuously():
+    moving = Operation('cross-order', 0, OperationKind.MOVE, 0., 10., (1., 10.), (11., 10.), 0)
+    _tcp_pair(moving, _tcp_stationary(1, (8., 1.)), True)
+    result, _ = _tcp_compare({0: (moving,), 1: (_tcp_stationary(1, (8., 1.)),)})
+    assert result.status is ScheduleStatus.DEADLOCK
+
+
+@pytest.mark.parametrize('dx,dy,expected', [(3., 2.9, True), (3., 3., False),
+    (0., 3., False), (3.01, 0., False), (-3., -2.9, True), (0., 0., True)])
+def test_tcp_opposing_rectangle_boundaries(dx, dy, expected):
+    _tcp_pair(_tcp_stationary(0, (5., 7.)), _tcp_stationary(2, (5.+dx, 7.+dy)), expected)
+
+
+def test_tcp_numeric_epsilon_boundaries():
+    eps = TCP_FAST.numeric_epsilon
+    _tcp_pair(_tcp_stationary(0, (1., 10.)), _tcp_stationary(1, (4.5-.5*eps, 10.)), False)
+    _tcp_pair(_tcp_stationary(0, (1., 10.)), _tcp_stationary(1, (4.5-10*eps, 10.)), True)
+    _tcp_pair(_tcp_stationary(0, (5., 7.)), _tcp_stationary(2, (8.+.5*eps, 7.)), True)
+    _tcp_pair(_tcp_stationary(0, (5., 7.)), _tcp_stationary(2, (8., 10.-.5*eps)), False)
+
+
+def test_tcp_move_weld_conflict_between_safe_endpoints():
+    move = Operation('moving', 0, OperationKind.MOVE, 0., 10., (0., 7.), (10., 7.), 0)
+    weld = Operation('welding', 2, OperationKind.WELD, 0., 10., (10., 5.), (0., 5.), 0)
+    _tcp_pair(move, weld, True)
+    # Neither endpoint alone detects this conflict.
+    assert abs(move.start[0]-weld.start[0]) > 3.
+    assert abs(move.end[0]-weld.end[0]) > 3.
+    result, rows = _tcp_compare({0:(move,), 2:(weld,)})
+    # Delaying the MOVE would make its current TCP collide with the committed
+    # WELD. A stationary WAIT cannot repair that route under this dispatch.
+    assert result.status is ScheduleStatus.DEADLOCK
+
+
+def test_tcp_inserted_wait_stays_at_current_tcp():
+    move = Operation('moving', 0, OperationKind.MOVE, 0., 10., (0.,7.), (10.,7.), 0)
+    weld = Operation('welding', 2, OperationKind.WELD, 0., 2., (5.,5.), (5.,7.), 0)
+    result, rows = _tcp_compare({0:(move,), 2:(weld,)})
+    assert result.feasible
+    waits = [row for group in rows for row in group if row[8] == 4.]
+    assert waits and all(tuple(row[1:3]) == tuple(row[3:5]) for row in waits)
+    assert tuple(waits[0][1:3]) == (0.,7.)
+
+
+def test_tcp_close_x_safe_y_parallel_and_simultaneous_operations():
+    result, rows = _tcp_compare({0: (_tcp_stationary(0, (1., 10.)),),
+        1: (_tcp_stationary(1, (8., 10.)),), 2: (_tcp_stationary(2, (1., 7.)),),
+        3: (_tcp_stationary(3, (8., 7.)),)})
+    assert result.feasible and result.cmax == 10.
+    assert all(group[0, 5] == 0. for group in rows)
+
+
+@pytest.mark.parametrize('positions', [((1., 10.), (4., 1.), 1), ((1., 7.), (1., 5.), 2)])
+def test_tcp_initial_conflict(positions):
+    a, b, r = positions
+    result, _ = _tcp_compare({0:(_tcp_stationary(0, a),), r:(_tcp_stationary(r, b),)})
+    assert result.status is ScheduleStatus.INFEASIBLE
+
+
+def test_tcp_zero_duration_and_closed_time_boundary():
+    a = _tcp_stationary(0, (1., 7.), 10., 10.)
+    b = _tcp_stationary(2, (1., 5.), 0., 10.)
+    _tcp_pair(a, b, True)
+    _tcp_pair(replace(a, start_time=10.+1.e-6, end_time=10.+1.e-6), b, False)
+
+
+def test_tcp_opposing_xy_boundary_grazing_is_safe():
+    fixed=_tcp_stationary(0,(0.,0.),0.,2.)
+    moving=Operation('grazing',2,OperationKind.MOVE,0.,2.,(4.,2.),(2.,4.),0)
+    _tcp_pair(fixed,moving,False)
+
+
+def test_tcp_random_mixed_oracle_and_numba_equivalence():
+    rng = random.Random(20261129)
+    for case in range(240):
+        templates = {}
+        for r, point in enumerate(((1.,10.), (15.,10.), (1.,1.), (15.,1.))):
+            points = [point]+[(rng.uniform(0.,20.), rng.uniform(0.,12.)) for _ in range(rng.randrange(1,5))]
+            ops = []
+            cursor = 0.
+            for k, (a,b) in enumerate(zip(points, points[1:])):
+                kind = OperationKind.MOVE if rng.random() < .5 else OperationKind.WELD
+                duration = math.dist(a,b)
+                ops.append(Operation(f'R{r}:{k}', r, kind, cursor, cursor+duration, a,b,len(ops)))
+                cursor += duration
+                if rng.random() < .3:
+                    ops.append(Operation(f'R{r}:{k}:SETUP',r,OperationKind.SETUP,cursor,cursor+1.,b,b,len(ops)))
+                    cursor += 1.
+            templates[r] = tuple(ops)
+        _tcp_compare(templates)
+
+
+def test_tcp_identity_keeps_legacy_configuration_and_scope():
+    from mrta_reference.model import TCP_SCIENTIFIC_CONFIG_V1
+    from mrta_reference.scope import TCP_SCOPE_V1, FORMAL_SCOPE_V2
+    old = ScientificConfig()
+    assert 'same_rail_sd' not in old.scientific_mapping()
+    assert 'interference_model' not in old.scientific_mapping()
+    assert old.scientific_hash != TCP_SCIENTIFIC_CONFIG_V1.scientific_hash
+    assert FORMAL_SCOPE_V2.reference_scheduler_policy_id == 'NATIVE_PRIORITY_FOUR_ROBOTS'
+    assert TCP_SCOPE_V1.reference_scheduler_policy_id == 'NATIVE_TCP_OPERATION_EVENT_V1'
+    assert TCP_SCOPE_V1.scope_hash != FORMAL_SCOPE_V2.scope_hash
+
+
+@pytest.mark.parametrize('start,end,expected', [((2.,4.),(2.,8.),.5),
+    ((2.,0.),(2.,8.),5./8.), ((2.,4.),(2.,12.),3./8.),
+    ((2.,8.),(2.,0.),3./8.)])
+def test_tcp_y_shared_band_maximizes_shorter_child(start,end,expected):
+    from mrta_reference.model import TCP_SCIENTIFIC_CONFIG_V1
+    from mrta_reference.fixed_taskset import generate_taskset
+    config=TCP_SCIENTIFIC_CONFIG_V1
+    parent=ParentWeld('Y',start,end)
+    assert config.by == (5.,7.)
+    pattern,=generate_y_split_patterns(parent,config)
+    assert pattern.mandatory and pattern.t == pytest.approx(expected)
+    assert 5. <= parent.point(pattern.t)[1] <= 7.
+    taskset=generate_taskset((parent,),config)
+    # Long splitting happens after Y and retains the optimal regional cut.
+    assert any(task.u_end == pytest.approx(expected) for task in taskset.tasks)
+    for i in range(1001):
+        t=i/1000.
+        if 5. <= parent.point(t)[1] <= 7.:
+            assert min(t,1.-t) <= min(expected,1.-expected)+1.e-12
+
+
+@pytest.mark.parametrize('start,end', [((2.,5.),(2.,8.)),((2.,4.),(2.,7.)),((2.,5.),(2.,7.))])
+def test_tcp_y_whole_assignment_precedes_splitting(start,end):
+    from mrta_reference.model import TCP_SCIENTIFIC_CONFIG_V1
+    from mrta_reference.fixed_taskset import generate_taskset
+    config=TCP_SCIENTIFIC_CONFIG_V1
+    parent=ParentWeld('whole',start,end)
+    assert generate_y_split_patterns(parent,config) == ()
+    taskset=generate_taskset((parent,),config)
+    assert taskset.statistics['y_split_count'] == 0
+    assert len(taskset.tasks)==1
+
+
+def test_tcp_gnn_wag_hga_and_public_entry_share_numeric_evaluator(monkeypatch):
+    import numpy as np
+    from mrta_reference.fixed_taskset import generate_taskset
+    from mrta_reference.model import TCP_SCIENTIFIC_CONFIG_V1
+    from mrta_reference.scope import TCP_SCOPE_V1, TCP_EVENT_POLICY_ID
+    from mrta_reference.tcp_scheduler import tcp_event_arrays
+    from mrta_baselines.wag_vns import priority_schedule
+    from mrta_baselines.hga import _fixed_native_update, _native_update
+    from mrta_search.gnn_vns_br import FixedWorkspace
+    from mrta_reference.certifier import certify_schedule
+    config=TCP_SCIENTIFIC_CONFIG_V1
+    parents=tuple(ParentWeld(f'p{r}',point,(point[0]+1.,point[1])) for r,point in
+                  enumerate(((1.,10.),(12.,10.),(1.,1.),(12.,1.))))
+    parents+=tuple(ParentWeld(f'q{r}',(point[0]+2.,point[1]),(point[0]+3.,point[1])) for r,point in
+                   enumerate(((1.,10.),(12.,10.),(1.,1.),(12.,1.))))
+    taskset=generate_taskset(parents,config)
+    workspace=FixedWorkspace(taskset,config)
+    w=workspace.numeric
+    routes=[np.array([workspace.index[f'p{r}::seg_000'],workspace.index[f'q{r}::seg_000']],np.int64) for r in range(4)]
+    bits=[np.zeros(2,np.int64) for _ in range(4)]
+    def forbidden(*args,**kwargs):
+        raise AssertionError('production search called Python oracle')
+    monkeypatch.setattr(scheduler_module,'reference_schedule_optimized',forbidden)
+    state=workspace.evaluate(routes,bits)
+    solution=workspace.solution(state)
+    shared=tcp_event_arrays(routes,w.travel,w.processing,w.points,w.parameters,bits)
+    gnn_schedule=workspace.schedule_result(state)
+    wag_schedule=priority_schedule(solution,config,directions=bits)
+    public=scheduler_module.native_schedule(solution,config,scope=TCP_SCOPE_V1,orientations=dict(enumerate(bits)))
+    for result in (gnn_schedule,wag_schedule,public):
+        assert result.feasible and result.cmax == shared[0]
+        assert result.robot_completion == tuple(shared[3])
+        assert result.reference_policy_id == TCP_EVENT_POLICY_ID
+        certificate=certify_schedule(solution,result,config,scope=TCP_SCOPE_V1)
+        assert certificate.certified,certificate.errors
+    empty=[np.empty((0,9)) for _ in range(4)]
+    value,ops,pairs,_,_=_fixed_native_update(routes,bits,w.points,w.processing,w.parameters,
+        empty,np.zeros(2),empty,empty,np.ones(4,np.bool_),math.inf)
+    assert value == shared[0]
+    for a,b in zip(ops,shared[2]):
+        np.testing.assert_array_equal(a,b)
+    value,_,ops,_=_native_update(routes,w.travel,w.processing,w.points,w.parameters,bits,
+        empty,np.zeros(2),np.ones(4,np.bool_),math.inf)
+    assert value == shared[0]
+    for a,b in zip(ops,shared[2]):
+        np.testing.assert_array_equal(a,b)
+
+
+def test_tcp_direction_dp_matches_independent_python_rule():
+    import numpy as np
+    from mrta_reference.model import TCP_SCIENTIFIC_CONFIG_V1
+    from mrta_reference.scope import TCP_SCOPE_V1
+    from mrta_reference.tcp_scheduler import tcp_select_directions,numeric_parameters
+    from mrta_baselines.wag_vns import _tables_for
+    from mrta_search.direction import optimize_directions_with_initial_feasibility
+    config=TCP_SCIENTIFIC_CONFIG_V1
+    parents=(ParentWeld('a',(1.,10.),(2.,10.)),ParentWeld('b',(4.,10.),(3.,10.)),
+             ParentWeld('c',(12.,1.),(13.,1.)))
+    solution=canonicalize(parents,tuple(SplitPattern(p.parent_id,SplitKind.WHOLE) for p in parents),
+                          {0:('a::whole','b::whole'),3:('c::whole',)},config,scope=TCP_SCOPE_V1)
+    ids,index,points,travel,processing=_tables_for(block_map(solution,config),config)
+    routes=[np.array([index[b] for b in route.block_ids],np.int64) for route in solution.routes]
+    actual=tcp_select_directions(routes,travel,points,numeric_parameters(config))
+    expected=optimize_directions_with_initial_feasibility(solution,config)
+    assert tuple(tuple(map(int,bits)) for bits in actual) == expected.directions
+    oracle=reference_schedule_optimized(solution,config)
+    native=scheduler_module.native_schedule(solution,config,scope=TCP_SCOPE_V1)
+    _assert_schedule_equivalent(oracle,native,config)
+
+
+def test_tcp_other_formal_algorithms_resolve_matching_scope():
+    from mrta_reference.model import TCP_SCIENTIFIC_CONFIG_V1
+    from mrta_reference.scope import TCP_SCOPE_V1,FORMAL_SCOPE_V2,scope_for_config
+    assert scope_for_config(FORMAL_SCOPE_V2,TCP_SCIENTIFIC_CONFIG_V1) is TCP_SCOPE_V1
+    assert scope_for_config(FORMAL_SCOPE_V2,ScientificConfig()) is FORMAL_SCOPE_V2
+    assert scope_for_config(None,TCP_SCIENTIFIC_CONFIG_V1) is None
+
+
+def test_tcp_formal_entry_profiles_and_result_paths_preserve_history(monkeypatch):
+    import sys
+    from pathlib import Path
+    script_directory=str(Path(__file__).resolve().parents[1]/'scripts')
+    monkeypatch.syspath_prepend(script_directory)
+    import run_fixed_taskset_experiment as entry
+    old,old_scope=entry.scientific_profile('native_priority')
+    new,new_scope=entry.scientific_profile('tcp_event_v1')
+    assert old.by == (5.5,6.5) and not old.tcp_constraints
+    assert old_scope.reference_scheduler_policy_id == 'NATIVE_PRIORITY_FOUR_ROBOTS'
+    assert new.by == (5.,7.) and new.tcp_constraints
+    assert new_scope.reference_scheduler_policy_id == 'NATIVE_TCP_OPERATION_EVENT_V1'
+    monkeypatch.setattr(entry,'CONFIG',new)
+    monkeypatch.setattr(entry,'EXPERIMENT_SCOPE',new_scope)
+    assert not entry.complete_budget({'status':'FEASIBLE','diagnostic':'{}'},'hga')
+
+
+def test_tcp_formal_task_loader_rebuilds_y_domain_without_historical_snapshot(monkeypatch):
+    import io,json
+    from pathlib import Path
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1]/'scripts'))
+    import run_fixed_taskset_experiment as entry
+    from mrta_reference.model import TCP_SCIENTIFIC_CONFIG_V1
+    class GeometryInput:
+        def __truediv__(self,component):return self
+        def open(self,**kwargs):
+            return io.StringIO(json.dumps(dict(layout_id='same_parent_geometry',
+                parents=[dict(parent_id='Y',start=[2.,0.],end=[2.,8.])]))+'\n')
+        def read_text(self,**kwargs):raise AssertionError('new science read the historical atom snapshot')
+    monkeypatch.setattr(entry,'ROOT',GeometryInput())
+    monkeypatch.setattr(entry,'CONFIG',TCP_SCIENTIFIC_CONFIG_V1)
+    loaded=entry.load_tasksets()
+    assert [split for split,_,_ in loaded] == ['train','validation','test']
+    for _,_,tasks in loaded:
+        assert tasks.patterns[0].cuts == (0.,5./8.,1.)
+
 
 @pytest.mark.parametrize("index", (0, 2, 3))
 @pytest.mark.parametrize("level", (1, 2))
@@ -532,8 +856,7 @@ def test_y_split_empty_route_wait_and_same_rail_boundary_differentials() -> None
         )
         baseline = reference_schedule_optimized(solution, FAST, orientations=directions)
         if baseline.feasible:
-            assert scheduler_module.native_schedule(
-                solution, FAST, orientations=directions).canonical_json() == baseline.canonical_json()
+            _assert_native_matches_legacy_arrays(solution, directions)
 
     touching = {
         0: _move_templates(0, ((0.0, 0.0), (1.0, 0.0), (2.0, 0.0))),
@@ -636,8 +959,7 @@ def test_phase2a_m1_m7_solution_differentials() -> None:
         )
         baseline = reference_schedule_optimized(solution, FAST, orientations=directions)
         if baseline.feasible:
-            assert scheduler_module.native_schedule(
-                solution, FAST, orientations=directions).canonical_json() == baseline.canonical_json()
+            _assert_native_matches_legacy_arrays(solution, directions)
 
     _assert_schedule_equivalent(
         reference_schedule_from_templates_slow(_oracle_cases()[1], FAST),

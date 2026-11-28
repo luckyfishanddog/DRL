@@ -22,17 +22,26 @@ for _name in ('OMP_NUM_THREADS','MKL_NUM_THREADS','OPENBLAS_NUM_THREADS','NUMEXP
 os.environ['NUMBA_NUM_THREADS'] = '1'
 
 from mrta_reference.fixed_taskset import FixedTaskset, generate_taskset, expand_routes, job_span
-from mrta_reference.model import ParentWeld, ScientificConfig
-from mrta_reference.scope import FORMAL_SCOPE_V2
+from mrta_reference.model import ParentWeld, ScientificConfig, TCP_SCIENTIFIC_CONFIG_V1
+from mrta_reference.scope import FORMAL_SCOPE_V2, TCP_SCOPE_V1
 from mrta_reference.solution import canonicalize, block_map
 from mrta_baselines.wag_vns import AdaptedWAGConfig, run_adapted_wag_vns, priority_schedule
 from mrta_baselines.hga import AdaptedHGAConfig, run_adapted_hga
 
-CONFIG = ScientificConfig()
+def scientific_profile(version):
+    if version == 'native_priority':
+        return ScientificConfig(), FORMAL_SCOPE_V2
+    if version == 'tcp_event_v1':
+        return TCP_SCIENTIFIC_CONFIG_V1, TCP_SCOPE_V1
+    raise ValueError('MRTA_SCIENCE_VERSION must be native_priority or tcp_event_v1')
+
+
+SCIENCE_VERSION = os.environ.get('MRTA_SCIENCE_VERSION','tcp_event_v1')
+CONFIG, EXPERIMENT_SCOPE = scientific_profile(SCIENCE_VERSION)
 SEEDS = (20261110,20261111,20261112)
 HISTORICAL_RESULTS = ROOT/'results/fixed_euclidean_split'
-RESULTS = ROOT/'results/native_priority/fixed_euclidean_split'
-TEACHER_RESULTS = ROOT/'results/native_priority/scale3000_teachers'
+RESULTS = ROOT/f'results/{SCIENCE_VERSION}/fixed_euclidean_split'
+TEACHER_RESULTS = ROOT/f'results/{SCIENCE_VERSION}/scale3000_teachers'
 TRAIN_DATA = ROOT/'data/weld_layout'
 BASE_SEED = 20261110
 REPORT = ROOT/'docs/UNIFIED_NATIVE_CMAX_REPORT.md'
@@ -182,6 +191,14 @@ def hga_training_selection(tasksets, original_ids):
 
 
 def complete_budget(row, method):
+    if CONFIG.tcp_constraints:
+        try:
+            identity=json.loads(row.get('diagnostic') or '{}')
+            if (identity.get('evaluation_policy') != EXPERIMENT_SCOPE.reference_scheduler_policy_id
+                    or identity.get('scientific_parameters') != CONFIG.scientific_mapping()):
+                return False
+        except (ValueError,TypeError,AttributeError):
+            return False
     try:
         return (row.get('split') == 'train'
                 and row.get('method', method) == method
@@ -300,7 +317,7 @@ def scale3000_teachers(methods=('wag_vns','hga'), *, workers=56, check_only=Fals
 
 
 def prepare():
-    path = HISTORICAL_RESULTS/'tasksets.json'
+    path = (RESULTS if CONFIG.tcp_constraints else HISTORICAL_RESULTS)/'tasksets.json'
     if path.exists():
         print('FIXED_TASKSETS_EXIST', len(load_tasksets()), flush=True)
         return
@@ -327,6 +344,17 @@ def prepare():
 
 
 def load_tasksets():
+    if CONFIG.tcp_constraints:
+        # Rebuild the new task domain from unchanged parent geometry. Never
+        # reuse the historical [5.5,6.5] atom snapshot for the [5,7] science.
+        rows=[]
+        for split in ('train','validation','test'):
+            with (ROOT/'data/weld_layout'/f'{split}.jsonl').open(encoding='utf-8') as stream:
+                for line in stream:
+                    raw=json.loads(line)
+                    parents=tuple(ParentWeld(p['parent_id'],tuple(p['start']),tuple(p['end'])) for p in raw['parents'])
+                    rows.append((split,raw['layout_id'],generate_taskset(parents,CONFIG)))
+        return rows
     return [(row['split'],row['layout_id'],FixedTaskset.from_record(row))
             for row in json.loads((HISTORICAL_RESULTS/'tasksets.json').read_text(encoding='utf-8'))]
 
@@ -349,7 +377,7 @@ def solution_record(solution, directions, config=CONFIG):
 
 def restore_solution(taskset, row):
     payload = json.loads(row['solution']) if isinstance(row['solution'],str) else row['solution']
-    solution = canonicalize(taskset.parents,taskset.patterns,dict(enumerate(payload['routes'])),CONFIG,scope=FORMAL_SCOPE_V2)
+    solution = canonicalize(taskset.parents,taskset.patterns,dict(enumerate(payload['routes'])),CONFIG,scope=EXPERIMENT_SCOPE)
     if {a:r for r,route in enumerate(expand_routes(solution.routes)) for a in route} != payload['assignments']:
         raise ValueError('saved assignment differs from merged route coverage')
     return solution,tuple(tuple(bits) for bits in payload['directions'])
@@ -363,7 +391,7 @@ def baseline_job(item, *, purpose='fixed_taskset_experiment'):
     started = time.perf_counter()
     settings = AdaptedWAGConfig() if method == 'wag_vns' else AdaptedHGAConfig(vnd_objective='ROUTE_CYCLE')
     run = run_adapted_wag_vns if method == 'wag_vns' else run_adapted_hga
-    kwargs = dict(seed=seed,time_limit=math.inf,scope=FORMAL_SCOPE_V2,checkpoints=(),
+    kwargs = dict(seed=seed,time_limit=math.inf,scope=EXPERIMENT_SCOPE,checkpoints=(),
                   certify=False,candidate_evaluator=priority_schedule,fixed_taskset=ts)
     row = dict(split=split,layout_id=name,seed=seed,method=method,parameters=json_text(asdict(settings)))
     try:
@@ -386,7 +414,9 @@ def baseline_job(item, *, purpose='fixed_taskset_experiment'):
                 final_scheduler_extra_calls=0, final_schedule_reused=schedule is not None,
                 robot_completion=() if schedule is None else schedule.robot_completion,
                 waiting_s=None if schedule is None else schedule.waiting_time,
-                evaluation_policy='NATIVE_PRIORITY_FOUR_ROBOTS',
+                evaluation_policy=EXPERIMENT_SCOPE.reference_scheduler_policy_id,
+                scientific_configuration=CONFIG.configuration_id,scope_id=EXPERIMENT_SCOPE.scope_id,
+                scientific_parameters=CONFIG.scientific_mapping(),
                 formal_diagnostics=() if schedule is None else schedule.diagnostics))
     except Exception as error:
         import traceback
@@ -477,7 +507,7 @@ def update_report():
                 cmax_mean_s=mean(costs) if costs else None,
                 cmax_median_s=median(costs) if costs else None,
                 runtime_median_s=median(float(r['runtime_s']) for r in rows)))
-    summary=dict(evaluation_policy='NATIVE_PRIORITY_FOUR_ROBOTS',summaries=summaries)
+    summary=dict(evaluation_policy=EXPERIMENT_SCOPE.reference_scheduler_policy_id,summaries=summaries)
     print('FIXED_NATIVE_SUMMARY',json_text(summary),flush=True)
     return summary
 

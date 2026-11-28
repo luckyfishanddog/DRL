@@ -446,6 +446,36 @@ def earliest_safe_start_optimized(
     ] | None = None,
 ) -> tuple[float, tuple[int, ...], tuple[str, ...]]:
     """Equivalent ESS using expired filtering and one deterministic interval sweep."""
+    if config.tcp_constraints:
+        start = ready
+        blockers, blocker_ids = set(), set()
+        while True:
+            candidate = _at_start(template, start)
+            conflicts = [fixed for fixed in relevant_fixed if operations_conflict(candidate, fixed, config)]
+            if not conflicts:
+                break
+            high = start
+            for fixed in conflicts:
+                intervals = forbidden_start_intervals(template.robot_id, template.duration,
+                    template.start, template.end, fixed, ready, config)
+                if not intervals:
+                    return math.inf, (fixed.robot_id,), (fixed.operation_id,)
+                high = max(high, max(pair[1] for pair in intervals))
+                blockers.add(fixed.robot_id)
+                blocker_ids.add(fixed.operation_id)
+            advanced = max(math.nextafter(high, math.inf), high+config.numeric_epsilon*max(1., abs(high)))
+            if not math.isfinite(advanced) or advanced <= start:
+                return math.inf, tuple(sorted(blockers)), tuple(sorted(blocker_ids))
+            start = advanced
+        if start > ready:
+            waiting = Operation('TCP_PROBE_WAIT', template.robot_id, OperationKind.WAIT,
+                                ready, start, template.start, template.start, template.sequence_index)
+            for fixed in relevant_fixed:
+                if operations_conflict(waiting, fixed, config):
+                    blockers.add(fixed.robot_id)
+                    blocker_ids.add(fixed.operation_id)
+                    return math.inf, tuple(sorted(blockers)), tuple(sorted(blocker_ids))
+        return start, tuple(sorted(blockers)), tuple(sorted(blocker_ids))
     ess_started = time.perf_counter()
     relevant_tuple = tuple(relevant_fixed)
     ess_key = (template, ready, relevant_tuple)
@@ -700,6 +730,14 @@ def _validated_reference_templates(
     first_positions = {
         robot: items[0].start for robot, items in templates.items() if items
     }
+    if config.tcp_constraints:
+        probes = [Operation(f'INITIAL_R{r}', r, OperationKind.WAIT, 0., 0., p, p, 0)
+                  for r, p in first_positions.items()]
+        for i, first in enumerate(probes):
+            for second in probes[i+1:]:
+                if operations_conflict(first, second, config):
+                    return {}, _infeasible(f'initial TCP constraints R{first.robot_id}/R{second.robot_id}')
+        return templates, None
     for left, right in ((0, 1), (2, 3)):
         if left in first_positions and right in first_positions:
             if (
@@ -1359,6 +1397,12 @@ def _reference_schedule_with(
     template_started: float | None = None
     template_recorded = False
     try:
+        if config.tcp_constraints and orientations is None:
+            from mrta_search.direction import optimize_directions_with_initial_feasibility, DirectionStatus
+            direction = optimize_directions_with_initial_feasibility(canonical,config)
+            if direction.status is not DirectionStatus.FEASIBLE:
+                return finish(_infeasible('no legal initial TCP orientation'))
+            orientations = dict(enumerate(direction.directions))
         routes = build_robot_routes(
             canonical,
             config,
@@ -1550,12 +1594,16 @@ def selected_schedule_wait_blockers(solution, directions, schedule, commit_order
 
 def native_schedule(solution, config, *, scope=ACTIVE_FORMAL_SCOPE, orientations=None,
                     profile=None, feasible_dispatch_observer=None):
-    """Current objective: one invocation of the existing Numba priority kernel.
+    """Versioned Numba objective selected by the scientific configuration.
 
-    DEADLOCK means that this fixed dispatch rule did not finish, not that the
-    physical task is impossible. The Python reference scheduler is not called.
+    TCP_SD_DD_V1 uses operation events; historical configurations retain the
+    fixed-priority rule. Neither production path invokes the Python oracle.
+    DEADLOCK describes this dispatch policy, not physical impossibility.
     """
     from mrta_baselines.wag_vns import priority_schedule
+    if config.tcp_constraints:
+        from .scope import TCP_SCOPE_V1
+        scope = TCP_SCOPE_V1
     started = time.perf_counter()
     try:
         if scope is not None:

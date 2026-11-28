@@ -73,9 +73,15 @@ class ScientificConfig:
     min_child_length: float = 0.50
     delta_x: float = 0.50
     delta_y: float = 0.50
+    # Historical rectangular proximity and rail spacing; unused by TCP V1.
     interference_dx: float = 0.50
     interference_dy: float = 0.50
     numeric_epsilon: float = 1.0e-10
+    interference_model: str = "LEGACY_RECTANGLE_ORDER_V1"
+    # TCP V1: longitudinal same-rail spacing and opposing-rail X/Y threshold.
+    same_rail_sd: float = 3.5
+    opposing_rail_dd: float = 3.0
+    y_split_policy: str = "FINITE_GEOMETRIC_Y_V1"
 
     def __post_init__(self) -> None:
         positives = (
@@ -87,10 +93,16 @@ class ScientificConfig:
             self.interference_dx,
             self.interference_dy,
             self.numeric_epsilon,
+            self.same_rail_sd,
+            self.opposing_rail_dd,
         )
         if not all(math.isfinite(v) and v > 0.0 for v in positives):
             raise ValueError("scientific speeds, distances, and epsilon must be positive and finite")
-        if self.t_pre < 0.0 or self.t_post < 0.0:
+        if self.interference_model not in ("LEGACY_RECTANGLE_ORDER_V1", "TCP_SD_DD_V1"):
+            raise ValueError("unsupported interference model")
+        if self.y_split_policy not in ("FINITE_GEOMETRIC_Y_V1", "WHOLE_FIRST_MAX_MIN_V1"):
+            raise ValueError("unsupported Y split policy")
+        if not all(math.isfinite(v) and v >= 0.0 for v in (self.t_pre,self.t_post)):
             raise ValueError("pre/post durations must be non-negative")
         if not (
             self.workspace_x[0] < self.workspace_x[1]
@@ -105,9 +117,17 @@ class ScientificConfig:
     def process_time(self, length: float) -> float:
         return self.t_pre + length / self.weld_speed + self.t_post
 
+    @property
+    def tcp_constraints(self) -> bool:
+        return self.interference_model == "TCP_SD_DD_V1"
+
+    @property
+    def configuration_id(self) -> str:
+        return "TCP_SCIENTIFIC_CONFIG_V1" if self.tcp_constraints else "LEGACY_SCIENTIFIC_CONFIG_V1"
+
     def scientific_mapping(self) -> dict[str, object]:
         """Return only scientific parameter values used by the evaluator."""
-        return {
+        payload = {
             "delta_x": self.delta_x,
             "delta_y": self.delta_y,
             "empty_speed": self.empty_speed,
@@ -121,6 +141,15 @@ class ScientificConfig:
             "workspace_x": list(self.workspace_x),
             "workspace_y": list(self.workspace_y),
         }
+        # Preserve the exact serialized identity of historical configurations.
+        if self.tcp_constraints:
+            payload.update(configuration_id=self.configuration_id,
+                           interference_model=self.interference_model,
+                           same_rail_sd=self.same_rail_sd, opposing_rail_dd=self.opposing_rail_dd,
+                           y_split_policy=self.y_split_policy)
+        elif self.y_split_policy != "FINITE_GEOMETRIC_Y_V1":
+            payload['y_split_policy'] = self.y_split_policy
+        return payload
 
     @property
     def canonical_json(self) -> str:
@@ -134,6 +163,10 @@ class ScientificConfig:
     @property
     def scientific_hash(self) -> str:
         return hashlib.sha256(self.canonical_json.encode("utf-8")).hexdigest()
+
+
+TCP_SCIENTIFIC_CONFIG_V1 = ScientificConfig(interference_model="TCP_SD_DD_V1", delta_y=1.0,
+                                           y_split_policy="WHOLE_FIRST_MAX_MIN_V1")
 
 
 @dataclass(frozen=True, order=True)

@@ -1,0 +1,377 @@
+"""Shared continuous TCP operation dispatcher. No search, posture or backtracking.
+
+Numeric row: duration,x0,y0,x1,y1,start,end,node,kind. Kinds are
+MOVE=0, SETUP=1, WELD=2, POST=3, WAIT=4. All times are continuous.
+"""
+from __future__ import annotations
+
+import math
+import numpy as np
+from numba import njit
+
+from .scope import TCP_EVENT_POLICY_ID
+
+
+def numeric_parameters(config):
+    """Full model identity travels with numeric calls; six values mean legacy."""
+    if config.tcp_constraints:
+        return np.array([config.empty_speed, config.t_pre, config.t_post,
+                         config.same_rail_sd, config.opposing_rail_dd,
+                         config.numeric_epsilon, 1.0])
+    return np.array([config.empty_speed, config.t_pre, config.t_post,
+                     config.interference_dx, config.interference_dy, config.numeric_epsilon])
+
+
+@njit
+def tcp_conflict(a, b, ra, rb, sd, dd, eps):
+    if ra == rb:
+        return False
+    lo, hi = max(a[5], b[5]), min(a[6], b[6])
+    if hi < lo:
+        return False
+    ax = (a[3]-a[1])/a[0] if a[0] else 0.0
+    bx = (b[3]-b[1])/b[0] if b[0] else 0.0
+    dx = a[1]+ax*(lo-a[5])-b[1]-bx*(lo-b[5])
+    vx, span = ax-bx, hi-lo
+    if ra//2 == rb//2:
+        sign = 1.0 if ra % 2 == 0 else -1.0
+        return max(sign*dx, sign*(dx+vx*span))+sd > eps
+    limit = dd+eps
+    if abs(vx) <= 1.e-15:
+        if abs(dx) > limit:
+            return False
+        xlo, xhi = 0.0, span
+    else:
+        t0, t1 = (-limit-dx)/vx, (limit-dx)/vx
+        xlo, xhi = max(0.0, min(t0, t1)), min(span, max(t0, t1))
+        if xlo > xhi:
+            return False
+    ay = (a[4]-a[2])/a[0] if a[0] else 0.0
+    by = (b[4]-b[2])/b[0] if b[0] else 0.0
+    dy = a[2]+ay*(lo-a[5])-b[2]-by*(lo-b[5])
+    y0, y1 = dy+(ay-by)*xlo, dy+(ay-by)*xhi
+    minimum = 0.0 if y0*y1 <= 0.0 else min(abs(y0), abs(y1))
+    return minimum < dd-eps
+
+
+@njit
+def tcp_forbidden(a, b, ra, rb, sd, dd, eps):
+    """Project exact clipped (candidate elapsed, fixed elapsed) polygon."""
+    vertices = np.empty((12, 2))
+    scratch = np.empty((12, 2))
+    vertices[0], vertices[1] = (0., 0.), (a[0], 0.)
+    vertices[2], vertices[3] = (a[0], b[0]), (0., b[0])
+    count = 4
+    faces = np.empty((4, 3))
+    same = ra//2 == rb//2
+    sign = 1.0 if ra % 2 == 0 else -1.0
+    for axis in range(1 if same else 2):
+        va = (a[axis+3]-a[axis+1])/a[0] if a[0] else 0.
+        vb = (b[axis+3]-b[axis+1])/b[0] if b[0] else 0.
+        delta = a[axis+1]-b[axis+1]
+        if same:
+            faces[0] = (-sign*va, sign*vb, sign*delta+sd-eps)
+        else:
+            limit = dd+(eps if axis == 0 else -eps)
+            faces[2*axis] = (va, -vb, limit-delta)
+            faces[2*axis+1] = (-va, vb, limit+delta)
+    for face in range(1 if same else 4):
+        x, y, z = faces[face]
+        written = 0
+        for i in range(count):
+            j = (i+1) % count
+            u, v = vertices[i, 0], vertices[i, 1]
+            w, q = vertices[j, 0], vertices[j, 1]
+            f, g = x*u+y*v-z, x*w+y*q-z
+            if f <= 0.:
+                scratch[written] = (u, v)
+                written += 1
+            if (f <= 0.) != (g <= 0.):
+                ratio = f/(f-g)
+                scratch[written] = (u+ratio*(w-u), v+ratio*(q-v))
+                written += 1
+        count = written
+        if count == 0:
+            return np.inf, -np.inf
+        vertices, scratch = scratch, vertices
+    u, v = 0., 0.
+    low, high = np.inf, -np.inf
+    for i in range(count):
+        u += vertices[i, 0]/count
+        v += vertices[i, 1]/count
+        s = b[5]+vertices[i, 1]-vertices[i, 0]
+        low, high = min(low, s), max(high, s)
+    axis = 0 if same else 1
+    va = (a[axis+3]-a[axis+1])/a[0] if a[0] else 0.
+    vb = (b[axis+3]-b[axis+1])/b[0] if b[0] else 0.
+    delta = a[axis+1]-b[axis+1]+va*u-vb*v
+    if (same and sign*delta+sd <= eps) or (not same and abs(delta) >= dd-eps):
+        return np.inf, -np.inf
+    return low, high
+
+
+@njit(inline='always')
+def _first_relevant(rows, count, ready):
+    lo, hi = 0, count
+    while lo < hi:
+        mid = (lo+hi)//2
+        if rows[mid, 6] < ready:
+            lo = mid+1
+        else:
+            hi = mid
+    return lo
+
+
+@njit
+def tcp_earliest_start(template, robot, ready, output, counts, sd, dd, eps):
+    candidate = template.copy()
+    start = ready
+    # A jump passes the complete forbidden interval of at least one fixed
+    # operation. The finite timeline therefore needs no arbitrary retry cap.
+    while True:
+        candidate[5], candidate[6] = start, start+template[0]
+        furthest = start
+        blocked = False
+        for other in range(4):
+            if other == robot:
+                continue
+            j = _first_relevant(output[other], counts[other], start)
+            while j < counts[other] and output[other, j, 5] <= candidate[6]:
+                fixed = output[other, j]
+                if tcp_conflict(candidate, fixed, robot, other, sd, dd, eps):
+                    blocked = True
+                    low, high = tcp_forbidden(template, fixed, robot, other, sd, dd, eps)
+                    if high < start or not math.isfinite(high):
+                        return np.inf
+                    furthest = max(furthest, high)
+                j += 1
+        if not blocked:
+            break
+        advanced = max(np.nextafter(furthest, np.inf), furthest+eps*max(1., abs(furthest)))
+        if not math.isfinite(advanced) or advanced <= start:
+            return np.inf
+        start = advanced
+    if start > ready:
+        waiting = template.copy()
+        waiting[0], waiting[5], waiting[6] = start-ready, ready, start
+        waiting[3], waiting[4] = waiting[1], waiting[2]
+        for other in range(4):
+            if other == robot:
+                continue
+            j = _first_relevant(output[other], counts[other], ready)
+            while j < counts[other] and output[other, j, 5] <= start:
+                if tcp_conflict(waiting, output[other, j], robot, other, sd, dd, eps):
+                    return np.inf
+                j += 1
+    return start
+
+
+@njit
+def tcp_dispatch_templates(templates, parameters):
+    sd, dd, eps = parameters[3], parameters[4], parameters[5]
+    maximum, pending = 0, 0
+    for row in templates:
+        maximum = max(maximum, len(row))
+        pending += len(row)
+    output = np.empty((4, 2*maximum+1, 9))
+    counts, next_index = np.zeros(4, np.int64), np.zeros(4, np.int64)
+    completion = np.zeros(4)
+    operations = [np.empty((0, 9)) for _ in range(4)]
+    initial = np.zeros((4, 9))
+    for r in range(4):
+        if len(templates[r]):
+            initial[r, 1:3] = templates[r][0, 1:3]
+            initial[r, 3:5] = initial[r, 1:3]
+    for r in range(4):
+        for s in range(r+1, 4):
+            if len(templates[r]) and len(templates[s]) and tcp_conflict(initial[r], initial[s], r, s, sd, dd, eps):
+                return np.inf, operations, completion, 1
+    suffix = np.zeros((4, maximum+1))
+    for r in range(4):
+        for k in range(len(templates[r])-1, -1, -1):
+            suffix[r, k] = suffix[r, k+1]+(templates[r][k, 0] if templates[r][k, 8] in (1., 2., 3.) else 0.)
+    starts, dirty = np.full(4, np.inf), np.ones(4, np.bool_)
+    while pending:
+        selected = -1
+        best = (np.inf, 0., 0., 4)
+        for r in range(4):
+            k = next_index[r]
+            if k == len(templates[r]):
+                continue
+            if dirty[r]:
+                starts[r] = tcp_earliest_start(templates[r][k], r, completion[r], output, counts, sd, dd, eps)
+                dirty[r] = False
+            priority = (starts[r], -suffix[r, k], -completion[r], r)
+            if math.isfinite(starts[r]) and priority < best:
+                selected, best = r, priority
+        if selected < 0:
+            for r in range(4):
+                operations[r] = output[r, :counts[r]].copy()
+            return np.inf, operations, completion, 2
+        r, begin = selected, starts[selected]
+        k, first_added = next_index[r], counts[r]
+        if begin > completion[r]:
+            wait = templates[r][k].copy()
+            wait[0], wait[5], wait[6], wait[8] = begin-completion[r], completion[r], begin, 4.
+            wait[3], wait[4] = wait[1], wait[2]
+            output[r, counts[r]] = wait
+            counts[r] += 1
+        row = templates[r][k].copy()
+        row[5], row[6] = begin, begin+row[0]
+        output[r, counts[r]] = row
+        counts[r] += 1
+        next_index[r] += 1
+        completion[r] = row[6]
+        dirty[r] = True
+        pending -= 1
+        # Exact candidate reuse: adding constraints cannot create an earlier
+        # safe start. Recompute whenever a new operation intersects the cached
+        # candidate OR its stationary pre-operation WAIT. Includes all robots.
+        for s in range(4):
+            if s == r or dirty[s] or not math.isfinite(starts[s]) or next_index[s] == len(templates[s]):
+                continue
+            candidate = templates[s][next_index[s]].copy()
+            candidate[5], candidate[6] = starts[s], starts[s]+candidate[0]
+            waiting = candidate.copy()
+            waiting[0], waiting[5], waiting[6] = starts[s]-completion[s], completion[s], starts[s]
+            waiting[3], waiting[4] = waiting[1], waiting[2]
+            for j in range(first_added, counts[r]):
+                if (tcp_conflict(candidate, output[r, j], s, r, sd, dd, eps)
+                        or (starts[s] > completion[s] and tcp_conflict(waiting, output[r, j], s, r, sd, dd, eps))):
+                    dirty[s] = True
+                    break
+    for r in range(4):
+        operations[r] = output[r, :counts[r]].copy()
+    return max(completion), operations, completion, 0
+
+
+@njit
+def _route_directions(route, travel, first):
+    bits = np.zeros(len(route), np.int64)
+    if not len(route):
+        return 0., bits
+    back = np.zeros((len(route), 2), np.int64)
+    costs = np.array([0. if first == 0 else np.inf, 0. if first == 1 else np.inf])
+    ranks = np.array([0, 1], np.int64)
+    for k in range(1, len(route)):
+        updated, previous = np.empty(2), np.empty(2, np.int64)
+        for bit in range(2):
+            a, b = costs[0]+travel[route[k-1], route[k], 0, bit], costs[1]+travel[route[k-1], route[k], 1, bit]
+            previous[bit] = 0 if a < b or (a == b and ranks[0] <= ranks[1]) else 1
+            updated[bit] = min(a, b)
+        back[k] = previous
+        ranks = np.array([0, 1], np.int64) if ranks[previous[0]] <= ranks[previous[1]] else np.array([1, 0], np.int64)
+        costs = updated
+    last = 0 if costs[0] < costs[1] or (costs[0] == costs[1] and ranks[0] < ranks[1]) else 1
+    value = costs[last]
+    bits[-1] = last
+    for k in range(len(route)-1, 0, -1):
+        bits[k-1] = back[k, bits[k]]
+    return value, bits
+
+
+@njit
+def tcp_select_directions(routes, travel, points, parameters):
+    alternatives = [np.empty(0, np.int64) for _ in range(8)]
+    costs = np.zeros((4, 2))
+    for r in range(4):
+        for bit in range(2):
+            costs[r, bit], alternatives[2*r+bit] = _route_directions(routes[r], travel, bit)
+    best, chosen = np.inf, 0
+    for mask in range(16):
+        valid, cost = True, 0.
+        for r in range(4):
+            bit = (mask >> (3-r)) & 1
+            cost += costs[r, bit]
+            if not len(routes[r]):
+                continue
+            a = points[routes[r][0], bit]
+            for s in range(r+1, 4):
+                if not len(routes[s]):
+                    continue
+                b = points[routes[s][0], (mask >> (3-s)) & 1]
+                if r//2 == s//2:
+                    if a[0]+parameters[3] > b[0]+parameters[5]:
+                        valid = False
+                elif abs(a[0]-b[0]) <= parameters[4]+parameters[5] and abs(a[1]-b[1]) < parameters[4]-parameters[5]:
+                    valid = False
+        if valid and cost < best:
+            best, chosen = cost, mask
+    return [alternatives[2*r+((chosen >> (3-r)) & 1)].copy() for r in range(4)]
+
+
+@njit
+def _templates(route, bits, points, processing, parameters):
+    rows = np.zeros((4*len(route), 9))
+    count, cursor = 0, 0.
+    for k in range(len(route)):
+        node, bit = route[k], bits[k]
+        a, b = points[node, bit], points[node, 1-bit]
+        if k:
+            old = points[route[k-1], 1-bits[k-1]]
+            duration = math.sqrt((old[0]-a[0])**2+(old[1]-a[1])**2)/parameters[0]
+            rows[count] = (duration, old[0], old[1], a[0], a[1], cursor, cursor+duration, float(node), 0.)
+            count += 1
+            cursor += duration
+        for kind in range(1, 4):
+            duration = parameters[1] if kind == 1 else parameters[2] if kind == 3 else processing[node]-parameters[1]-parameters[2]
+            begin = b if kind == 3 else a
+            end = a if kind == 1 else b
+            rows[count] = (duration, begin[0], begin[1], end[0], end[1], cursor, cursor+duration, float(node), float(kind))
+            cursor += duration
+            count += 1
+    return rows[:count]
+
+
+@njit
+def tcp_event_arrays(routes, travel, processing, points, parameters, fixed_directions=None):
+    directions = (tcp_select_directions(routes, travel, points, parameters) if fixed_directions is None
+                  else [bits.copy() for bits in fixed_directions])
+    templates = [_templates(routes[r], directions[r], points, processing, parameters) for r in range(4)]
+    value, operations, completion, code = tcp_dispatch_templates(templates, parameters)
+    return value, directions, operations, completion
+
+
+@njit
+def tcp_fixed_arrays(routes, directions, points, processing, parameters):
+    templates = [_templates(routes[r], directions[r], points, processing, parameters) for r in range(4)]
+    value, operations, completion, code = tcp_dispatch_templates(templates, parameters)
+    return value, operations, completion
+
+
+@njit
+def initial_pair_conflict(a, b, r, s, parameters):
+    dx, dy, eps = parameters[3], parameters[4], parameters[5]
+    if len(parameters) > 6:
+        if r//2 == s//2:
+            return a[0]+dx > b[0]+eps
+        return abs(a[0]-b[0]) <= dy+eps and abs(a[1]-b[1]) < dy-eps
+    return ((r//2 == s//2 and a[0]+dx > b[0]+eps)
+            or (abs(a[0]-b[0]) <= dx+eps and abs(a[1]-b[1]) <= dy+eps))
+
+
+def event_schedule(solution, config, directions=None, *, scope=None):
+    from dataclasses import replace
+    from mrta_baselines.wag_vns import _tables_for, _schedule_from_arrays
+    from .solution import block_map
+    from .model import ScheduleStatus
+    if not config.tcp_constraints:
+        raise ValueError("TCP event scheduling requires TCP scientific configuration")
+    ids, index, points, travel, processing = _tables_for(block_map(solution, config), config)
+    routes = [np.array([index[b] for b in route.block_ids], np.int64) for route in solution.routes]
+    if directions is not None and (len(directions) != 4 or any(len(directions[r]) != len(routes[r])
+            or any(bit not in (0, 1) for bit in directions[r]) for r in range(4))):
+        raise ValueError("explicit directions must contain one 0/1 value per routed block")
+    parameters = numeric_parameters(config)
+    vectors = (tcp_select_directions(routes, travel, points, parameters) if directions is None
+               else [np.array(row, np.int64) for row in directions])
+    templates = [_templates(routes[r], vectors[r], points, processing, parameters) for r in range(4)]
+    value, operations, completion, code = tcp_dispatch_templates(templates, parameters)
+    result = _schedule_from_arrays(value, vectors, operations, completion, ids, TCP_EVENT_POLICY_ID)
+    if code:
+        result = replace(result, status=ScheduleStatus.INFEASIBLE if code == 1 else ScheduleStatus.DEADLOCK,
+                         diagnostics=(("initial TCP constraints violated" if code == 1 else
+                                       "no safe next operation: committed motion or stationary WAIT conflict"),))
+    if scope is not None:
+        result = replace(result, scope_id=scope.scope_id, scope_hash=scope.scope_hash)
+    return result

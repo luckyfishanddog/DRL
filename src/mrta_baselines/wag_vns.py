@@ -960,9 +960,21 @@ def _numeric_follow(fixed, following, rf, rr, dx, dy, eps, spatial_skip=False, t
     return output[:count], total_wait
 
 
+from mrta_reference.tcp_scheduler import tcp_event_arrays, numeric_parameters
+
+
 @njit
 def _priority_arrays(routes, travel, processing, points, parameters, fixed_directions=None, pair_status=None,
                      diagnostic=None):
+    if len(parameters) > 6:
+        return tcp_event_arrays(routes, travel, processing, points, parameters, fixed_directions)
+    return _legacy_priority_arrays(routes, travel, processing, points, parameters,
+                                   fixed_directions, pair_status, diagnostic)
+
+
+@njit
+def _legacy_priority_arrays(routes, travel, processing, points, parameters, fixed_directions=None, pair_status=None,
+                            diagnostic=None):
     """Same two-priority rule as WAG, plus four-robot initial/cross checks.
 
     This Numba scorer has no dispatch-tree recovery or certification.
@@ -1094,23 +1106,60 @@ def _priority_pair_directions(routes, left, travel, processing, points, paramete
 def _schedule_from_arrays(value, directions, operations, completion, ids, policy):
     from mrta_reference.model import Operation, OperationKind, ScheduleResult, ScheduleStatus
     vectors = tuple(tuple(int(d) for d in route) for route in directions)
+    identity = {}
+    if policy.startswith('NATIVE_TCP_'):
+        from mrta_reference.scope import TCP_SCOPE_V1
+        identity = dict(scope_id=TCP_SCOPE_V1.scope_id,scope_hash=TCP_SCOPE_V1.scope_hash)
     kinds = (OperationKind.MOVE, OperationKind.SETUP, OperationKind.WELD, OperationKind.POST, OperationKind.WAIT)
     result = tuple(Operation(f"R{r}:NATIVE:{k}", r, kinds[int(op[8])], float(op[5]), float(op[6]),
                              (float(op[1]), float(op[2])), (float(op[3]), float(op[4])), k, ids[int(op[7])])
                    for r, route in enumerate(operations) for k, op in enumerate(route))
+    if policy.startswith('NATIVE_TCP_'):
+        decoded=[]
+        for r, rows in enumerate(operations):
+            sequence,block_index,wait_count=0,0,0
+            for k,op in enumerate(rows):
+                kind=kinds[int(op[8])]
+                if kind is OperationKind.WAIT:
+                    identifier=f'R{r}:WAIT:{wait_count}'
+                    wait_count+=1
+                    block_id=None if k+1<len(rows) and rows[k+1,8]==0. else ids[int(op[7])]
+                else:
+                    identifier=f'R{r}:B{block_index}:{kind.value}'
+                    block_id=None if kind is OperationKind.MOVE else ids[int(op[7])]
+                decoded.append(Operation(identifier,r,kind,float(op[5]),float(op[6]),
+                    (float(op[1]),float(op[2])),(float(op[3]),float(op[4])),sequence,block_id))
+                if kind is not OperationKind.WAIT:
+                    sequence+=1
+                if kind is OperationKind.POST:
+                    block_index+=1
+        result=tuple(sorted(decoded,key=lambda op:(op.start_time,op.end_time,op.robot_id,
+                           op.sequence_index,op.kind.value,op.operation_id)))
     if not math.isfinite(value):
         status = ScheduleStatus.NUMERIC_FAILURE if math.isnan(value) else ScheduleStatus.DEADLOCK
+        if policy.startswith('NATIVE_TCP_'):
+            if math.isinf(value) and not any(len(row) for row in operations):
+                status = ScheduleStatus.INFEASIBLE
+            return ScheduleResult(status, result, robot_completion=tuple(float(x) for x in completion),
+                                  directions=vectors, reference_policy_id=policy,
+                                  **identity,
+                                  diagnostics=('initial TCP constraints violated' if status is ScheduleStatus.INFEASIBLE else
+                                               'no safe next operation: committed motion or stationary WAIT conflict',))
         message = ("native priority schedule produced a nonfinite numeric result" if math.isnan(value)
                    else "native fixed two-priority dispatch did not finish; this is not proof of physical infeasibility")
         return ScheduleResult(status, result, robot_completion=tuple(float(x) for x in completion),
                               directions=vectors, diagnostics=(message, "incomplete native timeline; no formal Cmax"),
                               reference_policy_id=policy)
     return ScheduleResult(ScheduleStatus.FEASIBLE, result, float(value), tuple(float(x) for x in completion),
-                          directions=vectors, reference_policy_id=policy)
+                          directions=vectors, reference_policy_id=policy, **identity)
 
 
 def priority_schedule(solution, config, directions=None, *, progress=None):
     """Shared lightweight four-robot native objective for the two baselines."""
+    if config.tcp_constraints:
+        from mrta_reference.tcp_scheduler import event_schedule
+        from mrta_reference.scope import TCP_SCOPE_V1
+        return event_schedule(solution, config, directions, scope=TCP_SCOPE_V1)
     blocks = block_map(solution, config)
     ids, index, points, travel, processing = _tables_for(blocks, config)
     routes = [np.array([index[b] for b in route.block_ids], np.int64) for route in solution.routes]
@@ -1722,9 +1771,7 @@ def _evaluate_routed_assignment(
             source_blocks = (block_map(assignment, scientific_config) if fixed else
                 _blocks_for(assignment.parents, assignment.patterns, scientific_config))
             table_ids, index, points, travel, processing = _tables_for(source_blocks, scientific_config)
-            parameters = np.array([scientific_config.empty_speed, scientific_config.t_pre, scientific_config.t_post,
-                                   scientific_config.interference_dx, scientific_config.interference_dy,
-                                   scientific_config.numeric_epsilon])
+            parameters = numeric_parameters(scientific_config)
             context = table_ids, index, points, travel, processing, parameters, {}, set()
             if not fixed:
                 evaluator._wag_native_contexts[assignment.patterns] = context
@@ -1759,7 +1806,9 @@ def _evaluate_routed_assignment(
         native_schedule = None
         if (native_arrays is not None and candidate.patterns == assignment.patterns
                 and tuple(route.block_ids for route in candidate.routes) == routes):
-            native_schedule = _schedule_from_arrays(*native_arrays, table_ids, "NATIVE_PRIORITY_FOUR_ROBOTS")
+            from mrta_reference.scope import TCP_EVENT_POLICY_ID, NATIVE_PRIORITY_POLICY_ID
+            policy = TCP_EVENT_POLICY_ID if scientific_config.tcp_constraints else NATIVE_PRIORITY_POLICY_ID
+            native_schedule = _schedule_from_arrays(*native_arrays, table_ids, policy)
         evaluator.evaluate(candidate, source=f"{source}_ROUTE_COMBINATION_{index}",
                            **({'native_schedule': native_schedule} if native_schedule is not None else {}))
     if not evaluator.expired:

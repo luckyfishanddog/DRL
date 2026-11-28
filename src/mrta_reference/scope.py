@@ -13,6 +13,7 @@ if TYPE_CHECKING:
 
 DEVELOPMENT_NO_REPAIR_V1 = "DEVELOPMENT_NO_REPAIR_V1"
 NATIVE_PRIORITY_POLICY_ID = "NATIVE_PRIORITY_FOUR_ROBOTS"
+TCP_EVENT_POLICY_ID = "NATIVE_TCP_OPERATION_EVENT_V1"
 
 
 @dataclass(frozen=True)
@@ -54,6 +55,7 @@ class FormalScope:
             FORMAL_SCOPE_V1_1.canonical_json,
             EXPERIMENTAL_X_SPLIT_SCOPE_V1.canonical_json,
             FORMAL_SCOPE_V2.canonical_json,
+            TCP_SCOPE_V1.canonical_json,
         }:
             raise ValueError("unsupported formal scope; policy changes require implementation and validation")
 
@@ -88,6 +90,20 @@ FORMAL_SCOPE_V2 = replace(
 # fields retain geometric validation semantics with the native priority policy;
 # ACTIVE_FORMAL_SCOPE does not authorize search-time pattern changes.
 ACTIVE_FORMAL_SCOPE = FORMAL_SCOPE_V2
+
+TCP_SCOPE_V1 = replace(
+    FORMAL_SCOPE_V2,
+    scope_id="TCP_SCOPE_V1",
+    reference_scheduler_policy_id=TCP_EVENT_POLICY_ID,
+    interference_policy_id="CONTINUOUS_TCP_SAME_RAIL_SD_OPPOSING_DD_V1",
+    dispatch_order_id="EARLIEST_START_REMAINING_PROCESS_COMPLETION_ROBOT_V1",
+    y_split_rule_id="WHOLE_FIRST_SHARED_BAND_MAX_MIN_CHILD_V1",
+)
+
+
+def scope_for_config(scope, config):
+    """Keep formal result identity consistent with the selected physical model."""
+    return TCP_SCOPE_V1 if scope is not None and config.tcp_constraints else scope
 
 
 @dataclass(frozen=True)

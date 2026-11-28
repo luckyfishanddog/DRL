@@ -30,7 +30,7 @@ from mrta_reference.scheduler import (
     resolve_reference_evaluator,
 )
 from mrta_reference.model import FormalScope, RunScientificIdentity, DEVELOPMENT_NO_REPAIR_V1
-from mrta_reference.scope import FORMAL_SCOPE_V2
+from mrta_reference.scope import FORMAL_SCOPE_V2, scope_for_config
 from mrta_reference.provenance import (
     SourceProvenance,
     SourceProvenanceError,
@@ -913,8 +913,9 @@ def evaluate_iteration(
     observer=None,
     ranker=None,
 ) -> IterationResult:
-    family_access = scope == FORMAL_SCOPE_V2 if family_access_policy is None else family_access_policy
-    if family_access and scope != FORMAL_SCOPE_V2:
+    scope = scope_for_config(scope,config)
+    family_access = bool(scope and scope.x_split_rule_id) if family_access_policy is None else family_access_policy
+    if family_access and not (scope and scope.x_split_rule_id):
         raise ValueError("decision-family access policies require FORMAL_SCOPE_V2")
     reference_evaluator = resolve_reference_evaluator(scope, reference_evaluator)
     attempts_before = stats.raw_attempts
@@ -1367,6 +1368,7 @@ def _run_bounded_sa_oi_inner(
     _run_started: float | None = None,
 ) -> SearchResult:
     started = time.perf_counter() if _run_started is None else _run_started
+    scope = scope_for_config(scope,config)
     if enable_x_split and (
         scope is None or scope.optional_x_split_policy != "FINITE_GEOMETRIC_X_SPLIT_V1"
     ):
@@ -1774,6 +1776,7 @@ def run_bounded_sa_oi(
 ) -> SearchResult:
     """Run ALNS, optionally isolating all NATIVE calls behind one hard deadline."""
     started = time.perf_counter() if budget_started_at is None else budget_started_at
+    scope = scope_for_config(scope,config)
     evaluator = resolve_reference_evaluator(scope, reference_evaluator)
     worker = None
     if search_config.hard_reference_deadline and search_config.time_limit is not None:

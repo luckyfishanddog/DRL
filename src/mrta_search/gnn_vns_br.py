@@ -27,6 +27,7 @@ from mrta_baselines.wag_vns import (
 from mrta_reference.fixed_taskset import FixedTaskset
 from mrta_reference.model import ScientificConfig, ScheduleStatus
 from mrta_reference.scope import FORMAL_SCOPE_V2
+from mrta_reference.scope import TCP_SCOPE_V1, TCP_EVENT_POLICY_ID
 
 
 @dataclass(frozen=True)
@@ -336,7 +337,7 @@ class FixedWorkspace:
         self.taskset, self.config = taskset, config
         self.normalization = normalization
         self.diagnose = diagnose
-        self.numeric = _HGAWorkspace(taskset.parents, config, FORMAL_SCOPE_V2,
+        self.numeric = _HGAWorkspace(taskset.parents, config, TCP_SCOPE_V1 if config.tcp_constraints else FORMAL_SCOPE_V2,
                                      patterns=taskset.patterns)
         w = self.numeric
         self.index = {identifier: i for i, identifier in enumerate(w.ids)}
@@ -388,7 +389,7 @@ class FixedWorkspace:
         return costs, loads
 
     def evaluate(self, routes, bits):
-        key = route_identity(routes, bits)
+        key = (self.config, self.numeric.scope, route_identity(routes, bits))
         if key in self._evaluated:
             return self._evaluated[key]
         w = self.numeric
@@ -400,7 +401,7 @@ class FixedWorkspace:
             self._evaluated[key] = result
             return result
         trace = None
-        if self.diagnose:
+        if self.diagnose and not self.config.tcp_constraints:
             trace = np.empty((8,len(NATIVE_DIAGNOSTIC_FIELDS)))
             # Do not supply pair_status: that would change the original early
             # return and cause an unvisited rail to be evaluated after failure.
@@ -412,6 +413,8 @@ class FixedWorkspace:
         self.evaluations += 1
         costs, loads = self.costs(routes, vectors)
         status = ScheduleStatus.FEASIBLE if math.isfinite(value) else ScheduleStatus.DEADLOCK
+        if self.config.tcp_constraints and math.isinf(value) and not any(len(ops) for ops in operations):
+            status = ScheduleStatus.INFEASIBLE
         if (math.isnan(value) or not np.isfinite(costs).all() or not np.isfinite(completion).all()
                 or any(not np.isfinite(ops).all() for ops in operations)):
             status = ScheduleStatus.NUMERIC_FAILURE
@@ -433,7 +436,8 @@ class FixedWorkspace:
     def schedule_result(self, state):
         """Package the already computed arrays; do not invoke the kernel again."""
         result = _schedule_from_arrays(state.value, state.bits, state.operations, state.completion,
-                                      self.numeric.ids, 'NATIVE_PRIORITY_FOUR_ROBOTS_EXPLICIT_DIRECTIONS')
+                                      self.numeric.ids, TCP_EVENT_POLICY_ID if self.config.tcp_constraints else
+                                      'NATIVE_PRIORITY_FOUR_ROBOTS_EXPLICIT_DIRECTIONS')
         return replace(result, status=state.status, cmax=state.value if state.feasible else None)
 
     def diagnostic_record(self, state):
