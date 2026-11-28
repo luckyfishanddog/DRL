@@ -411,6 +411,7 @@ def baseline_job(item, *, purpose='fixed_taskset_experiment'):
         row['diagnostic'] = json_text(dict(search_accounting=result.accounting,
                 search_diagnostics=result.diagnostics,search_runtime_s=result.actual_runtime,
                 initialization_s=result.initialization_time,search_and_precompute_s=result.search_time,
+                initial_reference_calls=result.initial_reference_calls,
                 final_scheduler_extra_calls=0, final_schedule_reused=schedule is not None,
                 robot_completion=() if schedule is None else schedule.robot_completion,
                 waiting_s=None if schedule is None else schedule.waiting_time,
