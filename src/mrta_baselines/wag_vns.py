@@ -1909,6 +1909,7 @@ def run_adapted_wag_vns(
     fixed_taskset=None,
     init_mode: str = 'original',
     initialization_only: bool = False,
+    initialization_observer=None,
 ) -> BaselineResult:
     if init_mode not in ('original','iafgi'):
         raise ValueError('init_mode must be original or iafgi')
@@ -1934,7 +1935,7 @@ def run_adapted_wag_vns(
     )
     evaluator._reuse_initial_native=(scientific_config.tcp_constraints and not certify
         and candidate_evaluator is priority_schedule and (initialization_only or init_mode=='iafgi'))
-    evaluator._capture_initial_failure_routes=init_mode=='iafgi'
+    evaluator._capture_initial_failure_routes=init_mode=='iafgi' or initialization_observer is not None
     if v2 and fixed_taskset is None:
         evaluator.accounting.legal_x_pattern_count = sum(
             pattern.kind is SplitKind.X_SPLIT
@@ -1988,8 +1989,8 @@ def run_adapted_wag_vns(
             )
         witness=evaluator.tcp_diagnostics.get('terminal_failure')
         if (init_mode=='iafgi' and evaluator.best is None and witness
-                and witness['reason']=='dispatch_deadlock' and hasattr(evaluator,'_iafgi_terminal_routes')):
-            failed=_canonicalize_cached(parents,patterns,dict(enumerate(evaluator._iafgi_terminal_routes)),
+                and witness['reason']=='dispatch_deadlock' and hasattr(evaluator,'_terminal_failure_routes')):
+            failed=_canonicalize_cached(parents,patterns,dict(enumerate(evaluator._terminal_failure_routes)),
                                          scientific_config,scope=scope if v2 else None)
             for index,assignment in enumerate(_iafgi_wag_repairs(failed,witness,scientific_config,
                                                                 scope=scope if v2 else None,limit=4)):
@@ -2002,6 +2003,8 @@ def run_adapted_wag_vns(
     initialization_time = time.perf_counter() - init_started
     initial_candidate = evaluator.best
     initial_reference_calls = evaluator.accounting.reference_calls
+    if initialization_observer is not None:
+        initialization_observer(evaluator)
     if initialization_only:
         return evaluator.finish(method_id=method_id,method_config_hash=canonical_config_hash(wag_config),
             iterations=0,initialization_time=initialization_time,termination_reason='INITIALIZATION_ONLY',

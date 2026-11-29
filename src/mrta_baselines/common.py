@@ -339,7 +339,7 @@ class CommonBaselineEvaluator:
             self.tcp_diagnostics['terminal_failure']=dict(witness,total_tasks=total,
                 completed_tasks=completed,remaining_tasks=total-completed)
             if getattr(self,'_capture_initial_failure_routes',False):
-                self._iafgi_terminal_routes=tuple(tuple(route) for route in route_ids)
+                self._terminal_failure_routes=tuple(tuple(route) for route in route_ids)
 
     def native_initial_result(self,routes,travel,processing,points,parameters,ids,patterns,directions=None):
         """Memoize this run's existing native kernel; no alternate evaluator.

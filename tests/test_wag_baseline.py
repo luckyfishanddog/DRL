@@ -6,6 +6,87 @@ from dataclasses import replace
 import pytest
 
 
+def _spacing_diag_module():
+    import importlib.util
+    from pathlib import Path
+    path=Path(__file__).resolve().parents[1]/'scripts/run_spacing_deadlock_experiment.py'
+    spec=importlib.util.spec_from_file_location('spacing_diag_test_module',path)
+    module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
+    return module
+
+
+def test_spacing_diag_original_capture_observes_without_extra_dispatch():
+    import math
+    import mrta_baselines.wag_vns as w
+    from mrta_reference.fixed_taskset import generate_taskset
+    from mrta_reference.model import TCP_SCIENTIFIC_CONFIG_V1
+    from mrta_reference.scope import TCP_SCOPE_V1
+    c=TCP_SCIENTIFIC_CONFIG_V1
+    ts=generate_taskset((ParentWeld('a',(1.,10.),(2.,10.)),ParentWeld('b',(3.,10.),(4.,10.))),c)
+    kw=dict(seed=20261129,time_limit=math.inf,scope=TCP_SCOPE_V1,checkpoints=(),certify=False,
+        candidate_evaluator=w.priority_schedule,fixed_taskset=ts,init_mode='original',initialization_only=True)
+    default=w.run_adapted_wag_vns(ts.parents,c,w.AdaptedWAGConfig(),**kw)
+    captured=[]
+    observed=w.run_adapted_wag_vns(ts.parents,c,w.AdaptedWAGConfig(),**kw,initialization_observer=captured.append)
+    assert default.reference_calls==observed.reference_calls
+    assert default.tcp_diagnostics==observed.tcp_diagnostics and observed.iterations==0
+    assert len(captured)==1 and captured[0]._terminal_failure_routes
+    assert observed.tcp_diagnostics['terminal_failure']['dispatch_code']==1
+    e=captured[0];solution=canonicalize(ts.parents,ts.patterns,dict(enumerate(e._terminal_failure_routes)),c)
+    ids,ix,points,travel,processing=w._tables_for(block_map(solution,c),c)
+    import numpy as np
+    from mrta_reference.tcp_scheduler import numeric_parameters
+    routes=[np.array([ix[n] for n in route.block_ids],np.int64) for route in solution.routes]
+    before=e.accounting.reference_calls
+    e.native_initial_result(routes,travel,processing,points,numeric_parameters(c),ids,solution.patterns)
+    assert e.accounting.reference_calls==before
+
+
+@pytest.mark.parametrize('fixed_owner',(False,True))
+def test_spacing_diag_directed_candidates_cover_atoms_qualifications_and_fixed_owners(fixed_owner):
+    from dataclasses import replace
+    from mrta_reference.fixed_taskset import expand_routes
+    from mrta_reference.model import TCP_SCIENTIFIC_CONFIG_V1
+    exp=_spacing_diag_module();ts,_,old=_fixed_original_wag_fixture();c=TCP_SCIENTIFIC_CONFIG_V1
+    if fixed_owner:
+        ts=replace(ts,tasks=tuple(replace(t,eligible_robots=(0,)) if t.task_id=='p::seg_000' else t for t in ts.tasks))
+    base=canonicalize(ts.parents,ts.patterns,{r.robot_id:r.block_ids for r in old.routes},c)
+    witness={'next_tasks':[route.block_ids[0] if route.block_ids else None for route in base.routes],
+             'next_operation_kinds':[0 if route.block_ids else None for route in base.routes]}
+    proposals=list(exp.directed_candidates(base,witness,c,limit=8))
+    assert 0<len(proposals)<=8 and len({tuple(r.block_ids for r in s.routes) for _,s in proposals})==len(proposals)
+    if not fixed_owner:
+        assert {kind for kind,_ in proposals}=={'Insertion','Move','Swap'}
+    for kind,solution in proposals:
+        owner={atom:r for r,route in enumerate(expand_routes(solution.routes)) for atom in route}
+        assert set(owner)=={t.task_id for t in ts.tasks}
+        assert sum(len(a) for a in expand_routes(solution.routes))==len(owner)
+        assert solution.parents==base.parents and solution.patterns==base.patterns
+        assert all(owner[t.task_id] in t.eligible_robots for t in ts.tasks)
+        if fixed_owner:
+            assert owner['p::seg_000']==0
+        if kind=='Insertion':
+            assert expand_routes(solution.routes)!=expand_routes(base.routes)
+            assert all(set(a)==set(b) for a,b in zip(expand_routes(solution.routes),expand_routes(base.routes)))
+
+
+def test_spacing_diag_directed_candidates_preserve_prescribed_x_children():
+    from mrta_reference.geometry import build_legal_pattern_catalog
+    from mrta_reference.model import TCP_SCIENTIFIC_CONFIG_V1
+    from mrta_reference.scope import TCP_SCOPE_V1
+    exp=_spacing_diag_module();c=TCP_SCIENTIFIC_CONFIG_V1
+    parents=(ParentWeld('x',(2.,9.),(14.,9.)),ParentWeld('u',(17.,9.),(18.,9.)),ParentWeld('l',(1.,2.),(2.,2.)))
+    catalog=build_legal_pattern_catalog(parents,c,TCP_SCOPE_V1)
+    patterns=tuple(next(p for p in catalog[parent.parent_id] if p.kind is
+        (SplitKind.X_SPLIT if parent.parent_id=='x' else SplitKind.WHOLE)) for parent in parents)
+    base=generate_wag_assignments(parents,patterns,c,max_variants=1,scope=TCP_SCOPE_V1)[0]
+    witness={'next_tasks':[route.block_ids[0] if route.block_ids else None for route in base.routes],
+             'next_operation_kinds':[0 if route.block_ids else None for route in base.routes]}
+    for _,candidate in exp.directed_candidates(base,witness,c,TCP_SCOPE_V1):
+        owners={n:route.robot_id for route in candidate.routes for n in route.block_ids}
+        assert owners['x::0']==0 and owners['x::1']==1
+
+
 def test_iafgi_wag_default_original_and_bounded_qualified_variants():
     from mrta_reference.model import TCP_SCIENTIFIC_CONFIG_V1
     from mrta_reference.scope import TCP_SCOPE_V1
@@ -179,7 +260,7 @@ from mrta_baselines.wag_vns import (
 )
 from mrta_reference.geometry import robot_is_eligible
 from mrta_reference.model import ParentWeld, ScientificConfig, SplitKind
-from mrta_reference.solution import block_map
+from mrta_reference.solution import block_map, canonicalize
 
 
 def test_yr_wag_seed_rotation_uses_full_family_order_with_available_fallback():

@@ -28,6 +28,63 @@ FAST = ScientificConfig(weld_speed=1.0, empty_speed=1.0, t_pre=1.0, t_post=1.0)
 TCP_FAST = replace(FAST, interference_model='TCP_SD_DD_V1')
 
 
+def _spacing_diag_templates(crossing=False):
+    import numpy as np
+    a=np.array([[10.,0.,7.,10.,7.,0.,10.,0.,2.]])
+    b=np.array([[10.,10.,5.,0.,5.,0.,10.,1.,2.]]) if crossing else np.array([[2.,5.,5.,5.,7.,0.,2.,1.,2.]])
+    return [a,np.empty((0,9)),b,np.empty((0,9))]
+
+
+def test_spacing_diag_backtrack_recovers_only_submission_order_and_preserves_default():
+    import numpy as np
+    from mrta_reference.tcp_scheduler import tcp_dispatch_templates,tcp_dispatch_templates_backtrack,numeric_parameters,tcp_conflict
+    templates=_spacing_diag_templates();parameters=numeric_parameters(TCP_FAST)
+    original=tcp_dispatch_templates(templates,parameters)
+    assert original[3]==2
+    limited=tcp_dispatch_templates_backtrack(templates,parameters,1)
+    assert limited[3:]==(3,1)
+    assert limited[2]==pytest.approx(original[2])
+    for a,b in zip(original[1],limited[1]):
+        np.testing.assert_array_equal(a,b)
+    recovered=tcp_dispatch_templates_backtrack(templates,parameters,64)
+    assert recovered[3:]==(0,2)
+    for r,rows in enumerate(recovered[1]):
+        for row in rows:
+            if row[8]==4.:
+                np.testing.assert_array_equal(row[1:3],row[3:5])
+            for s in range(r+1,4):
+                assert all(not tcp_conflict(row,other,r,s,*parameters[3:6]) for other in recovered[1][s])
+    unchanged=tcp_dispatch_templates(templates,parameters)
+    assert unchanged[3]==original[3]
+    for a,b in zip(unchanged[1],original[1]):
+        np.testing.assert_array_equal(a,b)
+
+
+def test_spacing_diag_backtrack_initial_conflict_is_not_repaired():
+    from mrta_reference.tcp_scheduler import tcp_dispatch_templates_backtrack,numeric_parameters
+    templates=_spacing_diag_templates()
+    templates[2][0,1:5]=(1.,7.,1.,7.)
+    result=tcp_dispatch_templates_backtrack(templates,numeric_parameters(TCP_FAST),64)
+    assert result[3:]==(1,0) and not any(len(row) for row in result[1])
+
+
+def test_spacing_diag_backtrack_exhaustion_is_distinct_from_limit():
+    from mrta_reference.tcp_scheduler import tcp_dispatch_templates_backtrack,numeric_parameters
+    templates=_spacing_diag_templates(crossing=True);parameters=numeric_parameters(TCP_FAST)
+    assert tcp_dispatch_templates_backtrack(templates,parameters,1)[3:]==(3,1)
+    assert tcp_dispatch_templates_backtrack(templates,parameters,64)[3:]==(2,2)
+    with pytest.raises(ValueError):
+        tcp_dispatch_templates_backtrack(templates,parameters,65)
+
+
+def test_spacing_diag_node_budget_counts_branches_not_normal_commits():
+    import numpy as np
+    from mrta_reference.tcp_scheduler import tcp_dispatch_templates_backtrack,numeric_parameters
+    rows=np.array([[1.,0.,10.,0.,10.,float(k),float(k+1),0.,3.] for k in range(80)])
+    result=tcp_dispatch_templates_backtrack([rows,*[np.empty((0,9)) for _ in range(3)]],numeric_parameters(TCP_FAST),1)
+    assert result[3:]==(0,1) and len(result[1][0])==80
+
+
 def _tcp_row(operation, node=0):
     import numpy as np
     kinds = (OperationKind.MOVE, OperationKind.SETUP, OperationKind.WELD, OperationKind.POST, OperationKind.WAIT)

@@ -1,4 +1,6 @@
-"""Shared continuous TCP operation dispatcher. No search, posture or backtracking.
+"""Shared continuous TCP operation dispatcher; production remains greedy.
+
+The explicitly named backtrack entry is a bounded diagnostic experiment only.
 
 Numeric row: duration,x0,y0,x1,y1,start,end,node,kind. Kinds are
 MOVE=0, SETUP=1, WELD=2, POST=3, WAIT=4. All times are continuous.
@@ -243,6 +245,122 @@ def tcp_dispatch_templates(templates, parameters):
     for r in range(4):
         operations[r] = output[r, :counts[r]].copy()
     return max(completion), operations, completion, 0
+
+
+@njit
+def tcp_dispatch_templates_backtrack(templates, parameters, max_nodes=64):
+    """Diagnostic DFS over operation submission order, with greedy rollouts.
+
+    A search node is one greedy rollout from the root or an alternative decision
+    until completion/deadlock. Straight greedy operation commits are not extra
+    search nodes. This keeps the 64-branch budget meaningful for routes with
+    hundreds of operations. No delayed-start/posture/direction search is added.
+
+    Codes: 0 feasible, 1 initial TCP conflict, 2 all submission-order branches
+    exhausted, 3 BACKTRACK_LIMIT. Code 2 is not a physical infeasibility proof.
+    Returns the same numeric timeline plus code and rollout-node count.
+    """
+    if max_nodes < 1 or max_nodes > 64:
+        raise ValueError('diagnostic rollout-node budget must be in [1,64]')
+    sd,dd,eps=parameters[3],parameters[4],parameters[5]
+    maximum,total=0,0
+    for row in templates:
+        maximum=max(maximum,len(row))
+        total+=len(row)
+    output=np.empty((4,2*maximum+1,9))
+    counts,next_index=np.zeros(4,np.int64),np.zeros(4,np.int64)
+    completion=np.zeros(4)
+    operations=[np.empty((0,9)) for _ in range(4)]
+    initial=np.zeros((4,9))
+    for r in range(4):
+        if len(templates[r]):
+            initial[r,1:3]=templates[r][0,1:3]
+            initial[r,3:5]=initial[r,1:3]
+    for r in range(4):
+        for s in range(r+1,4):
+            if len(templates[r]) and len(templates[s]) and tcp_conflict(initial[r],initial[s],r,s,sd,dd,eps):
+                return np.inf,operations,completion,1,0
+    suffix=np.zeros((4,maximum+1))
+    for r in range(4):
+        for k in range(len(templates[r])-1,-1,-1):
+            suffix[r,k]=suffix[r,k+1]+(templates[r][k,0] if templates[r][k,8] in (1.,2.,3.) else 0.)
+    # Stack stores only four-robot cursors and unused choices. The timeline is
+    # restored by truncating counts; no copied tree of full schedules is kept.
+    saved_counts=np.empty((max(1,total),4),np.int64)
+    saved_index=np.empty((max(1,total),4),np.int64)
+    saved_completion=np.empty((max(1,total),4))
+    choices=np.empty((max(1,total),4),np.int64)
+    choice_starts=np.empty((max(1,total),4))
+    choice_count=np.zeros(max(1,total),np.int64)
+    choice_next=np.zeros(max(1,total),np.int64)
+    depth,nodes,committed=0,1,0
+    while committed<total:
+        robots=np.empty(4,np.int64)
+        starts=np.empty(4)
+        available=0
+        for r in range(4):
+            k=next_index[r]
+            if k==len(templates[r]):
+                continue
+            start=tcp_earliest_start(templates[r][k],r,completion[r],output,counts,sd,dd,eps)
+            if not math.isfinite(start):
+                continue
+            position=available
+            priority=(start,-suffix[r,k],-completion[r],r)
+            while position:
+                s=robots[position-1]
+                old=(starts[position-1],-suffix[s,next_index[s]],-completion[s],s)
+                if old<=priority:
+                    break
+                robots[position],starts[position]=s,starts[position-1]
+                position-=1
+            robots[position],starts[position]=r,start
+            available+=1
+        if available:
+            if available>1:
+                saved_counts[depth]=counts
+                saved_index[depth]=next_index
+                saved_completion[depth]=completion
+                choices[depth,:available]=robots[:available]
+                choice_starts[depth,:available]=starts[:available]
+                choice_count[depth],choice_next[depth]=available,1
+                depth+=1
+            selected,begin=robots[0],starts[0]
+        else:
+            while depth and choice_next[depth-1]>=choice_count[depth-1]:
+                depth-=1
+            if not depth or nodes>=max_nodes:
+                for r in range(4):
+                    operations[r]=output[r,:counts[r]].copy()
+                return np.inf,operations,completion,2 if not depth else 3,nodes
+            frame=depth-1
+            counts=saved_counts[frame].copy()
+            next_index=saved_index[frame].copy()
+            completion=saved_completion[frame].copy()
+            committed=int(next_index.sum())
+            option=choice_next[frame]
+            selected,begin=choices[frame,option],choice_starts[frame,option]
+            choice_next[frame]+=1
+            nodes+=1
+        r=selected
+        k=next_index[r]
+        # Same operation/WAIT commit semantics as the untouched greedy entry.
+        if begin>completion[r]:
+            wait=templates[r][k].copy()
+            wait[0],wait[5],wait[6],wait[8]=begin-completion[r],completion[r],begin,4.
+            wait[3],wait[4]=wait[1],wait[2]
+            output[r,counts[r]]=wait
+            counts[r]+=1
+        row=templates[r][k].copy()
+        row[5],row[6]=begin,begin+row[0]
+        output[r,counts[r]]=row
+        counts[r]+=1
+        next_index[r]+=1
+        completion[r]=row[6]
+        committed+=1
+    for r in range(4):
+        operations[r]=output[r,:counts[r]].copy()
+    return max(completion),operations,completion,0,nodes
 
 
 @njit
