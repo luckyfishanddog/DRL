@@ -280,7 +280,7 @@ class CommonBaselineEvaluator:
         self.tcp_diagnostics = dict(
             initialization=dict(native_evaluations=0,initial_tcp_conflict=0,dispatch_deadlock=0,feasible=0,numeric_failure=0),
             search=dict(native_evaluations=0,initial_tcp_conflict=0,dispatch_deadlock=0,feasible=0,numeric_failure=0),
-            first_failure=None)
+            first_failure=None,terminal_failure=None)
 
     def _count_tcp_outcome(self, outcome):
         counts = self.tcp_diagnostics[self.tcp_phase]
@@ -291,8 +291,8 @@ class CommonBaselineEvaluator:
             setattr(self.accounting,field_name,getattr(self.accounting,field_name)+1)
 
     def _remember_tcp_failure(self, outcome, route_ids, operations):
-        """Keep one brief witness, using operations already returned by TCP."""
-        if outcome not in ('initial_tcp_conflict','dispatch_deadlock') or self.tcp_diagnostics['first_failure'] is not None:
+        """Keep first failure and the most advanced failure, without dispatch."""
+        if outcome not in ('initial_tcp_conflict','dispatch_deadlock'):
             return
         completed_welds,completed_posts,next_tasks,next_kinds,ends = [],[],[],[],[]
         for route,ops in zip(route_ids,operations):
@@ -304,10 +304,26 @@ class CommonBaselineEvaluator:
             next_kinds.append(None if done>=len(route) else
                               1 if last_kind is None else 0 if last_kind==3 else last_kind+1)
             ends.append(ops[-1][2] if ops else 0.)
-        self.tcp_diagnostics['first_failure'] = dict(phase=self.tcp_phase,reason=outcome,
+        witness = dict(phase=self.tcp_phase,reason=outcome,
             dispatch_code=1 if outcome=='initial_tcp_conflict' else 2,
             completed_weld_blocks=completed_welds,completed_post_blocks=completed_posts,
             next_tasks=next_tasks,next_operation_kinds=next_kinds,executed_end_times=ends)
+        if self.tcp_diagnostics['first_failure'] is None:
+            self.tcp_diagnostics['first_failure']=witness
+        total=sum(len(route) for route in route_ids)
+        completed=sum(completed_posts)
+        if self._terminal_failure_improves(completed,total,max(ends,default=0.)):
+            self.tcp_diagnostics['terminal_failure']=dict(witness,total_tasks=total,
+                completed_tasks=completed,remaining_tasks=total-completed)
+
+    def _terminal_failure_improves(self,completed,total,end_time):
+        terminal=self.tcp_diagnostics['terminal_failure']
+        if terminal is None:
+            return True
+        previous=terminal['completed_tasks']
+        old_total=terminal['total_tasks']
+        return (completed,completed/total if total else 0.,end_time) > (
+            previous,previous/old_total if old_total else 0.,max(terminal['executed_end_times'],default=0.))
 
     def observe_tcp_native(self, native, routes, ids):
         """Observe this existing kernel return; never schedule or change fitness."""
@@ -317,7 +333,12 @@ class CommonBaselineEvaluator:
         outcome = ('numeric_failure' if math.isnan(value) else 'feasible' if math.isfinite(value) else
                    'dispatch_deadlock' if any(len(ops) for ops in operations) else 'initial_tcp_conflict')
         self._count_tcp_outcome(outcome)
-        if outcome in ('initial_tcp_conflict','dispatch_deadlock') and self.tcp_diagnostics['first_failure'] is None:
+        if outcome in ('initial_tcp_conflict','dispatch_deadlock'):
+            completed=sum(int((ops[:,8]==3).sum()) for ops in operations if len(ops))
+            total=sum(len(route) for route in routes)
+            end_time=max((float(ops[-1,6]) for ops in operations if len(ops)),default=0.)
+            if self.tcp_diagnostics['first_failure'] is not None and not self._terminal_failure_improves(completed,total,end_time):
+                return
             route_ids = [[ids[int(node)] for node in route] for route in routes]
             compact = [[(int(op[8]),ids[int(op[7])],float(op[6])) for op in ops] for ops in operations]
             self._remember_tcp_failure(outcome,route_ids,compact)
@@ -329,7 +350,12 @@ class CommonBaselineEvaluator:
                    schedule.status in (ScheduleStatus.INFEASIBLE,ScheduleStatus.DEADLOCK) and not schedule.operations else
                    'dispatch_deadlock' if schedule.status is ScheduleStatus.DEADLOCK else 'numeric_failure')
         self._count_tcp_outcome(outcome)
-        if outcome in ('initial_tcp_conflict','dispatch_deadlock') and self.tcp_diagnostics['first_failure'] is None:
+        if outcome in ('initial_tcp_conflict','dispatch_deadlock'):
+            completed=sum(op.kind.value=='POST' for op in schedule.operations)
+            total=sum(len(route.block_ids) for route in solution.routes)
+            end_time=max((op.end_time for op in schedule.operations),default=0.)
+            if self.tcp_diagnostics['first_failure'] is not None and not self._terminal_failure_improves(completed,total,end_time):
+                return
             codes = {'MOVE':0,'SETUP':1,'WELD':2,'POST':3,'WAIT':4}
             compact = [[(codes[op.kind.value],op.block_id,float(op.end_time)) for op in schedule.operations
                         if op.robot_id==r] for r in range(4)]

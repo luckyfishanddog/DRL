@@ -857,6 +857,105 @@ def scale1000_baselines(methods=('wag_vns','hga'), *, workers=56, phase='all', c
     return summary
 
 
+def global_init_selection(names,strata,per_group):
+    """Fixed midpoint sampling inside the existing paired TRAIN strata."""
+    selected=[]
+    for layer in range(1,11):
+        group=[name for name in names if strata[name]==layer]
+        sample=_midpoint_sample(group,per_group)
+        if 'train_15' in group and 'train_15' not in sample:
+            position=group.index('train_15')
+            sample.remove(min(sample,key=lambda name:(abs(group.index(name)-position),group.index(name))))
+            sample.append('train_15')
+        selected.extend(sorted(sample,key=group.index))
+    return selected
+
+
+def global_init_validation_summary(method,rows,names):
+    selected={}
+    for row in rows:
+        if row.get('layout_id') in names and int(row.get('seed',-1))==PAIR_SEED:
+            key=row['layout_id']
+            if key not in selected or not paired_run_complete(selected[key],method):selected[key]=row
+    complete=[row for row in selected.values() if paired_run_complete(row,method)]
+    feasible=[row for row in complete if row['status']=='FEASIBLE']
+    failed=[row for row in complete if row['status']!='FEASIBLE']
+    terminal=[]
+    initial_failed=0
+    for row in complete:
+        detail=json.loads(row['diagnostic']);stats=detail.get('tcp_diagnostics') or {}
+        initial_failed+=int(stats.get('initialization_feasible') is False)
+        if row['status']!='FEASIBLE':
+            witness=stats.get('terminal_failure')
+            terminal.append(dict(layout_id=row['layout_id'],status=row['status'],
+                                 iterations=int(row['iterations']),terminal_failure=witness))
+    return dict(method=method,target=len(names),recorded=len(selected),completed=len(complete),
+        full_iterations=sum(int(row['iterations'])==(500 if method=='wag_vns' else 200000) for row in complete),
+        feasible=len(feasible),feasible_rate=len(feasible)/len(complete) if complete else None,
+        initialization_failed=initial_failed,
+        deadlock=sum((item['terminal_failure'] or {}).get('reason')=='dispatch_deadlock' for item in terminal),
+        infeasible=sum((item['terminal_failure'] or {}).get('reason')=='initial_tcp_conflict' for item in terminal),
+        no_feasible=len(failed),incomplete=len(names)-len(complete),
+        mean_feasible_cmax=mean(float(row['cmax_s']) for row in feasible) if feasible else None,
+        median_runtime_s=median(float(row['runtime_s']) for row in complete) if complete else None,
+        terminal_failures=terminal)
+
+
+def global_init_validation(methods=('wag_vns','hga'),*,workers=4,check_only=False):
+    """Only 50 WAG / 10 HGA runs; same recipes and per-row persistence."""
+    if not CONFIG.tcp_constraints:raise ValueError('global initialization validation requires tcp_event_v1')
+    if workers<1:raise ValueError('workers must be positive')
+    tasksets,_=scale3000_tasksets();names,strata=paired_train_selection(tasksets)
+    by_name=dict(tasksets)
+    directory=ROOT/'results/tcp_event_v1/global_init_validation'
+    summaries=[]
+    for method in methods:
+        count=5 if method=='wag_vns' else 1
+        chosen=global_init_selection(names,strata,count)
+        filename='wag_vns_50' if method=='wag_vns' else 'hga_10'
+        rows=[]
+        for path in result_paths(filename,directory):
+            with path.open(encoding='utf-8',newline='') as stream:rows.extend(csv.DictReader(stream))
+        completed={row['layout_id']:row for row in rows if row.get('layout_id') in chosen
+                   and int(row.get('seed',-1))==PAIR_SEED and paired_run_complete(row,method)}
+        pending=[(method,'train',name,by_name[name],PAIR_SEED) for name in chosen if name not in completed]
+        pending.sort(key=lambda item:(-len(item[3].tasks),item[2]))
+        actual=min(workers,4 if method=='wag_vns' else 3,max(1,len(pending)))
+        print('GLOBAL_INIT_INPUT',json_text(dict(method=method,selected=chosen,strata={name:strata[name] for name in chosen},
+            target=len(chosen),already_completed=len(completed),pending=len(pending),workers=actual,
+            threads_per_worker=1,seed=PAIR_SEED)),flush=True)
+        def save(item,row):
+            detail=json.loads(row.get('diagnostic') or '{}');detail.update(size_stratum=strata[item[2]],
+                atomic_tasks=len(item[3].tasks),parent_welds=len(item[3].parents))
+            row['diagnostic']=json_text(detail)
+            append_row(filename,row,directory=directory);rows.append(row)
+            print('GLOBAL_INIT_PROGRESS',method,item[2],row['status'],row.get('iterations'),flush=True)
+        if not check_only and pending:
+            if actual==1:
+                for item in pending:
+                    try:row=baseline_job(item,purpose='global_init_validation')
+                    except Exception as error:row=_paired_error(item,error)
+                    save(item,row)
+            else:
+                with ProcessPoolExecutor(max_workers=actual) as pool:
+                    remaining=iter(pending);active={}
+                    for _ in range(min(len(pending),2*actual)):
+                        item=next(remaining);active[pool.submit(baseline_job,item,purpose='global_init_validation')]=item
+                    while active:
+                        done,_=wait(active,timeout=10.,return_when=FIRST_COMPLETED)
+                        if not done:print('GLOBAL_INIT_WAIT',method,'in_flight',len(active),flush=True)
+                        for future in done:
+                            item=active.pop(future)
+                            try:row=future.result()
+                            except Exception as error:row=_paired_error(item,error)
+                            save(item,row)
+                            item=next(remaining,None)
+                            if item is not None:active[pool.submit(baseline_job,item,purpose='global_init_validation')]=item
+        summary=global_init_validation_summary(method,rows,set(chosen));summaries.append(summary)
+        print('GLOBAL_INIT_SUMMARY',json_text(summary),flush=True)
+    return summaries
+
+
 def benchmark(methods, layout_id, seed):
     """Exactly one full run per method, serial, each in a fresh process."""
     if len(methods)>1:
@@ -936,7 +1035,7 @@ def update_report():
 
 def main():
     parser = argparse.ArgumentParser(__doc__)
-    parser.add_argument('stage',choices=('prepare','baselines','benchmark','summary','scale3000-teachers','scale1000-baselines'))
+    parser.add_argument('stage',choices=('prepare','baselines','benchmark','summary','scale3000-teachers','scale1000-baselines','global-init-validation'))
     parser.add_argument('--workers',type=int,default=56)
     parser.add_argument('--method',choices=('wag_vns','hga','both'),default='both')
     parser.add_argument('--split',choices=('train','validation','test','all'))
@@ -945,6 +1044,10 @@ def main():
     parser.add_argument('--check-only',action='store_true',help='TRAIN coverage/selection only; no baseline runs or writes')
     parser.add_argument('--phase',choices=('all','pilot','first','repeat','summary'),default='all',help='paired 1000-layout experiment phase')
     args = parser.parse_args()
+    if args.stage=='global-init-validation':
+        global_init_validation(('wag_vns','hga') if args.method=='both' else (args.method,),
+                               workers=args.workers,check_only=args.check_only)
+        return
     if args.stage=='scale1000-baselines':
         if args.split not in (None,'train'):parser.error('scale1000-baselines reads TRAIN only')
         scale1000_baselines(('wag_vns','hga') if args.method=='both' else (args.method,),

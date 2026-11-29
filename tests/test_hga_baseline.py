@@ -3,6 +3,76 @@ from __future__ import annotations
 import pytest
 
 
+def test_global_hga_fixed_insertion_avoids_unconditional_shortest_route():
+    import numpy as np
+    import mrta_baselines.hga as h
+    routes = [np.array([0],np.int64),np.array([1],np.int64),
+              np.empty(0,np.int64),np.empty(0,np.int64)]
+    bits = [np.zeros(len(r),np.int64) for r in routes]
+    processing = np.array([1.,5.,2.])
+    travel = np.zeros((3,3,2,2))
+    travel[0,2,:,:] = travel[2,0,:,:] = 100.
+    # Only reverse orientation is cheap on the already longer R1 route.
+    travel[1,2,:,0] = travel[2,1,0,:] = 20.
+    eligible = np.array([[1,0,0,0],[0,1,0,0],[1,1,0,0]],np.bool_)
+    starts = np.arange(3,dtype=np.int64);stops = starts+1
+    lookup = np.full((3,4),-1,np.int64)
+    lookup[starts,stops] = starts
+    args = (2,routes,bits,eligible,travel,processing,starts,stops,lookup)
+    shortest = h._insert_fixed_oriented(*args,True)
+    selected = h._insert_fixed_oriented(*args,False)
+    assert shortest[0] == 0 and selected[0] == 1 and selected[2] == 1
+    peaks=[]
+    for r in (0,1):
+        for k in range(2):
+            for bit in (0,1):
+                candidate,ds = [a.copy() for a in routes],[a.copy() for a in bits]
+                h._put_oriented(candidate,ds,2,bit,r,k)
+                peaks.append(max(h._oriented_route_cost(a,b,travel,processing) for a,b in zip(candidate,ds)))
+    h._put_oriented(routes,bits,2,selected[2],selected[0],selected[1])
+    assert max(h._oriented_route_cost(a,b,travel,processing) for a,b in zip(routes,bits)) == min(peaks) == 7.
+    assert sorted(int(n) for route in routes for n in route) == [0,1,2]
+    assert all(eligible[n,r] for r,route in enumerate(routes) for n in route)
+
+
+def test_global_hga_actual_fixed_initialization_uses_global_insertion(monkeypatch):
+    import math
+    import mrta_baselines.hga as h
+    from mrta_reference.fixed_taskset import generate_taskset,expand_routes
+    from mrta_reference.model import TCP_SCIENTIFIC_CONFIG_V1
+    from mrta_reference.scope import TCP_SCOPE_V1
+    from mrta_baselines.wag_vns import priority_schedule
+    config = TCP_SCIENTIFIC_CONFIG_V1
+    parents = (ParentWeld('a',(1.,10.),(2.,10.)),ParentWeld('b',(18.,10.),(19.,10.)),
+               ParentWeld('c',(1.,2.),(2.,2.)),ParentWeld('d',(18.,2.),(19.,2.)))
+    ts = generate_taskset(parents,config)
+    settings = h.AdaptedHGAConfig(mu=2,lambda_size=2,alpha=2,max_iterations=1,
+                                 initialization_reference_limit=2,vnd_objective='ROUTE_CYCLE')
+    kwargs = dict(seed=20261129,time_limit=math.inf,scope=TCP_SCOPE_V1,checkpoints=(),
+                  certify=False,candidate_evaluator=priority_schedule,fixed_taskset=ts)
+    class ReachedFixedInitialization(Exception):
+        pass
+    def inspect_insertion(*args):
+        assert args[-1] is False
+        raise ReachedFixedInitialization
+    # Stop at the actual Python initialization call before compiled repair/VND;
+    # the unmodified complete path below then checks coverage and directions.
+    with monkeypatch.context() as patch:
+        patch.setattr(h,'_insert_fixed_oriented',inspect_insertion)
+        with pytest.raises(ReachedFixedInitialization):
+            h.run_adapted_hga(parents,config,settings,**kwargs)
+    result = h.run_adapted_hga(parents,config,settings,**kwargs)
+    assert result.iterations == 1 and result.solution is not None
+    routes = expand_routes(result.solution.routes)
+    atoms = [n for route in routes for n in route]
+    assert len(atoms) == len(set(atoms)) == len(ts.tasks)
+    assert set(atoms) == {t.task_id for t in ts.tasks}
+    for route,ds in zip(result.solution.routes,result.directions):
+        assert len(route.block_ids) == len(ds) and set(ds) <= {0,1}
+        assert all(robot_is_eligible(block_map(result.solution,config)[n],route.robot_id,config)
+                   for n in route.block_ids)
+
+
 def test_fixed_hga_merged_insertion_matches_all_raw_positions_and_directions():
     import numpy as np
     import pytest
@@ -264,9 +334,10 @@ def test_v2_three_method_pattern_access_uses_one_catalog_hash():
     )
     assert hga_kind is wag_kind is SplitKind.X_SPLIT
     assert wag_candidate is not None
-    assert alns.candidate is not None
-    assert alns.candidate.split_pattern is not None
-    assert alns.candidate.split_pattern.kind is SplitKind.X_SPLIT
+    # The dynamic ALNS split operator has been retired from the fixed domain;
+    # the retained literature baselines still share the legacy pattern catalog.
+    assert alns.candidate is None
+    assert alns.rejection_reason == 'RETIRED_DYNAMIC_MOVE'
     for solution in (hga_candidate, wag_candidate):
         for pattern in solution.patterns:
             assert pattern in catalog[pattern.parent_id]

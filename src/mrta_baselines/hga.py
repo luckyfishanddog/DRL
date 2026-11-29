@@ -3000,7 +3000,7 @@ def _run_hga_oriented_native(parents, config, settings, *, seed, scope, checkpoi
                 if workspace.fixed:
                     robot,position,bit = _insert_fixed_oriented(node,routes,directions,workspace.eligible,
                         workspace.travel,workspace.processing,workspace.fixed_starts,workspace.fixed_stops,
-                        workspace.fixed_lookup,True)
+                        workspace.fixed_lookup,False)
                 else:
                     robot, position, bit = _insert_oriented(node, routes, directions, workspace.eligible,
                         workspace.travel, workspace.processing, workspace.parent_index, True)

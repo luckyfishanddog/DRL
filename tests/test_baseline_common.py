@@ -23,7 +23,9 @@ def _teacher_row(runner, name='train_A', method='wag_vns', status='FEASIBLE', va
         iterations=500 if method=='wag_vns' else 200000,termination_reason='ITERATION_LIMIT',
         native_cmax_s=value if status=='FEASIBLE' else '',cmax_s=value if status=='FEASIBLE' else '',
         diagnostic=runner.json_text(dict(input_adapter=runner.WAG_INPUT_ADAPTER if method=='wag_vns'
-                                        else runner.HGA_INPUT_ADAPTER)),
+                                        else runner.HGA_INPUT_ADAPTER,
+            evaluation_policy=runner.EXPERIMENT_SCOPE.reference_scheduler_policy_id,
+            scientific_parameters=runner.CONFIG.scientific_mapping())),
         solution=runner.json_text(dict(routes=[['a'],[],[],[]],directions=[[0],[],[],[]])))
 
 
@@ -115,6 +117,105 @@ def test_tcp_scale1000_schedule_observer_recognizes_initial_infeasible_without_r
     assert evaluator.tcp_diagnostics['initialization']['numeric_failure']==0
     assert evaluator.tcp_diagnostics['first_failure']['dispatch_code']==1
     assert evaluator.accounting.reference_calls==0
+
+
+def test_tcp_terminal_failure_orders_post_count_ratio_time_and_keeps_first(monkeypatch):
+    import math
+    import numpy as np
+    from types import SimpleNamespace
+    from mrta_reference.model import TCP_SCIENTIFIC_CONFIG_V1,Operation,OperationKind,ScheduleResult,ScheduleStatus
+    from mrta_reference.scope import TCP_SCOPE_V1
+    def forbidden(*args,**kwargs):
+        raise AssertionError('diagnostics must not dispatch again')
+    evaluator=CommonBaselineEvaluator((),TCP_SCIENTIFIC_CONFIG_V1,TCP_SCOPE_V1,
+        time_limit=math.inf,checkpoints=(),certify=False,candidate_evaluator=forbidden)
+    monkeypatch.setattr(type(evaluator.reference_evaluator),'__call__',forbidden)
+    ids=('a','b','c')
+    def observe(kinds,end,total=3):
+        routes=[np.arange(total,dtype=np.int64),*[np.empty(0,np.int64) for _ in range(3)]]
+        operations=[np.array([[1.,0.,0.,0.,0.,float(k),float(k+1),min(k//4,total-1),kind]
+                             for k,kind in enumerate(kinds)]).reshape((-1,9)),
+                    *[np.empty((0,9)) for _ in range(3)]]
+        if len(operations[0]):operations[0][-1,6]=end
+        evaluator.observe_tcp_native((math.inf,None,operations,None),routes,ids)
+        return evaluator.tcp_diagnostics['terminal_failure']
+    initial=observe((),0.)
+    first=evaluator.tcp_diagnostics['first_failure']
+    assert initial['dispatch_code']==1 and initial['remaining_tasks']==3
+    weld_only=observe((2,2,2),100.)
+    assert weld_only['completed_tasks']==0 and weld_only['completed_weld_blocks'][0]==3
+    one_post=observe((1,2,3,0,1,2),10.)
+    assert one_post['completed_tasks']==1 and one_post['remaining_tasks']==2
+    assert one_post['completed_weld_blocks'][0]==2 and one_post['completed_post_blocks'][0]==1
+    assert one_post['next_tasks'][0]=='b' and one_post['next_operation_kinds'][0]==3
+    assert observe((2,2,2),1000.) is one_post
+    evaluator.start_tcp_search()
+    ratio=observe((1,2,3),5.,total=2)
+    assert ratio is not one_post and ratio['phase']=='search' and ratio['total_tasks']==2
+    later=observe((1,2,3,4),7.,total=2)
+    assert later is not ratio and later['next_operation_kinds'][0]==0
+    assert observe((1,2,3,4),7.,total=2) is later
+    assert evaluator.tcp_diagnostics['first_failure'] is first
+    assert first['dispatch_code']==1 and later['dispatch_code']==2
+    # The object observer participates in exactly the same ordering.
+    solution=SimpleNamespace(routes=(Route(0,ids),Route(1,()),Route(2,()),Route(3,())))
+    operations=tuple(Operation(str(k),0,OperationKind.POST,float(k),float(k+1),
+                               (0.,0.),(0.,0.),k,ids[k]) for k in range(2))
+    evaluator.observe_tcp_schedule(ScheduleResult(ScheduleStatus.DEADLOCK,operations=operations),solution)
+    final=evaluator.tcp_diagnostics['terminal_failure']
+    assert final['completed_tasks']==2 and final['total_tasks']==3 and final['remaining_tasks']==1
+    assert final['next_tasks'][0]=='c' and final['completed_post_blocks']==[2,0,0,0]
+    result=evaluator.finish(method_id='FIXTURE',method_config_hash='fixture',iterations=0,initialization_time=0.)
+    assert result.tcp_diagnostics['terminal_failure'] is final
+    assert result.tcp_diagnostics['first_failure'] is first
+    assert evaluator.accounting.reference_calls==0 and evaluator.accounting.certifier_calls==0
+
+
+def test_global_init_validation_sampling_is_fixed_stratified_and_keeps_train15(monkeypatch):
+    runner=_teacher_runner(monkeypatch);tasksets,_=_scale_teacher_fixture()
+    names,strata=runner.paired_train_selection(tasksets)
+    for per_group,total in ((5,50),(1,10)):
+        chosen=runner.global_init_selection(names,strata,per_group)
+        assert len(chosen)==len(set(chosen))==total and 'train_15' in chosen
+        assert set(chosen)<=set(names)
+        assert all(sum(strata[n]==layer for n in chosen)==per_group for layer in range(1,11))
+        assert runner.global_init_selection(names,strata,per_group)==chosen
+
+
+def test_global_init_validation_resumes_complete_rows_and_continues_after_error(monkeypatch):
+    import csv
+    import io
+    import json
+    from types import SimpleNamespace
+    runner=_teacher_runner(monkeypatch)
+    names=['train_A','train_B','train_C'];strata={n:1 for n in names}
+    tasksets=[(n,SimpleNamespace(tasks=(1,),parents=())) for n in names]
+    previous=_tcp_paired_row(runner,'wag_vns',names[0],status='FEASIBLE')
+    buffer=io.StringIO();writer=csv.DictWriter(buffer,runner.FIELDS)
+    writer.writeheader();writer.writerow(previous)
+    class ExistingCSV:
+        def open(self,**kwargs):return io.StringIO(buffer.getvalue())
+    monkeypatch.setattr(runner,'scale3000_tasksets',lambda:(tasksets,set()))
+    monkeypatch.setattr(runner,'paired_train_selection',lambda rows:(names,strata))
+    monkeypatch.setattr(runner,'global_init_selection',lambda *args:names)
+    monkeypatch.setattr(runner,'result_paths',lambda *args:(ExistingCSV(),))
+    calls=[];saved=[]
+    def job(item,**kwargs):
+        calls.append(item[2]);assert kwargs['purpose']=='global_init_validation'
+        if item[2]=='train_B':raise RuntimeError('one layout failed')
+        row=_tcp_paired_row(runner,'wag_vns',item[2],status='INITIALIZATION_FAILED')
+        row.update(iterations=0,termination_reason='INITIALIZATION_FAILED')
+        detail=json.loads(row['diagnostic']);detail['tcp_diagnostics']={
+            'initialization_feasible':False,'terminal_failure':{'reason':'dispatch_deadlock','completed_tasks':2}}
+        row['diagnostic']=json.dumps(detail)
+        return row
+    monkeypatch.setattr(runner,'baseline_job',job)
+    monkeypatch.setattr(runner,'append_row',lambda filename,row,**kwargs:saved.append((filename,row.copy())))
+    summary=runner.global_init_validation(('wag_vns',),workers=1)[0]
+    assert calls==['train_B','train_C'] and [n for n,_ in saved]==['wag_vns_50']*2
+    assert [row['status'] for _,row in saved]==['ERROR','INITIALIZATION_FAILED']
+    assert summary['completed']==2 and summary['incomplete']==1
+    assert summary['feasible']==1 and summary['initialization_failed']==1 and summary['deadlock']==1
 
 
 def _tcp_small_taskset():
@@ -419,12 +520,14 @@ def test_scale_teacher_baseline_job_preserves_exact_native_configuration(monkeyp
                                  waiting_time=0.,diagnostics=())
         return SimpleNamespace(schedule=schedule,solution=None,iterations=settings.imax if hasattr(settings,'imax')
             else settings.max_iterations,termination_reason='ITERATION_LIMIT',reference_calls=1,status=ScheduleStatus.DEADLOCK,
-            accounting={},diagnostics=(),actual_runtime=0.,initialization_time=0.,search_time=0.)
+            accounting={},diagnostics=(),actual_runtime=0.,initialization_time=0.,search_time=0.,
+            initial_reference_calls=1)
     monkeypatch.setattr(runner,'run_adapted_wag_vns',run);monkeypatch.setattr(runner,'run_adapted_hga',run)
     ts=SimpleNamespace(parents=(),tasks=(1,))
     for method in ('wag_vns','hga'):
         result=runner.baseline_job((method,'train','train_A',ts,7),purpose='scale3000_teachers')
-        assert result['status']=='DEADLOCK' and runner.complete_budget(result,method)
+        assert result['status']==('DEADLOCK' if method=='wag_vns' else 'NO_FEASIBLE_AFTER_FULL_BUDGET')
+        assert runner.complete_budget(result,method)
     wag,hga=observed[0][0],observed[1][0]
     assert wag.imax==500
     assert (hga.mu,hga.lambda_size,hga.alpha,hga.max_iterations)==(20,10,20,200000)
@@ -820,7 +923,7 @@ def test_fixed_baseline_entries_reuse_native_schedule_without_final_evaluation(m
             return SimpleNamespace(schedule=schedule,solution=solution,directions=schedule.directions,
                 iterations=budget,termination_reason='ITERATION_LIMIT',reference_calls=1,
                 status=ScheduleStatus.FEASIBLE,accounting={},diagnostics=(),actual_runtime=.01,
-                initialization_time=.005,search_time=.005)
+                initialization_time=.005,search_time=.005,initial_reference_calls=1)
         monkeypatch.setattr(runner,attr,fake)
         row=runner.baseline_job((method,'train','toy',taskset,17))
         detail=json.loads(row['diagnostic'])

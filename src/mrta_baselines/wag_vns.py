@@ -1316,22 +1316,40 @@ def _balanced_boundary_assign(
     *,
     fixed_loads: Sequence[float] = (0.0, 0.0, 0.0, 0.0),
 ) -> tuple[int, tuple[str, ...]]:
-    ordered = tuple(
-        sorted(
-            block_ids,
-            key=lambda item: (
-                min(blocks[item].start[0], blocks[item].end[0]), item
-            ),
-        )
-    )
-    best = None
-    for boundary in range(len(ordered) + 1):
-        left = fixed_loads[pair[0]] + sum(config.process_time(blocks[item].length) for item in ordered[:boundary])
-        right = fixed_loads[pair[1]] + sum(config.process_time(blocks[item].length) for item in ordered[boundary:])
-        candidate = (max(left, right), abs(left - right), boundary)
-        if best is None or candidate < best:
-            best = candidate
-    return best[2], ordered  # type: ignore[index]
+    ordered, boundaries, loads = _boundary_loads(block_ids,pair,blocks,config,fixed_loads)
+    best = min(range(len(boundaries)),key=lambda i:(max(loads[i]),abs(loads[i,0]-loads[i,1]),boundaries[i]))
+    return int(boundaries[best]), ordered
+
+
+def _boundary_loads(block_ids,pair,blocks,config,fixed_loads):
+    """Stable X order and every qualified boundary, including fixed loads."""
+    ordered=tuple(sorted(block_ids,key=lambda item:(min(blocks[item].start[0],blocks[item].end[0]),item)))
+    processing=np.array([config.process_time(blocks[item].length) for item in ordered])
+    prefix=np.concatenate(([0.],np.cumsum(processing)))
+    left_bad=np.concatenate(([0],np.cumsum([not robot_is_eligible(blocks[item],pair[0],config) for item in ordered])))
+    right_bad=np.concatenate(([0],np.cumsum([not robot_is_eligible(blocks[item],pair[1],config) for item in ordered])))
+    boundaries=np.flatnonzero((left_bad==0)&(right_bad[-1]-right_bad==0))
+    if not len(boundaries):
+        raise ValueError(f'no qualified spatial boundary for R{pair[0]}/R{pair[1]}')
+    loads=np.column_stack((fixed_loads[pair[0]]+prefix[boundaries],
+                           fixed_loads[pair[1]]+prefix[-1]-prefix[boundaries]))
+    return ordered,boundaries,loads
+
+
+def _joint_boundary_assign(upper,lower,blocks,config,*,fixed_loads=(0.,0.,0.,0.)):
+    """Enumerate the boundary product with lexicographic four-robot load cost.
+
+    Squared loads and variance differ by the constant total-load term. The
+    broadcast grid enumerates the same Cartesian product as two nested loops.
+    """
+    u,ub,ul=_boundary_loads(upper,(0,1),blocks,config,fixed_loads)
+    l,lb,ll=_boundary_loads(lower,(2,3),blocks,config,fixed_loads)
+    peaks=np.maximum(ul.max(axis=1)[:,None],ll.max(axis=1)[None,:])
+    peak=float(peaks.min())
+    squares=(ul*ul).sum(axis=1)[:,None]+(ll*ll).sum(axis=1)[None,:]
+    selected=int(np.argmin(np.where(peaks==peak,squares,np.inf)))
+    i,j=divmod(selected,len(lb))
+    return int(ub[i]),u,int(lb[j]),l,(peak,float(squares[i,j]))
 
 
 def generate_wag_assignments(
@@ -1389,28 +1407,27 @@ def generate_wag_assignments(
             rail_groups["LOWER"].append(block_id)
         else:
             raise ValueError(f"{block_id}: no eligible rail")
-    rail_load = {
-        key: sum(config.process_time(blocks[item].length) for item in values)
-        for key, values in rail_groups.items()
-    }
-    rail_load["UPPER"] += fixed_loads[0] + fixed_loads[1]
-    rail_load["LOWER"] += fixed_loads[2] + fixed_loads[3]
     for block_id in sorted(
         flexible,
         key=lambda item: (
             min(blocks[item].start[0], blocks[item].end[0]), item
         ),
     ):
-        rail = min(("UPPER", "LOWER"), key=lambda key: (rail_load[key], key))
+        choices=[]
+        for rail in ('UPPER','LOWER'):
+            upper=rail_groups['UPPER']+([block_id] if rail=='UPPER' else [])
+            lower=rail_groups['LOWER']+([block_id] if rail=='LOWER' else [])
+            try:
+                objective=_joint_boundary_assign(upper,lower,blocks,config,fixed_loads=fixed_loads)[4]
+            except ValueError:
+                continue
+            choices.append((objective,rail))
+        if not choices:
+            raise ValueError(f'{block_id}: no qualified four-robot boundary assignment')
+        _,rail=min(choices)
         rail_groups[rail].append(block_id)
-        rail_load[rail] += config.process_time(blocks[block_id].length)
-
-    upper_boundary, upper_order = _balanced_boundary_assign(
-        rail_groups["UPPER"], (0, 1), blocks, config, fixed_loads=fixed_loads
-    )
-    lower_boundary, lower_order = _balanced_boundary_assign(
-        rail_groups["LOWER"], (2, 3), blocks, config, fixed_loads=fixed_loads
-    )
+    upper_boundary,upper_order,lower_boundary,lower_order,_=_joint_boundary_assign(
+        rail_groups['UPPER'],rail_groups['LOWER'],blocks,config,fixed_loads=fixed_loads)
     offsets = sorted(
         itertools.product(range(-2, 3), repeat=2),
         key=lambda item: (abs(item[0]) + abs(item[1]), item),
@@ -1428,6 +1445,9 @@ def generate_wag_assignments(
         ]
         for block_id, robot in sorted(fixed_robot.items()):
             route_lists[robot].append(block_id)
+        if any(not robot_is_eligible(blocks[item],robot,config)
+               for robot,items in enumerate(route_lists) for item in items):
+            continue
         routes = tuple(
             Route(robot, tuple(route_lists[robot])) for robot in range(4)
         )
@@ -1616,50 +1636,16 @@ def wag_lns_candidates(
     max_variants: int | None,
     scope: FormalScope | None = None,
 ) -> tuple[CanonicalSolution, ...]:
-    blocks, routes = _wag_assignment_view(solution, config)
-    removed = []
+    _, routes = _wag_assignment_view(solution, config)
     for robot in range(4):
         count = max(1, math.ceil(len(routes[robot]) * p)) if routes[robot] else 0
         rng.shuffle(routes[robot])
-        removed.extend(routes[robot][:count])
         routes[robot] = routes[robot][count:]
     retained = {block_id: robot for robot, route in enumerate(routes) for block_id in route}
-    removed.sort(
-        key=lambda item: (
-            min(blocks[item].start[0], blocks[item].end[0]), item
-        )
-    )
-    loads = [
-        sum(config.process_time(blocks[item].length) for item in route) for route in routes
-    ]
-    pattern_by_parent = {item.parent_id: item for item in solution.patterns}
-    for block_id in removed:
-        pattern = pattern_by_parent[block_id.split("::", 1)[0]]
-        if pattern.kind is SplitKind.X_SPLIT:
-            child = int(block_id.rsplit("::", 1)[1])
-            robot = (
-                (0, 1)[child]
-                if pattern.rail is not None and pattern.rail.value == "UPPER"
-                else (2, 3)[child]
-            )
-        else:
-            eligible = [
-                robot for robot in range(4)
-                if robot_is_eligible(blocks[block_id], robot, config)
-            ]
-            robot = min(eligible, key=lambda item: (loads[item], item))
-        routes[robot].append(block_id)
-        loads[robot] += config.process_time(blocks[block_id].length)
-    base = _canonicalize_cached(
-        solution.parents,
-        solution.patterns,
-        {robot: tuple(route) for robot, route in enumerate(routes)},
-        config,
-        scope=scope,
-    )
-    repairs = generate_wag_assignments(solution.parents, solution.patterns, config,
-                                      max_variants=max_variants, scope=scope, retained_assignments=retained)
-    return repairs + (base,)
+    # The same four-robot boundary objective repairs every destroyed task;
+    # retained owners remain fixed. No separate greedy base repair is added.
+    return generate_wag_assignments(solution.parents, solution.patterns, config,
+        max_variants=max_variants, scope=scope, retained_assignments=retained)
 
 
 def toggle_optional_y(

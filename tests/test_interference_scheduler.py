@@ -53,8 +53,14 @@ def test_formal_task_horizon_empty_initial_post_and_same_rail_release():
                             {0: ("left::whole",), 1: ("right::whole",)}, cfg)
     schedule = native_schedule(solution, cfg, scope=FORMAL_SCOPE_V1_1, orientations={0: (0,), 1: (0,)})
     assert schedule.feasible
-    assert schedule.canonical_json() == reference_schedule_slow(
-        solution, cfg, orientations={0: (0,), 1: (0,)}).canonical_json()
+    oracle = reference_schedule_slow(solution, cfg, orientations={0: (0,), 1: (0,)})
+    # Native and Python implementations use different operation identifiers;
+    # compare the complete physical timeline rather than those local labels.
+    def timeline(result):
+        return sorted((op.robot_id,op.sequence_index,op.kind.value,op.start_time,op.end_time,
+                       op.start,op.end,op.block_id) for op in result.operations)
+    assert timeline(schedule) == timeline(oracle)
+    assert (schedule.cmax,schedule.robot_completion) == (oracle.cmax,oracle.robot_completion)
     assert schedule.robot_completion == (3, 11, 0, 0)
     assert not any(op.robot_id >= 2 for op in schedule.operations)
     assert certify_schedule(solution, schedule, cfg, scope=FORMAL_SCOPE_V1_1).certified
@@ -76,7 +82,10 @@ def test_formal_task_horizon_empty_initial_post_and_same_rail_release():
     assert certify_schedule(empty, result, cfg, scope=FORMAL_SCOPE_V1_1).certified
     wrong_order = canonicalize(parents, solution.patterns,
                               {1: ("left::whole",), 0: ("right::whole",)}, cfg)
-    assert native_schedule(wrong_order, cfg, scope=FORMAL_SCOPE_V1_1, orientations={0: (0,), 1: (0,)}).status is ScheduleStatus.INFEASIBLE
+    # The retained historical native policy reports failed dispatch as DEADLOCK;
+    # the Python oracle rejects this initial order as INFEASIBLE.
+    assert native_schedule(wrong_order, cfg, scope=FORMAL_SCOPE_V1_1, orientations={0: (0,), 1: (0,)}).status is ScheduleStatus.DEADLOCK
+    assert reference_schedule_slow(wrong_order,cfg,orientations={0:(0,),1:(0,)}).status is ScheduleStatus.INFEASIBLE
     single = canonicalize(parents[:1], solution.patterns[:1], {1: ("left::whole",)}, cfg)
     result = native_schedule(single, cfg, scope=FORMAL_SCOPE_V1_1)
     assert result.feasible and result.robot_completion[0] == 0
@@ -91,7 +100,8 @@ def test_formal_x_excluded_even_with_valid_legacy_validator():
     solution = CanonicalSolution((parent,), (pattern,), (Route(0, ("x::0",)), Route(1, ("x::1",)), Route(2, ()), Route(3, ())))
     formal = native_schedule(solution, CONFIG, scope=FORMAL_SCOPE_V1_1)
     assert formal.status is ScheduleStatus.INFEASIBLE
-    assert "EXCLUDED" in formal.diagnostics[0]
+    assert 'FORMAL_SCOPE_V1_1' in formal.diagnostics[0]
+    assert 'legal catalog' in formal.diagnostics[0] and 'X_SPLIT' in formal.diagnostics[0]
     fake = replace(formal, status=ScheduleStatus.FEASIBLE, cmax=0)
     assert not certify_schedule(solution, fake, CONFIG, scope=FORMAL_SCOPE_V1_1,
                                 x_split_validator=lambda *args: True).certified
@@ -137,7 +147,8 @@ def test_experimental_x_scope_certifies_processing_and_shared_point_wait() -> No
     assert any(op.kind is OperationKind.WAIT and op.duration > 0.0 for op in schedule.operations)
     rejected = native_schedule(solution, CONFIG, scope=FORMAL_SCOPE_V1_1)
     assert rejected.status is ScheduleStatus.INFEASIBLE
-    assert "EXCLUDED" in rejected.diagnostics[0]
+    assert 'FORMAL_SCOPE_V1_1' in rejected.diagnostics[0]
+    assert 'legal catalog' in rejected.diagnostics[0] and 'X_SPLIT' in rejected.diagnostics[0]
 
 
 def test_v2_x_processing_shared_point_and_no_x_differential_compatibility() -> None:

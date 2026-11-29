@@ -259,6 +259,66 @@ def test_wag_shared_y_assignment_accounts_for_fixed_x_rail_load():
     assert owner in (0, 1)
 
 
+def test_global_wag_shared_task_uses_four_loads_instead_of_rail_totals():
+    from mrta_reference.model import SplitPattern
+    config = replace(ScientificConfig(), weld_speed=1., t_pre=0., t_post=0.)
+    parents = (ParentWeld('u0',(1.,9.),(7.,9.)), ParentWeld('u1',(3.,9.),(9.,9.)),
+               ParentWeld('l0',(0.,2.),(5.,2.)), ParentWeld('l1',(1.5,2.),(6.5,2.)),
+               ParentWeld('l2',(4.,2.),(9.,2.)), ParentWeld('shared',(2.,6.),(8.,6.)))
+    patterns = tuple(SplitPattern(p.parent_id,SplitKind.WHOLE) for p in parents)
+    solution = generate_wag_assignments(parents,patterns,config,max_variants=1)[0]
+    # Old rail totals 12 < 15 choose UPPER, producing a peak of 12. Joint
+    # evaluation chooses LOWER, with loads (6,6,10,11), hence peak 11.
+    owner = next(r.robot_id for r in solution.routes if 'shared::whole' in r.block_ids)
+    loads = [sum(config.process_time(block_map(solution,config)[name].length)
+                 for name in r.block_ids) for r in solution.routes]
+    assert owner in (2,3) and loads == [6.,6.,10.,11.]
+    _assert_valid(solution,config)
+    variants = generate_wag_assignments(parents,patterns,config,max_variants=None)
+    assert 1 < len(variants) <= 25
+    assert len({v.canonical_json for v in variants}) == len(variants)
+    for variant in variants:
+        _assert_valid(variant,config)
+    assert generate_wag_assignments(parents,patterns,config,max_variants=3) == variants[:3]
+
+
+def test_global_wag_joint_boundaries_match_bruteforce_with_fixed_loads():
+    import itertools
+    import mrta_baselines.wag_vns as w
+    from mrta_reference.model import SplitPattern
+    config = replace(ScientificConfig(),weld_speed=1.,t_pre=0.,t_post=0.)
+    parents = tuple(ParentWeld(f'{rail}{i}',(float(i),y),(float(i+p),y))
+                    for rail,y,values in (('u',9.,(2.,7.,3.)),('l',2.,(5.,1.,4.)))
+                    for i,p in enumerate(values))
+    patterns = tuple(SplitPattern(p.parent_id,SplitKind.WHOLE) for p in parents)
+    blocks = w._blocks_for(parents,patterns,config)
+    fixed = (8.,1.,2.,9.)
+    upper,lower = tuple(f'u{i}::whole' for i in range(3)),tuple(f'l{i}::whole' for i in range(3))
+    def cost(bu,bl):
+        groups = (upper[:bu],upper[bu:],lower[:bl],lower[bl:])
+        loads = [fixed[r]+sum(config.process_time(blocks[n].length) for n in group)
+                 for r,group in enumerate(groups)]
+        return max(loads),sum(v*v for v in loads),bu,bl
+    expected = min(cost(bu,bl) for bu,bl in itertools.product(range(4),repeat=2))
+    bu,u,bl,l,objective = w._joint_boundary_assign(upper,lower,blocks,config,fixed_loads=fixed)
+    assert (u,l) == (upper,lower)
+    assert (*objective,bu,bl) == expected
+
+
+def test_global_wag_lns_uses_same_allocator_for_all_destroyed_tasks(monkeypatch):
+    import mrta_baselines.wag_vns as w
+    from mrta_reference.model import SplitPattern
+    config = ScientificConfig()
+    parents = _parents()
+    patterns = tuple(SplitPattern(p.parent_id,SplitKind.WHOLE) for p in parents)
+    base = generate_wag_assignments(parents,patterns,config,max_variants=1)[0]
+    # p=1 removes every task, so this must be exactly the global allocator's
+    # output, without an independent load-greedy base repair candidate.
+    expected = generate_wag_assignments(parents,patterns,config,max_variants=None)
+    actual = wag_lns_candidates(base,config,random.Random(7),p=1.,max_variants=None)
+    assert actual == expected
+
+
 def test_nearest_farthest_two_opt_and_factorial_window_five():
     config = ScientificConfig()
     parents = _parents()[:5]
