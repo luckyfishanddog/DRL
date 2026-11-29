@@ -11,6 +11,87 @@ from mrta_reference.scope import FORMAL_SCOPE_V1_1
 from mrta_reference.solution import canonicalize
 
 
+def _hga_spacing_runner():
+    import importlib.util
+    from pathlib import Path
+    path=Path(__file__).resolve().parents[1]/'scripts/run_spacing_deadlock_experiment.py'
+    spec=importlib.util.spec_from_file_location('hga_spacing_test_runner',path)
+    module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
+    return module
+
+
+def test_hga_spacing_job_preserves_full_budget_and_phase_statistics(monkeypatch):
+    import json
+    import math
+    from dataclasses import asdict
+    from types import SimpleNamespace
+    m=_hga_spacing_runner();calls=[];outcomes=iter((True,False))
+    settings=asdict(m.AdaptedHGAConfig(vnd_objective='ROUTE_CYCLE'))
+    raw=dict(layout_id='sample',geometry_seed=7,parts=[{}],parents=[dict(parent_id='a',start=[1.,10.],end=[2.,10.])],
+        total_weld_length_xy_m=1.,minimum_clearance_m=.5)
+    old=dict(parameters=json.dumps(settings),diagnostic=json.dumps(dict(size_stratum=1)))
+    def forbidden(*a,**k):
+        raise AssertionError('WAG must not run')
+    monkeypatch.setattr(m,'run_adapted_wag_vns',forbidden)
+    def run(parents,config,actual,**kw):
+        calls.append(kw);ok=next(outcomes)
+        assert config is m.CONFIG and asdict(actual)==settings
+        assert actual.max_iterations==200000 and actual.mu==20 and actual.vnd_objective=='ROUTE_CYCLE'
+        assert kw['seed']==20261129 and kw['time_limit']==math.inf and kw['scope'] is m.SCOPE
+        assert kw['init_mode']=='original' and kw['initialization_only'] is False and kw['certify'] is False
+        assert kw['candidate_evaluator'] is m.priority_schedule and kw['checkpoints']==()
+        assert len(kw['fixed_taskset'].tasks)==1
+        return SimpleNamespace(iterations=200000,termination_reason='ITERATION_LIMIT',certifier_calls=0,
+            schedule=SimpleNamespace(feasible=True) if ok else None,reference_calls=200040,actual_runtime=12.5,
+            initialization_time=1.25,tcp_diagnostics=dict(initialization_feasible=False,
+                terminal_failure=dict(reason='dispatch_deadlock'),
+                initialization=dict(native_evaluations=40,initial_tcp_conflict=19,dispatch_deadlock=21,feasible=0,numeric_failure=0),
+                search=dict(native_evaluations=200000,initial_tcp_conflict=100000,dispatch_deadlock=99950 if ok else 100000,
+                    feasible=50 if ok else 0,numeric_failure=0)))
+    monkeypatch.setattr(m,'run_adapted_hga',run)
+    good=m.hga_spacing_job((old,raw));bad=m.hga_spacing_job((old,raw))
+    assert len(calls)==2 and good['status']=='FEASIBLE' and good['final_deadlock']==0
+    assert bad['status']=='NO_FEASIBLE_AFTER_FULL_BUDGET' and bad['final_deadlock']==1
+    assert good['search_feasible_evaluations']==50 and bad['search_feasible_evaluations']==0
+    assert good['initialization_native_evaluations']==40 and good['search_native_evaluations']==200000
+    assert not any('cmax' in key.lower() for key in good)
+
+
+def test_hga_spacing_input_uses_only_original_ten_and_checks_geometry_seed(monkeypatch):
+    import json
+    import pytest
+    from dataclasses import asdict
+    m=_hga_spacing_runner();history=[];original={};new={}
+    settings=json.dumps(asdict(m.AdaptedHGAConfig(vnd_objective='ROUTE_CYCLE')))
+    for i in range(10):
+        name=f'layout_{i}'
+        original[name]=dict(geometry_seed=i,spacing_m=.3)
+        new[name]=dict(geometry_seed=i,spacing_m=.5,platform_size_xy_m=[20.,12.],minimum_clearance_m=.5)
+        history.append(dict(layout_id=name,seed='20261129',parameters=settings,iterations='200000',termination_reason='ITERATION_LIMIT',
+            diagnostic=json.dumps(dict(scientific_parameters=m.CONFIG.scientific_mapping(),evaluation_policy=m.SCOPE.reference_scheduler_policy_id))))
+    def read(name):
+        assert name=='global_init_validation/hga_10'
+        return history
+    monkeypatch.setattr(m,'read_csv',read)
+    assert m.hga_spacing_inputs(original,new)==history
+    new['layout_3']['geometry_seed']=300
+    with pytest.raises(ValueError,match='geometry_seed'):
+        m.hga_spacing_inputs(original,new)
+
+
+def test_hga_spacing_incomplete_run_is_not_recorded_as_completed(monkeypatch):
+    import json
+    from dataclasses import asdict
+    from types import SimpleNamespace
+    m=_hga_spacing_runner()
+    raw=dict(layout_id='sample',geometry_seed=7,parts=[],parents=[dict(parent_id='a',start=[1.,10.],end=[2.,10.])],
+        total_weld_length_xy_m=1.,minimum_clearance_m=.5)
+    old=dict(parameters=json.dumps(asdict(m.AdaptedHGAConfig(vnd_objective='ROUTE_CYCLE'))),diagnostic=json.dumps(dict(size_stratum=1)))
+    monkeypatch.setattr(m,'run_adapted_hga',lambda *a,**kw:SimpleNamespace(iterations=0,termination_reason='INITIALIZATION_ONLY',certifier_calls=0))
+    result=m.hga_spacing_job((old,raw))
+    assert result['status']=='ERROR' and 'incomplete' in result['error']
+
+
 def test_iafgi_native_initial_cache_reuses_full_results_and_distinguishes_science(monkeypatch):
     import math
     import numpy as np

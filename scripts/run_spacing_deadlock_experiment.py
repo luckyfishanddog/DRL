@@ -1,9 +1,10 @@
-"""50 paired spacing layouts and 10 bounded WAG deadlock diagnostics only."""
+"""Small spacing experiments using existing layouts and unchanged baseline algorithms."""
 from __future__ import annotations
 
 import argparse
 from concurrent.futures import ProcessPoolExecutor, as_completed
 import csv
+from dataclasses import asdict
 from itertools import zip_longest
 import json
 import math
@@ -21,6 +22,7 @@ for _name in ('NUMBA_NUM_THREADS','OMP_NUM_THREADS','MKL_NUM_THREADS','OPENBLAS_
 
 import numpy as np
 from mrta_baselines.wag_vns import AdaptedWAGConfig, run_adapted_wag_vns, priority_schedule, _tables_for
+from mrta_baselines.hga import AdaptedHGAConfig, run_adapted_hga
 from mrta_reference.fixed_taskset import generate_taskset, fixed_patterns, expand_routes
 from mrta_reference.geometry import robot_is_eligible
 from mrta_reference.model import ParentWeld, SplitKind, TCP_SCIENTIFIC_CONFIG_V1 as CONFIG
@@ -41,6 +43,13 @@ RECOVERY_FIELDS=('layout_id','size_stratum','geometry_seed','seed','atomic_task_
     'greedy_status','failure_routes','directions','backtrack_status','backtrack_nodes','backtrack_limit',
     'backtrack_success','directed_attempt_count','directed_native_calls','directed_attempts','directed_success',
     'recovered_by','final_feasible','recovered_routes','runtime_s')
+HGA_SPACING_FIELDS=('layout_id','geometry_seed','size_stratum','seed','spacing_m','part_count','parent_count',
+    'atomic_task_count','total_weld_length_m','minimum_clearance_m','initial_feasible','status','iterations',
+    'termination_reason','initialization_native_evaluations','initialization_initial_tcp_conflict',
+    'initialization_dispatch_deadlock','initialization_feasible_evaluations','initialization_numeric_failure',
+    'search_native_evaluations','search_initial_tcp_conflict','search_dispatch_deadlock',
+    'search_feasible_evaluations','search_numeric_failure','coordination_calls','runtime_s',
+    'initialization_runtime_s','final_deadlock','terminal_failure_reason','parameters','error')
 
 
 def load_inputs():
@@ -440,15 +449,179 @@ def recovery_summary(rows):
         unrecovered=10-final,backtrack_limit=limited,initial_conflict=initial)),flush=True)
 
 
+def hga_spacing_inputs(original,new):
+    history=read_csv('global_init_validation/hga_10')
+    settings=asdict(AdaptedHGAConfig(vnd_objective='ROUTE_CYCLE'))
+    if len(history)!=10 or len({r['layout_id'] for r in history})!=10:
+        raise ValueError('HGA spacing experiment requires the existing ten distinct HGA layouts')
+    for row in history:
+        name=row['layout_id'];detail=json.loads(row['diagnostic'])
+        if name not in original or name not in new:
+            raise ValueError(f'{name}: original/0.5m layout record is missing; no replacement is allowed')
+        if (original[name]['geometry_seed']!=new[name]['geometry_seed'] or original[name]['spacing_m']!=.3
+                or new[name]['spacing_m']!=.5 or new[name]['platform_size_xy_m']!=[20.,12.]
+                or new[name]['minimum_clearance_m']<.5-1e-8):
+            raise ValueError(f'{name}: spacing/geometry_seed/platform pairing mismatch')
+        if (int(row['seed'])!=PAIR_SEED or json.loads(row['parameters'])!=settings
+                or int(row['iterations'])!=200000 or row['termination_reason']!='ITERATION_LIMIT'
+                or detail['scientific_parameters']!=CONFIG.scientific_mapping()
+                or detail['evaluation_policy']!=SCOPE.reference_scheduler_policy_id):
+            raise ValueError(f'{name}: historical HGA full-budget scientific settings differ')
+    return history
+
+
+def hga_spacing_job(item):
+    old,raw=item;started=time.perf_counter()
+    settings=AdaptedHGAConfig(**json.loads(old['parameters']))
+    row=dict(layout_id=raw['layout_id'],geometry_seed=raw['geometry_seed'],
+        size_stratum=json.loads(old['diagnostic'])['size_stratum'],seed=PAIR_SEED,spacing_m=.5,
+        part_count=len(raw['parts']),parent_count=len(raw['parents']),
+        total_weld_length_m=raw['total_weld_length_xy_m'],minimum_clearance_m=raw['minimum_clearance_m'],
+        parameters=json_text(asdict(settings)),error='')
+    try:
+        ts=taskset(raw);row['atomic_task_count']=len(ts.tasks)
+        print('HGA_SPACING_START',raw['layout_id'],'parents',len(ts.parents),'atoms',len(ts.tasks),
+              'effective_offspring_budget',settings.max_iterations,flush=True)
+        result=run_adapted_hga(ts.parents,CONFIG,settings,seed=PAIR_SEED,time_limit=math.inf,scope=SCOPE,
+            checkpoints=(),certify=False,candidate_evaluator=priority_schedule,fixed_taskset=ts,
+            init_mode='original',initialization_only=False)
+        if result.iterations!=200000 or result.termination_reason!='ITERATION_LIMIT' or result.certifier_calls:
+            raise RuntimeError(f'HGA incomplete/unexpected certification: {result.iterations}/{result.termination_reason}')
+        diag=result.tcp_diagnostics;terminal=diag['terminal_failure'] or {}
+        feasible=result.schedule is not None and result.schedule.feasible
+        row.update(initial_feasible=int(diag['initialization_feasible']),
+            status='FEASIBLE' if feasible else 'NO_FEASIBLE_AFTER_FULL_BUDGET',iterations=result.iterations,
+            termination_reason=result.termination_reason,coordination_calls=result.reference_calls,
+            runtime_s=result.actual_runtime,initialization_runtime_s=result.initialization_time,
+            final_deadlock=int(not feasible and terminal.get('reason')=='dispatch_deadlock'),
+            terminal_failure_reason='' if feasible else terminal.get('reason','no_feasible_candidate'))
+        for phase in ('initialization','search'):
+            stats=diag[phase]
+            for key in ('native_evaluations','initial_tcp_conflict','dispatch_deadlock','numeric_failure'):
+                row[f'{phase}_{key}']=stats[key]
+            row[f'{phase}_feasible_evaluations']=stats['feasible']
+        print('HGA_SPACING_RESULT',raw['layout_id'],row['status'],'iterations',result.iterations,
+              'initial_feasible',row['initial_feasible'],'search_feasible',row['search_feasible_evaluations'],
+              'runtime_s',round(result.actual_runtime,3),flush=True)
+    except Exception as error:
+        import traceback
+        row.update(status='ERROR',error=repr(error),runtime_s=time.perf_counter()-started)
+        print('HGA_SPACING_ERROR',raw['layout_id'],traceback.format_exc(),flush=True)
+    return row
+
+
+def hga_spacing_summary(rows,history,original):
+    by_name={r['layout_id']:r for r in rows};old_by={r['layout_id']:r for r in history}
+    if set(by_name)!=set(old_by):
+        raise ValueError('HGA spacing summary requires the same ten paired layouts')
+    before=[]
+    for saved in history:
+        name=saved['layout_id'];d=json.loads(saved['diagnostic']);diag=d['tcp_diagnostics'];raw=original[name]
+        terminal=diag['terminal_failure'] or {};feasible=bool(diag['final_feasible'])
+        before.append(dict(layout_id=name,part_count=len(raw['parts']),parent_count=len(raw['parents']),
+            atomic_task_count=d['atomic_tasks'],total_weld_length_m=raw['total_weld_length_xy_m'],
+            minimum_clearance_m=raw['minimum_clearance_m'],initial_feasible=int(diag['initialization_feasible']),
+            status='FEASIBLE' if feasible else 'NO_FEASIBLE_AFTER_FULL_BUDGET',
+            final_deadlock=int(not feasible and terminal.get('reason')=='dispatch_deadlock'),
+            runtime_s=float(saved['runtime_s']),phases=diag))
+    feasible=lambda r:r['status']=='FEASIBLE'
+    n_old=sum(map(feasible,before));n_new=sum(map(feasible,rows))
+    flags={r['layout_id']:feasible(r) for r in before}
+    gained=[name for name,row in by_name.items() if not flags[name] and feasible(row)]
+    lost=[name for name,row in by_name.items() if flags[name] and not feasible(row)]
+    both=[name for name,row in by_name.items() if flags[name] and feasible(row)]
+    neither=[name for name,row in by_name.items() if not flags[name] and not feasible(row)]
+    lines=['# HGA 0.3m / 0.5m间距：原10例完整预算配对实验','',
+        '仅使用global_init_validation/hga_10.csv中的10个layout_id，按原geometry_seed匹配已有0.5m JSONL。原0.3m HGA、WAG以及排样均未重跑/重新生成。',
+        '原样使用mu=20、lambda_size=10、alpha=20、max_iterations=200000、initialization_reference_limit=20、pattern_mutation_probability=0.15、EXPLICIT、ROUTE_CYCLE；VND没有额外上限。seed=20261129，original初始化，initialization_only=False，certify=False，time_limit=inf，checkpoints=()。',
+        '统一TCP_SCIENTIFIC_CONFIG_V1 / TCP_SCOPE_V1、现有FixedTaskset、机器人资格、切分和NATIVE_TCP_OPERATION_EVENT_V1；直接调用原run_adapted_hga，不使用IAFGI或诊断回溯，不增加认证或结束后的第二次派工。','',
+        '|指标|HGA 0.3m历史|HGA 0.5m|','|---|---:|---:|','|排样数量|10|10|']
+    for label,key in [('平均小组立数量','part_count'),('平均母焊缝数量','parent_count'),('平均原子任务数量','atomic_task_count'),
+            ('平均焊缝总长度(m)','total_weld_length_m'),('平均实际最小净距(m)','minimum_clearance_m')]:
+        lines.append(f"|{label}|{mean(float(r[key]) for r in before):.6f}|{mean(float(r[key]) for r in rows):.6f}|")
+    for label,key in [('初始化可行数量','initial_feasible'),('最终死锁数量','final_deadlock')]:
+        lines.append(f"|{label}|{sum(int(r[key]) for r in before)}|{sum(int(r[key]) for r in rows)}|")
+    lines += [f'|最终可行数量/率|{n_old}/10 ({n_old/10:.1%})|{n_new}/10 ({n_new/10:.1%})|',
+        '|完成200000次有效子代的样本数|10|10|',
+        f"|累计实际运行时间(s，含各进程首次编译)|{sum(float(r['runtime_s']) for r in before):.3f}|{sum(float(r['runtime_s']) for r in rows):.3f}|",'',
+        f'配对变化：0.3m失败→0.5m成功 {len(gained)}；0.3m成功→0.5m失败 {len(lost)}；均成功 {len(both)}；均失败 {len(neither)}。',
+        f"新增成功：{', '.join(gained) or '无'}；转为失败：{', '.join(lost) or '无'}。",'',
+        '|阶段TCP统计（候选次数）|0.3m历史|0.5m|','|---|---:|---:|']
+    for phase in ('initialization','search'):
+        for key,label in [('native_evaluations','原生评价'),('initial_tcp_conflict','初始TCP冲突'),
+                ('dispatch_deadlock','派工死锁'),('feasible','可行评价'),('numeric_failure','数值失败')]:
+            old_count=sum(r['phases'][phase][key] for r in before)
+            column=f'{phase}_feasible_evaluations' if key=='feasible' else f'{phase}_{key}'
+            new_count=sum(int(r[column]) for r in rows)
+            lines.append(f'|{phase} {label}|{old_count}|{new_count}|')
+    evo_old=sum(not int(r['initial_feasible']) and feasible(r) for r in before)
+    evo_new=sum(not int(r['initial_feasible']) and feasible(r) for r in rows)
+    task_old=mean(float(r['atomic_task_count']) for r in before);task_new=mean(float(r['atomic_task_count']) for r in rows)
+    old_atoms={r['layout_id']:int(r['atomic_task_count']) for r in before}
+    size_down=[name for name,r in by_name.items() if int(r['atomic_task_count'])<old_atoms[name]]
+    size_up=[name for name,r in by_name.items() if int(r['atomic_task_count'])>old_atoms[name]]
+    size_equal=10-len(size_down)-len(size_up)
+    delta=(n_new-n_old)*10
+    lines += ['',f'最终可行率变化{delta:+.1f}个百分点；平均原子任务数量变化{(task_new/task_old-1)*100:+.2f}%。',
+        f'初始化失败但随后进化找到可行解：0.3m为{evo_old}例，0.5m为{evo_new}例。',
+        f'逐例原子任务数：减少{len(size_down)}例，增加{len(size_up)}例，不变{size_equal}例。',
+        '新增成功样本的原子任务数：'+('; '.join(f"{name}: {old_atoms[name]}→{by_name[name]['atomic_task_count']}" for name in gained) or '无新增成功')+'。',
+        ('本10例中0.5m提高了HGA最终可行率。' if delta>0 else
+         '本10例中0.5m没有提高HGA最终可行率。'),
+        '两种间距同时改变组立数量、型号组成、焊缝和原子任务规模；任务规模下降与可行率变化只能作配对描述，不能证明改善主要来自净距本身或定量分离任务数量的贡献。',
+        '“最终死锁”仅指完整预算后仍没有可行方案且终局原因为dispatch_deadlock；已找到可行解的样本即使搜索中出现大量失败候选，也不计为最终死锁。完整预算未找到可行解不等于物理无解。','',
+        '|layout_id|0.3m最终|0.5m初始可行|0.5m最终|有效迭代|0.3m原子数|0.5m原子数|0.5m运行秒|',
+        '|---|---|---:|---|---:|---:|---:|---:|']
+    for saved in sorted(history,key=lambda r:json.loads(r['diagnostic'])['size_stratum']):
+        row=by_name[saved['layout_id']]
+        lines.append(f"|{row['layout_id']}|{saved['status']}|{row['initial_feasible']}|{row['status']}|{row['iterations']}|{old_atoms[row['layout_id']]}|{row['atomic_task_count']}|{float(row['runtime_s']):.3f}|")
+    wag=[r for r in read_csv('spacing_deadlock_50') if r['layout_id'] in by_name]
+    if len(wag)==20:
+        a=sum(int(r['initial_feasible']) for r in wag if float(r['spacing_m'])==.3)
+        b=sum(int(r['initial_feasible']) for r in wag if float(r['spacing_m'])==.5)
+        lines += ['',f'同10个样本的既有WAG初始化可行数为{a}→{b}，变化{(b-a)*10:+.1f}个百分点；HGA完整预算最终可行数为{n_old}→{n_new}，变化{delta:+.1f}个百分点。',
+            ('本样本中HGA最终指标变化幅度大于WAG初始化，数据不支持“HGA对间距更加不敏感”。' if abs(delta)>abs((b-a)*10) else
+             '当前不同阶段的指标变化不足以证明“HGA对间距更加不敏感”。'),
+            'WAG比较的是初始化，HGA比较的是200000次进化后的最终结果，两者阶段与计算预算不同；只能描述本样本的表观间距敏感性，不能据此证明某算法普遍更稳健。原50例WAG初始化24%→38%也不与这10例直接混用。']
+    lines += ['',f'0.5m完整预算后仍有{sum(int(r["final_deadlock"]) for r in rows)}例派工死锁；搜索阶段的失败候选数量另见上表，不与最终失败排样数混淆。',
+        '每例运行时间为原HGA返回的实际时间，包含工作区构造及进程首次Numba编译；最多3个单线程进程并行，因此累计单例时间不是整批墙钟时间。未记录或比较Cmax。本次仅执行上述10例，不扩展到其他实验。','']
+    write_text(RESULTS/'hga_spacing_0p5_10_summary.md','\n'.join(lines))
+    print('HGA_SPACING_SUMMARY',json_text(dict(old_feasible=n_old,new_feasible=n_new,gained=len(gained),lost=len(lost),
+        both=len(both),neither=len(neither),new_final_deadlock=sum(int(r['final_deadlock']) for r in rows))),flush=True)
+
+
+def hga_spacing_experiment(original,new,workers,check_only=False):
+    history=hga_spacing_inputs(original,new)
+    rows=read_csv('hga_spacing_0p5_10');latest={r['layout_id']:r for r in rows}
+    completed={name for name,r in latest.items() if r.get('status') in ('FEASIBLE','NO_FEASIBLE_AFTER_FULL_BUDGET')
+        and int(r['iterations'])==200000 and r['termination_reason']=='ITERATION_LIMIT'
+        and int(r['seed'])==PAIR_SEED and float(r['spacing_m'])==.5}
+    pending=[(old,new[old['layout_id']]) for old in history if old['layout_id'] not in completed]
+    print('HGA_SPACING_INPUT',json_text(dict(layouts=10,pending=len(pending),workers=workers,
+        iterations=200000,init_mode='original',initialization_only=False,seed=PAIR_SEED)),flush=True)
+    if check_only:
+        return
+    for row in jobs(hga_spacing_job,pending,workers):
+        append_row('hga_spacing_0p5_10',row,directory=RESULTS,fieldnames=HGA_SPACING_FIELDS)
+        latest[row['layout_id']]=row
+    selected=[latest[r['layout_id']] for r in history]
+    if any(r['status']=='ERROR' for r in selected):
+        raise RuntimeError('HGA spacing errors remain; completed rows are preserved; retry only failed samples')
+    hga_spacing_summary(selected,history,original)
+
+
 def main():
     parser=argparse.ArgumentParser(__doc__)
-    parser.add_argument('--stage',choices=('all','prepare','spacing','recovery'),default='all')
+    parser.add_argument('--stage',choices=('all','prepare','spacing','recovery','hga-spacing'),default='all')
     parser.add_argument('--workers',type=int,default=3)
     parser.add_argument('--check-only',action='store_true')
     args=parser.parse_args()
     if not 1<=args.workers<=3:
         parser.error('use 1–3 single-thread workers for these small experiments')
     history,original,sources=load_inputs()
+    if args.stage=='hga-spacing':
+        hga_spacing_experiment(original,read_layouts(),args.workers,check_only=args.check_only)
+        return
     if args.check_only:
         print('RECOVERY_SELECTION',[r['layout_id'] for r in recovery_selection(history)],flush=True)
         return
