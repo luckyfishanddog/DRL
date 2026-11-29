@@ -11,6 +11,214 @@ from mrta_reference.scope import FORMAL_SCOPE_V1_1
 from mrta_reference.solution import canonicalize
 
 
+def _itlfoa_workspace(parents, config=None):
+    from mrta_baselines.itlfoa_inner import InnerWorkspace
+    from mrta_reference.fixed_taskset import generate_taskset
+    from mrta_reference.model import TCP_SCIENTIFIC_CONFIG_V1
+    return InnerWorkspace(generate_taskset(parents,config or TCP_SCIENTIFIC_CONFIG_V1),
+                          config or TCP_SCIENTIFIC_CONFIG_V1)
+
+
+def _itlfoa_routes(workspace, owners):
+    return tuple(tuple(int(node) for node in workspace.atomic_nodes
+                       if owners[workspace.ids[node].split('::')[0]]==r) for r in range(4))
+
+
+def test_itlfoa_initialization_and_all_four_operators_preserve_fixed_atoms_and_eligibility():
+    import random
+    from dataclasses import replace
+    from mrta_baselines.itlfoa_inner import InnerWorkspace,random_chromosome,neighbor
+    from mrta_reference.fixed_taskset import generate_taskset
+    from mrta_reference.model import TCP_SCIENTIFIC_CONFIG_V1
+    parents=(ParentWeld('a',(1.,10.),(2.,10.)),ParentWeld('b',(18.,10.),(19.,10.)),
+             ParentWeld('c',(1.,2.),(2.,2.)),ParentWeld('d',(18.,2.),(19.,2.)),
+             ParentWeld('e',(8.,6.),(9.,6.)),ParentWeld('f',(11.,6.),(12.,6.)))
+    ts=generate_taskset(parents,TCP_SCIENTIFIC_CONFIG_V1)
+    fixed={name:r for r,name in enumerate(('a','b','c','d'))}
+    ts=replace(ts,tasks=tuple(replace(t,eligible_robots=(fixed[t.source_parent_id],))
+                             if t.source_parent_id in fixed else t for t in ts.tasks))
+    w=InnerWorkspace(ts);rng=random.Random(7)
+    current=random_chromosome(w,rng);changed={op:0 for op in range(1,5)}
+    for _ in range(100):
+        w.validate(current)
+        for op in range(1,5):
+            old=current;current=neighbor(current,w.eligible,rng,op)
+            changed[op]+=int(old!=current);w.validate(current)
+            for r,route in enumerate(current):
+                for node in route:
+                    parent=w.ids[node].split('::')[0]
+                    assert parent not in fixed or r==fixed[parent]
+    assert all(changed.values())
+    assert random_chromosome(w,random.Random(7))==random_chromosome(w,random.Random(7))
+
+
+def test_itlfoa_operator_four_exchanges_only_mutually_executable_common_tasks():
+    import numpy as np
+    from mrta_baselines.itlfoa_inner import neighbor
+    class ChosenPair:
+        def sample(self,values,n):return [0,1]
+        def choice(self,values):return values[0]
+        def randrange(self,n):return 0
+    eligible=np.array([[1,0,0,0],[0,1,0,0],[1,1,0,0],[1,1,0,0]],bool)
+    original=((0,2),(1,3),(),())
+    changed=neighbor(original,eligible,ChosenPair(),4)
+    assert set(changed[0])=={0,3} and set(changed[1])=={1,2}
+    assert original==((0,2),(1,3),(),())
+    eligible[3,0]=False
+    assert neighbor(original,eligible,ChosenPair(),4)==original
+
+
+def test_itlfoa_serial_arbitrates_remaining_length_not_processing_and_preserves_blocked_task():
+    from dataclasses import replace
+    import numpy as np
+    from mrta_reference.model import TCP_SCIENTIFIC_CONFIG_V1
+    from mrta_reference.tcp_scheduler import tcp_conflict
+    c=replace(TCP_SCIENTIFIC_CONFIG_V1,weld_speed=1.)
+    w=_itlfoa_workspace((ParentWeld('a',(0.,9.),(10.,9.)),
+                         ParentWeld('b',(8.,9.),(9.,9.)),ParentWeld('c',(18.,9.),(19.,9.))),c)
+    routes=_itlfoa_routes(w,{'a':0,'b':1,'c':1})
+    assert c.process_time(10.) < 2*c.process_time(1.)  # opposite ordering to geometric length 10 > 2
+    result=w.decode(routes)
+    assert result.feasible and result.remaining_tasks==0
+    setup0=next(op for op in result.operations[0] if op[8]==1)
+    setup1=next(op for op in result.operations[1] if op[8]==1)
+    post1=next(op for op in result.operations[1] if op[8]==3)
+    assert setup1[5]==0. and setup0[5]>post1[6]
+    assert sum(op[8]==3 for op in result.operations[0])==1  # nine owned atoms merged exactly as WAG
+    assert sum(op[8]==3 for op in result.operations[1])==2
+    waits=[op for op in result.operations[0] if op[8]==4]
+    assert waits and all(np.array_equal(op[1:3],op[3:5]) for op in waits)
+    assert np.array_equal(waits[0][1:3],w.points[routes[0][0],0])
+    for r in range(4):
+        for s in range(r+1,4):
+            assert not any(tcp_conflict(a,b,r,s,c.same_rail_sd,c.opposing_rail_dd,c.numeric_epsilon)
+                           for a in result.operations[r] for b in result.operations[s])
+
+
+def test_itlfoa_serial_wait_veto_and_initial_conflict_return_partial_deadlock():
+    w=_itlfoa_workspace((ParentWeld('a',(0.,9.),(6.,9.)),ParentWeld('b',(8.,9.),(0.,9.))))
+    result=w.decode(_itlfoa_routes(w,{'a':0,'b':1}))
+    assert not result.feasible and 'WAIT_VETO_REMOVED_LAST_CANDIDATE' in result.failure_reason
+    assert result.status.value=='DEADLOCK'
+    assert result.remaining_tasks==len(w.taskset.tasks) and result.partial_cmax==0.
+    assert all(len(ops)==0 for ops in result.operations)
+    w=_itlfoa_workspace((ParentWeld('a',(8.,9.),(9.,9.)),ParentWeld('b',(1.,9.),(2.,9.))))
+    result=w.decode(_itlfoa_routes(w,{'a':0,'b':1}))
+    assert not result.feasible and result.failure_reason.startswith('INITIAL_TCP_CONFLICT')
+    assert result.remaining_tasks==2 and result.cmax is None
+
+
+def test_itlfoa_wait_until_active_completion_must_be_continuously_safe():
+    from dataclasses import replace
+    from mrta_reference.model import TCP_SCIENTIFIC_CONFIG_V1
+    c=replace(TCP_SCIENTIFIC_CONFIG_V1,weld_speed=1.,t_pre=0.,t_post=0.)
+    w=_itlfoa_workspace((ParentWeld('a',(0.,9.),(10.,9.)),ParentWeld('b',(18.,12.),(19.,12.)),
+                         ParentWeld('c',(8.,7.),(3.,7.)),ParentWeld('d',(0.,1.),(7.,1.))),c)
+    result=w.decode(_itlfoa_routes(w,{'a':0,'b':1,'c':2,'d':2}))
+    assert not result.feasible and result.failure_reason.startswith('WAIT_CONFLICT_BEFORE_NEXT_COMPLETION')
+    assert result.partial_cmax==10.
+    assert any(op[8]==4 and op[6]>1. for op in result.operations[2])
+    assert all(tuple(op[1:3])==tuple(op[3:5]) for op in result.operations[2] if op[8]==4)
+
+
+def test_itlfoa_serial_safe_four_way_parallel_and_no_other_dispatcher(monkeypatch):
+    import mrta_reference.tcp_scheduler as tcp
+    import mrta_reference.certifier as cert
+    import mrta_baselines.wag_vns as wag
+    def forbidden(*a,**k):raise AssertionError('ITLFOA called a second scheduler or certifier')
+    monkeypatch.setattr(tcp,'tcp_dispatch_templates',forbidden)
+    monkeypatch.setattr(tcp,'event_schedule',forbidden)
+    monkeypatch.setattr(wag,'priority_schedule',forbidden)
+    monkeypatch.setattr(wag,'_priority_arrays',forbidden)
+    monkeypatch.setattr(cert,'certify_schedule',forbidden)
+    w=_itlfoa_workspace((ParentWeld('a',(1.,10.),(2.,10.)),ParentWeld('b',(18.,10.),(19.,10.)),
+                         ParentWeld('c',(1.,2.),(2.,2.)),ParentWeld('d',(18.,2.),(19.,2.))))
+    result=w.decode(_itlfoa_routes(w,{'a':0,'b':1,'c':2,'d':3}))
+    assert result.feasible and result.remaining_tasks==0
+    assert result.status.value=='FEASIBLE'
+    assert result.cmax==w.config.process_time(1.)
+    assert all(next(op[5] for op in rows if op[8]==1)==0. for rows in result.operations)
+
+
+def test_itlfoa_rank_weights_respect_feasible_cmax_and_infeasible_lexicographic_order():
+    from mrta_baselines.itlfoa_inner import Decoded,rank_weights,normalized_fitness_std
+    def score(feasible,cmax=None,remaining=1,length=1.,partial=1.):
+        return Decoded(feasible,cmax,remaining,length,partial,'',(),())
+    values=[score(True,1000.),score(True,2000.),score(False,remaining=1,length=2.,partial=3.),
+            score(False,remaining=1,length=2.,partial=4.),score(False,remaining=1,length=3.,partial=0.),
+            score(False,remaining=2,length=.1,partial=0.)]
+    weights=rank_weights(values)
+    assert all(a>b for a,b in zip(weights,weights[1:]))
+    assert rank_weights([values[0],values[0]]).tolist()==[2.,2.]
+    assert normalized_fitness_std([values[0]]*40)==0.
+    assert 0.<normalized_fitness_std(values)<=.5
+
+
+def test_itlfoa_full_eighty_generations_and_replacements_keep_elite_and_first_feasible(monkeypatch):
+    import numpy as np
+    import mrta_baselines.itlfoa_inner as m
+    class Workspace:
+        def __init__(self,*a):
+            self.atomic_nodes=np.array([0,1]);self.eligible=np.ones((2,4),bool);self.calls=0
+        def decode(self,chromosome):
+            self.calls+=1
+            feasible=self.calls in (41,42)
+            return m.Decoded(feasible,90. if self.calls==42 else 100. if feasible else None,
+                             0 if feasible else 2,0. if feasible else 2.,10.,'fixture failure',(),())
+    monkeypatch.setattr(m,'InnerWorkspace',Workspace)
+    result=m.run_itlfoa_inner(None,seed=7)
+    assert result.generations==80 and result.initial_feasible_count==0
+    assert result.final_feasible and result.best_cmax==90. and result.first_feasible_generation==1
+    assert result.decoding_calls==40+80*40+result.replacement_individuals
+    assert result.replacement_individuals<=80*8 and result.replacement_individuals%8==0
+    assert result.best_remaining_tasks==2
+
+
+def test_itlfoa_real_run_is_seeded_and_initial_feasibility_is_recorded():
+    from mrta_baselines.itlfoa_inner import run_itlfoa_inner
+    from mrta_reference.fixed_taskset import generate_taskset
+    from mrta_reference.model import TCP_SCIENTIFIC_CONFIG_V1
+    ts=generate_taskset((ParentWeld('a',(1.,6.),(2.,6.)),),TCP_SCIENTIFIC_CONFIG_V1)
+    a=run_itlfoa_inner(ts,seed=7,population_size=5,generations=3)
+    b=run_itlfoa_inner(ts,seed=7,population_size=5,generations=3)
+    assert a.initial_feasible_count==5 and a.final_feasible and a.first_feasible_generation==0
+    assert a.best_cmax==b.best_cmax and a.best_chromosome==b.best_chromosome
+    assert a.best_remaining_tasks is None and a.failure_reason==''
+    assert a.decoding_calls==5+3*5+a.replacement_individuals
+
+
+def test_itlfoa_runner_loads_exact_saved_wag_fifty_without_running_old_algorithms(monkeypatch):
+    import importlib
+    import csv
+    old=_teacher_runner(monkeypatch)
+    def forbidden(*a,**k):raise AssertionError('old baseline rerun')
+    monkeypatch.setattr(old,'run_adapted_wag_vns',forbidden)
+    monkeypatch.setattr(old,'run_adapted_hga',forbidden)
+    r=importlib.import_module('run_itlfoa_inner_50')
+    cases,wag=r.load_cases()
+    with r.WAG.open(encoding='utf-8',newline='') as stream:
+        names=[row['layout_id'] for row in csv.DictReader(stream)]
+    assert [name for name,_,_ in cases]==names and len(set(names))==50
+    assert [seed for _,_,seed in cases]==list(range(20261129,20261179))
+    assert all(len(ts.tasks)==json.loads(wag[name]['diagnostic'])['atomic_tasks'] for name,ts,_ in cases)
+    assert r.POPULATION_SIZE==40 and r.GENERATIONS==80
+
+
+def test_itlfoa_csv_persists_only_own_result_and_can_resume_after_torn_tail(monkeypatch,tmp_path):
+    import importlib
+    _teacher_runner(monkeypatch);r=importlib.import_module('run_itlfoa_inner_50')
+    monkeypatch.setattr(r,'CSV',tmp_path/'itlfoa.csv')
+    row=dict(layout_id='a',task_count=2,initial_feasible_count=0,initial_feasible_rate=0.,final_feasible=False,
+             first_feasible_generation=None,best_cmax=None,best_remaining_tasks=1,runtime_s=1.,failure_reason='WAIT fixture')
+    r.append_row(row)
+    assert set(r.read_rows())=={'a'}
+    with r.CSV.open('ab') as stream:stream.write(b'torn,tail')
+    r.append_row(dict(row,layout_id='b',final_feasible=True,first_feasible_generation=80,best_cmax=123.,failure_reason=''))
+    rows=r.read_rows()
+    assert set(rows)=={'a','b'} and float(rows['b']['best_cmax'])==123.
+    assert len(r.FIELDS)==10
+
+
 def _teacher_runner(monkeypatch):
     import importlib
     from pathlib import Path
