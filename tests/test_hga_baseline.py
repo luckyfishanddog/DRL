@@ -3,6 +3,109 @@ from __future__ import annotations
 import pytest
 
 
+def _iafgi_hga_fixture():
+    import mrta_baselines.hga as h
+    from mrta_reference.fixed_taskset import generate_taskset
+    from mrta_reference.model import TCP_SCIENTIFIC_CONFIG_V1
+    from mrta_reference.scope import TCP_SCOPE_V1
+    parents=(ParentWeld('a',(1.,10.),(2.,10.)),ParentWeld('b',(18.,10.),(19.,10.)),
+             ParentWeld('c',(1.,2.),(2.,2.)),ParentWeld('d',(18.,2.),(19.,2.)))
+    ts=generate_taskset(parents,TCP_SCIENTIFIC_CONFIG_V1)
+    w=h._HGAWorkspace(ts.parents,TCP_SCIENTIFIC_CONFIG_V1,TCP_SCOPE_V1,patterns=ts.patterns)
+    return ts,w
+
+
+def test_iafgi_hga_mrv_coverage_and_uncertain_risk_is_not_hard_mask():
+    import numpy as np
+    import random
+    from dataclasses import replace
+    import mrta_baselines.hga as h
+    from mrta_reference.fixed_taskset import generate_taskset,expand_routes
+    from mrta_reference.model import TCP_SCIENTIFIC_CONFIG_V1
+    from mrta_reference.scope import TCP_SCOPE_V1
+    ts=generate_taskset((ParentWeld('a',(10.,9.),(11.,9.)),ParentWeld('b',(1.,9.),(2.,9.))),TCP_SCIENTIFIC_CONFIG_V1)
+    ts=replace(ts,tasks=tuple(replace(t,eligible_robots=(0,)) if t.source_parent_id=='a' else t for t in ts.tasks))
+    w=h._HGAWorkspace(ts.parents,TCP_SCIENTIFIC_CONFIG_V1,TCP_SCOPE_V1,patterns=ts.patterns)
+    ix={name:int(node) for name,node in zip((t.task_id for t in ts.tasks),w.atomic_nodes)}
+    a,b=ix['a::seg_000'],ix['b::seg_000']
+    empty=[np.empty(0,np.int64) for _ in range(4)];bits=[x.copy() for x in empty]
+    assert h._iafgi_mrv(np.array([b,a]),empty,bits,w.eligible,w.fixed_starts,w.fixed_stops,w.fixed_lookup)==a
+    routes=[np.array([a]),*empty[1:]];ds=[np.array([0]),*bits[1:]]
+    options=h._iafgi_fixed_options(b,routes,ds,w.eligible,w.travel,w.processing,w.points,w.parameters,
+                                  w.fixed_starts,w.fixed_stops,w.fixed_lookup)
+    # Putting the left task on R1 currently violates first-TCP order, but a
+    # later insertion may change the first task. This is finite risk, not a ban.
+    assert any(int(row[0])==1 for row in options) and np.isfinite(options[:,3]).all()
+    result=h._iafgi_fixed_initial(w,[b,a],random.Random(7))
+    routes,ds,frames=result
+    assert len(frames)<=2 and all(len(frame['options'])<=4 for frame in frames)
+    solution=w.solution(routes,w.initial_selected)
+    owners={atom:r for r,route in enumerate(expand_routes(solution.routes)) for atom in route}
+    assert len(owners)==len(ts.tasks) and owners['a::seg_000']==0
+    for r,route in enumerate(routes):
+        assert all(w.eligible[node,r] for node in route) and set(ds[r])<={0,1}
+    alternative=h._iafgi_fixed_initial(w,(),random.Random(7),frames=frames)
+    if alternative:
+        w.solution(alternative[0],w.initial_selected)
+
+
+def test_iafgi_hga_structural_backtracking_has_small_finite_bound(monkeypatch):
+    import numpy as np
+    import random
+    import mrta_baselines.hga as h
+    _,w=_iafgi_hga_fixture();original=h._iafgi_fixed_options;calls=[]
+    def limited(*args):
+        calls.append(1)
+        return original(*args) if len(calls)==1 else np.empty((0,4))
+    monkeypatch.setattr(h,'_iafgi_fixed_options',limited)
+    with pytest.raises(ValueError,match='four rewinds'):
+        h._iafgi_fixed_initial(w,list(w.atomic_nodes),random.Random(7))
+    assert len(calls)<=6
+
+
+@pytest.mark.parametrize('mode',('original','iafgi'))
+def test_iafgi_hga_initialization_only_keeps_population_vnd_and_never_enters_ga(monkeypatch,mode):
+    import math
+    import random
+    from dataclasses import replace
+    import mrta_baselines.hga as h
+    from mrta_reference.model import TCP_SCIENTIFIC_CONFIG_V1
+    from mrta_reference.scope import TCP_SCOPE_V1
+    ts,_=_iafgi_hga_fixture()
+    class NoTournament(random.Random):
+        def randrange(self,*args,**kwargs):
+            raise AssertionError('entered GA tournament/crossover')
+    monkeypatch.setattr(h.random,'Random',NoTournament)
+    settings=replace(h.AdaptedHGAConfig(vnd_objective='ROUTE_CYCLE'),mu=2,max_iterations=1)
+    result=h.run_adapted_hga(ts.parents,TCP_SCIENTIFIC_CONFIG_V1,settings,seed=7,time_limit=math.inf,
+        scope=TCP_SCOPE_V1,checkpoints=(),certify=False,candidate_evaluator=h.priority_schedule,
+        fixed_taskset=ts,init_mode=mode,initialization_only=True)
+    assert result.iterations==0 and result.termination_reason=='INITIALIZATION_ONLY'
+    assert result.accounting['vnd_unique_calls']+result.accounting['vnd_cache_hits']==2
+    assert result.certifier_calls==0 and result.tcp_diagnostics['search']['native_evaluations']==0
+    assert result.reference_calls==result.initial_reference_calls
+
+
+def test_iafgi_hga_original_default_keeps_same_initial_candidate():
+    import math
+    from dataclasses import replace
+    import mrta_baselines.hga as h
+    from mrta_reference.model import TCP_SCIENTIFIC_CONFIG_V1
+    from mrta_reference.scope import TCP_SCOPE_V1
+    ts,_=_iafgi_hga_fixture()
+    settings=replace(h.AdaptedHGAConfig(vnd_objective='ROUTE_CYCLE'),mu=2,max_iterations=1)
+    kw=dict(seed=17,time_limit=math.inf,scope=TCP_SCOPE_V1,checkpoints=(),certify=False,
+            candidate_evaluator=h.priority_schedule,fixed_taskset=ts)
+    default=h.run_adapted_hga(ts.parents,TCP_SCIENTIFIC_CONFIG_V1,settings,**kw)
+    explicit=h.run_adapted_hga(ts.parents,TCP_SCIENTIFIC_CONFIG_V1,settings,**kw,init_mode='original')
+    only=h.run_adapted_hga(ts.parents,TCP_SCIENTIFIC_CONFIG_V1,settings,**kw,initialization_only=True)
+    assert default.reference_calls==explicit.reference_calls and default.directions==explicit.directions
+    assert default.schedule.canonical_json()==explicit.schedule.canonical_json()
+    assert default.initial_candidate.solution==only.solution
+    assert default.initial_candidate.directions==only.directions
+    assert default.initial_candidate.metrics.cmax==only.metrics.cmax
+
+
 def test_global_hga_fixed_insertion_avoids_unconditional_shortest_route():
     import numpy as np
     import mrta_baselines.hga as h

@@ -46,6 +46,7 @@ from .common import (
     CommonBaselineEvaluator,
     EvaluatedCandidate,
     canonical_config_hash,
+    iafgi_motion_risk, iafgi_start_risk,
 )
 
 
@@ -1491,6 +1492,150 @@ def _insert_fixed_oriented(node, routes, directions, eligible, travel, processin
 
 
 @njit
+def _iafgi_fixed_slot(node,r,route,bits,starts,stops,lookup):
+    partner=np.zeros(len(route),np.bool_)
+    lo,hi,first=starts[node],stops[node],len(route)
+    for k in range(len(route)):
+        old=route[k]
+        a,b=min(starts[node],starts[old]),max(stops[node],stops[old])
+        if (stops[old]==starts[node] or starts[old]==stops[node]) and lookup[a,b]>=0:
+            partner[k]=True
+            lo,hi,first=min(lo,starts[old]),max(hi,stops[old]),min(first,k)
+    keep=np.where(~partner)[0]
+    return lookup[lo,hi],route[keep],bits[keep],min(first,len(keep))
+
+
+@njit
+def _iafgi_mrv(pending,routes,directions,eligible,starts,stops,lookup):
+    selected,best=-1,2**60
+    for node in pending:
+        count=0
+        for r in range(4):
+            if eligible[node,r]:
+                union,_,_,last=_iafgi_fixed_slot(node,r,routes[r],directions[r],starts,stops,lookup)
+                if union>=0 and eligible[union,r]:
+                    count+=2*(last+1)
+        if count<best:
+            selected,best=node,count
+    return selected
+
+
+@njit
+def _iafgi_fixed_options(node,routes,directions,eligible,travel,processing,points,parameters,starts,stops,lookup):
+    capacity=0
+    for route in routes:
+        capacity+=2*(len(route)+1)
+    options=np.empty((capacity,4))
+    count=0
+    costs=np.array([_oriented_route_cost(routes[r],directions[r],travel,processing) for r in range(4)])
+    for r in range(4):
+        if not eligible[node,r]:
+            continue
+        union,route,bits,last=_iafgi_fixed_slot(node,r,routes[r],directions[r],starts,stops,lookup)
+        # Only a proven static qualification violation is a hard mask. Nominal
+        # TCP conflicts below are finite soft costs; later insertions can fix them.
+        if union<0 or not eligible[union,r]:
+            continue
+        base=_oriented_route_cost(route,bits,travel,processing)
+        other_peak=0.
+        for s in range(4):
+            if s!=r:
+                other_peak=max(other_peak,costs[s])
+        for bit in range(2):
+            path_risk,others=0.,0
+            a=points[union] if bit==0 else points[union,::-1]
+            for s in range(4):
+                if s!=r:
+                    for j in range(len(routes[s])):
+                        old=routes[s][j]
+                        b=points[old] if directions[s][j]==0 else points[old,::-1]
+                        path_risk+=iafgi_motion_risk(a,b,r,s,parameters)
+                        others+=1
+            path_risk/=max(1,others)
+            for k in range(last+1):
+                delta=processing[union]
+                if k:
+                    delta+=travel[route[k-1],union,bits[k-1],bit]
+                if k<len(route):
+                    delta+=travel[union,route[k],bit,bits[k]]
+                if k and k<len(route):
+                    delta-=travel[route[k-1],route[k],bits[k-1],bits[k]]
+                peak=max(base+delta,other_peak)
+                first,first_bit=(union,bit) if k==0 else (route[0],bits[0])
+                initial_risk=0.
+                for s in range(4):
+                    if s!=r and len(routes[s]):
+                        initial_risk+=iafgi_start_risk(points[first,first_bit],
+                            points[routes[s][0],directions[s][0]],r,s,parameters)
+                scale=max(processing[union],peak/4.)
+                score=peak+.25*(base+delta-costs[r])+scale*(4.*initial_risk+path_risk)
+                options[count,0]=r
+                options[count,1]=k
+                options[count,2]=bit
+                options[count,3]=score
+                count+=1
+    return options[:count]
+
+
+def _iafgi_fixed_initial(workspace,pending,rng,frames=None):
+    """MRV construction; retain only two recent decisions and four alternatives.
+
+    At most four structural rewinds per construction. A caller can request at
+    most two additional complete trials after native DEADLOCK; no partial
+    candidate is scheduled and no failed robot/task pair is blacklisted.
+    """
+    def apply(frame):
+        rs=[a.copy() for a in frame['routes']];ds=[a.copy() for a in frame['bits']]
+        remaining=list(frame['pending'])
+        r,k,bit=frame['options'][frame['choice']]
+        _put_oriented(rs,ds,frame['node'],bit,r,k)
+        rs,ds=_merge_fixed_arrays(rs,ds,workspace.fixed_starts,workspace.fixed_stops,workspace.fixed_lookup)
+        remaining.remove(frame['node'])
+        return rs,ds,remaining
+    def rewind(stack):
+        while stack:
+            frame=stack[-1]
+            if frame['choice']+1<len(frame['options']):
+                frame['choice']+=1
+                return apply(frame)
+            stack.pop()
+        return None
+    if frames is None:
+        frames=[]
+        routes=[np.empty(0,np.int64) for _ in range(4)]
+        directions=[np.empty(0,np.int64) for _ in range(4)]
+        pending=list(pending)
+    else:
+        restored=rewind(frames)
+        if restored is None:
+            return None
+        routes,directions,pending=restored
+    backtracks=0
+    while pending:
+        node=int(_iafgi_mrv(np.array(pending,np.int64),routes,directions,workspace.eligible,
+                           workspace.fixed_starts,workspace.fixed_stops,workspace.fixed_lookup))
+        raw=_iafgi_fixed_options(node,routes,directions,workspace.eligible,workspace.travel,
+            workspace.processing,workspace.points,workspace.parameters,workspace.fixed_starts,
+            workspace.fixed_stops,workspace.fixed_lookup)
+        options=[tuple(int(x) for x in row[:3])+(float(row[3]),) for row in raw]
+        rng.shuffle(options);options.sort(key=lambda row:row[3])
+        if not options:
+            backtracks+=1
+            restored=rewind(frames) if backtracks<=4 else None
+            if restored is None:
+                raise ValueError('IAFGI exhausted four rewinds of the last two decisions')
+            routes,directions,pending=restored
+            continue
+        frame=dict(routes=[a.copy() for a in routes],bits=[a.copy() for a in directions],
+            pending=list(pending),node=node,options=[row[:3] for row in options[:4]],choice=0)
+        frames.append(frame)
+        if len(frames)>2:
+            frames.pop(0)
+        routes,directions,pending=apply(frame)
+    return routes,directions,frames
+
+
+@njit
 def _repair_fixed_numeric(inherited, inherited_bits, atomic_nodes, starts, stops, lookup,
                           eligible, travel, processing, points, parameters, excluded):
     routes, directions = [np.empty(0, np.int64) for _ in range(4)], [np.empty(0, np.int64) for _ in range(4)]
@@ -2887,7 +3032,8 @@ def _oriented_identity(routes, directions):
 
 
 def _run_hga_oriented_native(parents, config, settings, *, seed, scope, checkpoints, method_id,
-                             time_limit=math.inf, vnd_observer=None, fixed_taskset=None):
+                             time_limit=math.inf, vnd_observer=None, fixed_taskset=None,
+                             init_mode='original', initialization_only=False):
     """Explicit oriented individuals; the final experiment wrapper runs NATIVE."""
     rng = random.Random(seed)
     evaluator = CommonBaselineEvaluator(parents, config, scope, time_limit=time_limit,
@@ -2900,6 +3046,11 @@ def _run_hga_oriented_native(parents, config, settings, *, seed, scope, checkpoi
     last_progress = time.perf_counter()
 
     route_objective = settings.vnd_objective == 'ROUTE_CYCLE'
+    reuse_native=config.tcp_constraints and (initialization_only or init_mode=='iafgi')
+
+    def initial_native(routes,directions):
+        return evaluator.native_initial_result(routes,workspace.travel,workspace.processing,
+            workspace.points,workspace.parameters,workspace.ids,workspace.patterns,directions)
 
     def record(routes, directions, selected, score, source, native=None):
         if not math.isfinite(score) or (evaluator.best is not None and score >= evaluator.best.metrics.cmax - 1.e-8):
@@ -2966,12 +3117,15 @@ def _run_hga_oriented_native(parents, config, settings, *, seed, scope, checkpoi
         if route_objective:
             # Exactly one complete fixed-gene native evaluation per improved
             # individual, including VND cache hits. The best recorder reuses it.
-            started = time.perf_counter()
-            native = _priority_arrays(previous.routes, workspace.travel, workspace.processing,
-                workspace.points, workspace.parameters, previous.directions)
-            accounting.scheduler_time += time.perf_counter() - started
-            accounting.reference_calls += 1
-            evaluator.observe_tcp_native(native,previous.routes,workspace.ids)
+            if reuse_native and evaluator.tcp_phase=='initialization':
+                native=initial_native(previous.routes,previous.directions)
+            else:
+                started = time.perf_counter()
+                native = _priority_arrays(previous.routes, workspace.travel, workspace.processing,
+                    workspace.points, workspace.parameters, previous.directions)
+                accounting.scheduler_time += time.perf_counter() - started
+                accounting.reference_calls += 1
+                evaluator.observe_tcp_native(native,previous.routes,workspace.ids)
             previous.cmax = float(native[0])
             if unique:
                 _remember_vnd(cache, identity, terminal, previous)
@@ -2986,7 +3140,12 @@ def _run_hga_oriented_native(parents, config, settings, *, seed, scope, checkpoi
         if evaluator.expired:
             break
         selected = workspace.initial_selected.copy()
-        if index == 0 and not workspace.fixed:
+        frames=None
+        if init_mode=='iafgi':
+            pending=[int(n) for p in selected for n in workspace.pattern_nodes[p] if n>=0]
+            rng.shuffle(pending)
+            routes,directions,frames=_iafgi_fixed_initial(workspace,pending,rng)
+        elif index == 0 and not workspace.fixed:
             solution = initialize_hga_region_seed(parents, config, scope=scope,
                 patterns=workspace.patterns if workspace.fixed else None)
             routes = workspace.encode(solution)
@@ -3014,15 +3173,39 @@ def _run_hga_oriented_native(parents, config, settings, *, seed, scope, checkpoi
         if index < settings.initialization_reference_limit:
             # Keep the existing unmodified initialization proposals as native
             # incumbents as well. These precede VND and are not offspring.
-            started = time.perf_counter()
-            native = _priority_arrays(routes, workspace.travel, workspace.processing,
-                                      workspace.points, workspace.parameters, directions)
-            if route_objective:
-                accounting.scheduler_time += time.perf_counter() - started
-                accounting.reference_calls += 1
-                evaluator.observe_tcp_native(native,routes,workspace.ids)
+            if reuse_native:
+                native=initial_native(routes,directions)
+            else:
+                started = time.perf_counter()
+                native = _priority_arrays(routes, workspace.travel, workspace.processing,
+                                          workspace.points, workspace.parameters, directions)
+                if route_objective:
+                    accounting.scheduler_time += time.perf_counter() - started
+                    accounting.reference_calls += 1
+                    evaluator.observe_tcp_native(native,routes,workspace.ids)
             record(routes, directions, selected, native[0], f'HGA_ORIENTED_INITIAL_{index}',
-                   native=native if route_objective else None)
+                   native=native if route_objective or reuse_native else None)
+            if init_mode=='iafgi' and not math.isfinite(native[0]):
+                def progress(result,rs):
+                    if math.isfinite(result[0]):
+                        return (-1,float(result[0]),0.,0.)
+                    done=sum(int((ops[:,8]==3).sum()) for ops in result[2] if len(ops))
+                    return (0,-done,-done/max(1,sum(len(row) for row in rs)),
+                            -max(result[3]))
+                best_trial=(progress(native,routes),routes,directions)
+                for attempt in range(2):
+                    alternative=_iafgi_fixed_initial(workspace,(),rng,frames=frames)
+                    if alternative is None:
+                        break
+                    rs,ds,frames=alternative
+                    rs,ds=workspace.repair(rs,selected,directions=ds)
+                    trial=initial_native(rs,ds)
+                    record(rs,ds,selected,trial[0],f'HGA_IAFGI_REWIND_{index}_{attempt}',native=trial)
+                    if progress(trial,rs)<best_trial[0]:
+                        best_trial=(progress(trial,rs),rs,ds)
+                    if math.isfinite(trial[0]):
+                        break
+                _,routes,directions=best_trial
         population.append(local(routes, directions, selected))
         now = time.perf_counter()
         if now - last_progress >= 60.:
@@ -3032,6 +3215,13 @@ def _run_hga_oriented_native(parents, config, settings, *, seed, scope, checkpoi
             last_progress = now
     initialization_time = time.perf_counter() - init_started
     initial_candidate, initial_calls = evaluator.best, accounting.reference_calls
+    if initialization_only:
+        return evaluator.finish(method_id=method_id,method_config_hash=canonical_config_hash(settings),
+            iterations=0,initialization_time=initialization_time,termination_reason='INITIALIZATION_ONLY',
+            initial_candidate=initial_candidate,initial_reference_calls=initial_calls,
+            diagnostics=(f'HGA initialization only; mode={init_mode}; population={len(population)}',))
+    if hasattr(evaluator,'_initial_native_results'):
+        evaluator._initial_native_results.clear()
     evaluator.start_tcp_search()
     iterations, attempts = 0, 0
 
@@ -3126,7 +3316,16 @@ def run_adapted_hga(
     candidate_evaluator: CandidateEvaluator | None = priority_schedule,
     vnd_observer=None,
     fixed_taskset=None,
+    init_mode: str = 'original',
+    initialization_only: bool = False,
 ) -> BaselineResult:
+    if init_mode not in ('original','iafgi'):
+        raise ValueError('init_mode must be original or iafgi')
+    if init_mode=='iafgi' and (fixed_taskset is None or not scientific_config.tcp_constraints
+                               or hga_config.vnd_objective!='ROUTE_CYCLE'):
+        raise ValueError('IAFGI requires the fixed TCP taskset and existing ROUTE_CYCLE HGA')
+    if initialization_only and hga_config.direction_encoding!='EXPLICIT':
+        raise ValueError('initialization_only uses the actual explicit-direction HGA path')
     if fixed_taskset is not None:
         if tuple(sorted(parents, key=lambda p: p.parent_id)) != fixed_taskset.parents:
             raise ValueError('fixed taskset parents differ from HGA input')
@@ -3134,7 +3333,7 @@ def run_adapted_hga(
             raise ValueError('fixed-task HGA requires explicit direction genes')
         return _run_hga_oriented_native(parents, scientific_config, hga_config, seed=seed,
             scope=scope, checkpoints=checkpoints, method_id=method_id, time_limit=time_limit,
-            fixed_taskset=fixed_taskset)
+            fixed_taskset=fixed_taskset,init_mode=init_mode,initialization_only=initialization_only)
     if vnd_observer is not None and (hga_config.direction_encoding != 'EXPLICIT'
                                     or hga_config.vnd_objective != 'ROUTE_CYCLE'):
         raise ValueError('teacher observer records the existing explicit route-cycle HGA only')
@@ -3142,7 +3341,7 @@ def run_adapted_hga(
         if hga_config.direction_encoding == 'EXPLICIT':
             return _run_hga_oriented_native(parents, scientific_config, hga_config, seed=seed,
                 scope=scope, checkpoints=checkpoints, method_id=method_id, time_limit=time_limit,
-                vnd_observer=vnd_observer)
+                vnd_observer=vnd_observer,init_mode=init_mode,initialization_only=initialization_only)
         if math.isinf(time_limit):
             return _run_hga_native(parents, scientific_config, hga_config, seed=seed,
                                    scope=scope, checkpoints=checkpoints, method_id=method_id)

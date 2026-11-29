@@ -11,6 +11,36 @@ from mrta_reference.scope import FORMAL_SCOPE_V1_1
 from mrta_reference.solution import canonicalize
 
 
+def test_iafgi_native_initial_cache_reuses_full_results_and_distinguishes_science(monkeypatch):
+    import math
+    import numpy as np
+    import mrta_baselines.wag_vns as w
+    from mrta_reference.model import TCP_SCIENTIFIC_CONFIG_V1
+    from mrta_reference.scope import TCP_SCOPE_V1
+    from mrta_reference.tcp_scheduler import numeric_parameters
+    c=TCP_SCIENTIFIC_CONFIG_V1
+    e=CommonBaselineEvaluator((),c,TCP_SCOPE_V1,time_limit=math.inf,checkpoints=(),certify=False,candidate_evaluator=w.priority_schedule)
+    original=w._priority_arrays;calls=[]
+    def counted(*args,**kwargs):
+        calls.append(1);return original(*args,**kwargs)
+    monkeypatch.setattr(w,'_priority_arrays',counted)
+    points=np.array([[[1.,10.],[2.,10.]]]);travel=np.zeros((1,1,2,2))
+    processing=np.array([c.process_time(1.)]);p=numeric_parameters(c)
+    routes=[np.array([0],np.int64),*[np.empty(0,np.int64) for _ in range(3)]]
+    bits=[np.array([0],np.int64),*[np.empty(0,np.int64) for _ in range(3)]]
+    args=(routes,travel,processing,points,p,('a',),())
+    first=e.native_initial_result(*args,directions=bits)
+    again=e.native_initial_result(*args,directions=bits)
+    assert first is again and len(calls)==e.accounting.reference_calls==1
+    reverse=[np.array([1],np.int64),*bits[1:]]
+    e.native_initial_result(*args,directions=reverse)
+    changed=processing+1.
+    e.native_initial_result(routes,travel,changed,points,p,('a',),(),directions=bits)
+    moved=points+.1
+    e.native_initial_result(routes,travel,processing,moved,p,('a',),(),directions=bits)
+    assert len(calls)==e.accounting.reference_calls==4 and e.accounting.certifier_calls==0
+
+
 def _itlfoa_workspace(parents, config=None):
     from mrta_baselines.itlfoa_inner import InnerWorkspace
     from mrta_reference.fixed_taskset import generate_taskset

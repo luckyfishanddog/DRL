@@ -39,6 +39,7 @@ from .common import (
     CommonBaselineEvaluator,
     EvaluatedCandidate,
     canonical_config_hash,
+    iafgi_motion_risk,
 )
 
 
@@ -1352,6 +1353,33 @@ def _joint_boundary_assign(upper,lower,blocks,config,*,fixed_loads=(0.,0.,0.,0.)
     return int(ub[i]),u,int(lb[j]),l,(peak,float(squares[i,j]))
 
 
+@njit
+def _iafgi_owner_risk(points,owners,parameters,focus=-1):
+    mass,count=0.,0
+    for i in range(len(points)):
+        for j in range(i+1,len(points)):
+            if owners[i]==owners[j] or (focus>=0 and i!=focus and j!=focus):
+                continue
+            for a in range(2):
+                for b in range(2):
+                    left=points[i] if a==0 else points[i,::-1]
+                    right=points[j] if b==0 else points[j,::-1]
+                    mass+=.25*iafgi_motion_risk(left,right,owners[i],owners[j],parameters)
+            count+=1
+    return mass/max(1,count if focus>=0 else len(points))
+
+
+def _iafgi_wag_score(routes,blocks,config,focus=None):
+    names=[name for route in routes for name in route]
+    owners=np.array([r for r,route in enumerate(routes) for _ in route],np.int64)
+    points=np.array([(blocks[n].start,blocks[n].end) for n in names],float).reshape((-1,2,2))
+    loads=[sum(config.process_time(blocks[n].length) for n in route) for route in routes]
+    peak=max(loads)
+    risk=_iafgi_owner_risk(points,owners,numeric_parameters(config),-1 if focus is None else names.index(focus))
+    scale=(sum(loads)/max(1,len(names)) if focus is None else config.process_time(blocks[focus].length))
+    return peak+scale*risk,peak,sum(value*value for value in loads)
+
+
 def generate_wag_assignments(
     parents: Sequence[ParentWeld],
     patterns: Sequence[SplitPattern],
@@ -1361,12 +1389,17 @@ def generate_wag_assignments(
     accounting: BaselineAccounting | None = None,
     scope: FormalScope | None = None,
     retained_assignments: Mapping[str, int] | None = None,
+    init_mode: str = 'original',
 ) -> tuple[CanonicalSolution, ...]:
     """Generate at most 25 local boundary-offset WAGs, not all legal assignments.
 
     In an LNS repair, retained task owners and prescribed X children are fixed;
     only the destroyed tasks participate in residual balancing and offsets.
     """
+    if init_mode not in ('original','iafgi'):
+        raise ValueError('init_mode must be original or iafgi')
+    if init_mode=='iafgi' and not config.tcp_constraints:
+        raise ValueError('IAFGI uses the existing TCP configuration')
     blocks = _blocks_for(parents, patterns, config)
     if fixed_patterns(patterns) and retained_assignments:
         retained_assignments = {atom: r for identifier, r in retained_assignments.items()
@@ -1418,7 +1451,12 @@ def generate_wag_assignments(
             upper=rail_groups['UPPER']+([block_id] if rail=='UPPER' else [])
             lower=rail_groups['LOWER']+([block_id] if rail=='LOWER' else [])
             try:
-                objective=_joint_boundary_assign(upper,lower,blocks,config,fixed_loads=fixed_loads)[4]
+                bu,u,bl,l,objective=_joint_boundary_assign(upper,lower,blocks,config,fixed_loads=fixed_loads)
+                if init_mode=='iafgi':
+                    trial=[list(u[:bu]),list(u[bu:]),list(l[:bl]),list(l[bl:])]
+                    for name,r in fixed_robot.items():
+                        trial[r].append(name)
+                    objective=_iafgi_wag_score(trial,blocks,config,focus=block_id)
             except ValueError:
                 continue
             choices.append((objective,rail))
@@ -1457,10 +1495,14 @@ def generate_wag_assignments(
         if solution.canonical_hash not in seen:
             seen.add(solution.canonical_hash)
             result.append(solution)
-        if max_variants is not None and len(result) >= max_variants:
+        if init_mode=='original' and max_variants is not None and len(result) >= max_variants:
             if offset_index + 1 < len(offsets) and accounting is not None:
                 accounting.wag_variant_cap_hits += 1
             break
+    if init_mode=='iafgi':
+        result.sort(key=lambda solution:_iafgi_wag_score(_wag_assignment_view(solution,config)[1],blocks,config))
+        if max_variants is not None:
+            result=result[:max_variants]
     return tuple(result)
 
 
@@ -1530,6 +1572,50 @@ def _wag_assignment_view(solution, config):
     if fixed_patterns(solution.patterns):
         return _blocks_for(solution.parents,solution.patterns,config),expand_routes(solution.routes)
     return block_map(solution,config),[list(route.block_ids) for route in solution.routes]
+
+
+def _iafgi_wag_repairs(solution,witness,config,*,scope=None,limit=4,retained_assignments=None):
+    """At most four directed ordinary Move/Swap assignments, initialization only."""
+    blocks,routes=_wag_assignment_view(solution,config)
+    protected={f'{p.parent_id}::{child}' for p in solution.patterns
+               if p.kind is SplitKind.X_SPLIT for child in (0,1)}
+    for name,r in (retained_assignments or {}).items():
+        protected.update(expand_routes({r:(name,)})[r] if fixed_patterns(solution.patterns) else (name,))
+    loads=[sum(config.process_time(blocks[n].length) for n in row) for row in routes]
+    candidates=[]
+    for r,identifier in enumerate(witness.get('next_tasks',())):
+        if identifier is None:
+            continue
+        atoms=expand_routes({r:(identifier,)})[r] if fixed_patterns(solution.patterns) else [identifier]
+        movable=[n for n in atoms if n in routes[r] and n not in protected]
+        if not movable:
+            continue
+        name=movable[0]
+        targets=[s for s in range(4) if s!=r and robot_is_eligible(blocks[name],s,config)]
+        targets.sort(key=lambda s:(loads[s],s))
+        for s in targets[:2]:
+            moved=[list(row) for row in routes]
+            moved[r].remove(name);moved[s].append(name)
+            candidates.append(moved)
+        s=r^1
+        partners=[n for n in routes[s] if n not in protected and robot_is_eligible(blocks[n],r,config)
+                  and robot_is_eligible(blocks[name],s,config)]
+        if partners:
+            other=min(partners,key=lambda n:(max(loads[r]-config.process_time(blocks[name].length)+config.process_time(blocks[n].length),
+                loads[s]-config.process_time(blocks[n].length)+config.process_time(blocks[name].length)),n))
+            swapped=[list(row) for row in routes]
+            i,j=swapped[r].index(name),swapped[s].index(other)
+            swapped[r][i],swapped[s][j]=other,name
+            candidates.append(swapped)
+    candidates.sort(key=lambda rows:_iafgi_wag_score(rows,blocks,config))
+    result=[];seen=set()
+    for rows in candidates:
+        candidate=_canonicalize_cached(solution.parents,solution.patterns,dict(enumerate(rows)),config,scope=scope)
+        if candidate.canonical_hash not in seen and candidate.canonical_hash!=solution.canonical_hash:
+            seen.add(candidate.canonical_hash);result.append(candidate)
+        if len(result)>=limit:
+            break
+    return tuple(result)
 
 
 def wag_move_candidates(
@@ -1778,11 +1864,15 @@ def _evaluate_routed_assignment(
                 if route not in encoded:
                     encoded[route] = np.array([table_index[b] for b in route], np.int64)
                 arrays.append(encoded[route])
-            scheduler_started = time.perf_counter()
-            native_arrays = _priority_arrays(arrays, travel, processing, points, parameters)
-            evaluator.accounting.scheduler_time += time.perf_counter() - scheduler_started
-            evaluator.accounting.reference_calls += 1
-            evaluator.observe_tcp_native(native_arrays,arrays,table_ids)
+            if getattr(evaluator,'_reuse_initial_native',False):
+                native_arrays=evaluator.native_initial_result(arrays,travel,processing,points,parameters,
+                                                             table_ids,assignment.patterns)
+            else:
+                scheduler_started = time.perf_counter()
+                native_arrays = _priority_arrays(arrays, travel, processing, points, parameters)
+                evaluator.accounting.scheduler_time += time.perf_counter() - scheduler_started
+                evaluator.accounting.reference_calls += 1
+                evaluator.observe_tcp_native(native_arrays,arrays,table_ids)
             value = native_arrays[0]
             scored.add(routes)
             if not math.isfinite(value) or (evaluator.best is not None and value >= evaluator.best.metrics.cmax - 1.e-8):
@@ -1817,7 +1907,13 @@ def run_adapted_wag_vns(
     certify: bool = True,
     candidate_evaluator: CandidateEvaluator | None = None,
     fixed_taskset=None,
+    init_mode: str = 'original',
+    initialization_only: bool = False,
 ) -> BaselineResult:
+    if init_mode not in ('original','iafgi'):
+        raise ValueError('init_mode must be original or iafgi')
+    if init_mode=='iafgi' and (not scientific_config.tcp_constraints or certify or candidate_evaluator is not priority_schedule):
+        raise ValueError('IAFGI requires existing native TCP scoring without certification')
     rng = random.Random(seed)
     v2 = scope.x_split_rule_id is not None
     repaired_access = (v2 and method_id == METHOD_ID_V2) if pattern_access_policy is None else pattern_access_policy
@@ -1836,6 +1932,9 @@ def run_adapted_wag_vns(
         certify=certify,
         candidate_evaluator=candidate_evaluator,
     )
+    evaluator._reuse_initial_native=(scientific_config.tcp_constraints and not certify
+        and candidate_evaluator is priority_schedule and (initialization_only or init_mode=='iafgi'))
+    evaluator._capture_initial_failure_routes=init_mode=='iafgi'
     if v2 and fixed_taskset is None:
         evaluator.accounting.legal_x_pattern_count = sum(
             pattern.kind is SplitKind.X_SPLIT
@@ -1861,6 +1960,7 @@ def run_adapted_wag_vns(
                 max_variants=wag_config.max_wag_variants,
                 accounting=evaluator.accounting,
                 scope=scope if v2 else None,
+                init_mode=init_mode,
             )
         except (ArithmeticError, OverflowError, ValueError) as error:
             evaluator.reject_construction(f"WAG initialization: {error}")
@@ -1868,7 +1968,15 @@ def run_adapted_wag_vns(
         for index, assignment in enumerate(assignments):
             if evaluator.expired:
                 break
-            evaluator.evaluate(assignment, source=f"WAG_INITIAL_{index}_NATIVE")
+            if evaluator._reuse_initial_native:
+                ids,ix,points,travel,processing=_tables_for(block_map(assignment,scientific_config),scientific_config)
+                raw=[np.array([ix[n] for n in route.block_ids],np.int64) for route in assignment.routes]
+                native=evaluator.native_initial_result(raw,travel,processing,points,numeric_parameters(scientific_config),ids,assignment.patterns)
+                from mrta_reference.scope import TCP_EVENT_POLICY_ID
+                schedule=_schedule_from_arrays(*native,ids,TCP_EVENT_POLICY_ID)
+                evaluator.evaluate(assignment,source=f'WAG_INITIAL_{index}_NATIVE',native_schedule=schedule)
+            else:
+                evaluator.evaluate(assignment, source=f"WAG_INITIAL_{index}_NATIVE")
             if evaluator.expired:
                 break
             _evaluate_routed_assignment(
@@ -1878,9 +1986,31 @@ def run_adapted_wag_vns(
                 evaluator,
                 source=f"WAG_INITIAL_{index}",
             )
+        witness=evaluator.tcp_diagnostics.get('terminal_failure')
+        if (init_mode=='iafgi' and evaluator.best is None and witness
+                and witness['reason']=='dispatch_deadlock' and hasattr(evaluator,'_iafgi_terminal_routes')):
+            failed=_canonicalize_cached(parents,patterns,dict(enumerate(evaluator._iafgi_terminal_routes)),
+                                         scientific_config,scope=scope if v2 else None)
+            for index,assignment in enumerate(_iafgi_wag_repairs(failed,witness,scientific_config,
+                                                                scope=scope if v2 else None,limit=4)):
+                if evaluator.expired:
+                    break
+                _evaluate_routed_assignment(assignment,scientific_config,wag_config,evaluator,
+                                           source=f'WAG_IAFGI_DIRECTED_{index}')
+                if evaluator.best is not None:
+                    break
     initialization_time = time.perf_counter() - init_started
     initial_candidate = evaluator.best
     initial_reference_calls = evaluator.accounting.reference_calls
+    if initialization_only:
+        return evaluator.finish(method_id=method_id,method_config_hash=canonical_config_hash(wag_config),
+            iterations=0,initialization_time=initialization_time,termination_reason='INITIALIZATION_ONLY',
+            initial_candidate=initial_candidate,initial_reference_calls=initial_reference_calls,
+            diagnostics=(f'WAG initialization only; mode={init_mode}; directed repair cap=4',))
+    evaluator._reuse_initial_native=False
+    evaluator._capture_initial_failure_routes=False
+    if hasattr(evaluator,'_initial_native_results'):
+        evaluator._initial_native_results.clear()
     evaluator.start_tcp_search()
 
     iterations = 0

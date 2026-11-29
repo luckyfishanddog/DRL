@@ -8,6 +8,9 @@ import math
 import time
 from typing import Any, Callable, Mapping, Sequence
 
+import numpy as np
+from numba import njit
+
 from mrta_reference.certifier import CertificationReport, certify_schedule
 from mrta_reference.model import (
     CanonicalSolution,
@@ -22,6 +25,9 @@ from mrta_reference.model import (
 from mrta_reference.scheduler import NativeReferenceEvaluator
 from mrta_reference.solution import official_metrics
 from mrta_reference.geometry import oriented_endpoints
+from mrta_reference.tcp_scheduler import (
+    tcp_conflict as _iafgi_tcp_conflict, initial_pair_conflict as _iafgi_initial_conflict,
+)
 from mrta_reference.solution import block_map
 from mrta_search.direction import (
     ConstrainedDirectionResult,
@@ -34,6 +40,23 @@ DirectionVectors = tuple[
     tuple[int, ...], tuple[int, ...], tuple[int, ...], tuple[int, ...]
 ]
 CandidateEvaluator = Callable[[CanonicalSolution, ScientificConfig], ScheduleResult]
+
+
+@njit
+def iafgi_motion_risk(a, b, r, s, parameters):
+    """Soft simultaneous unit-time traversal risk, never a feasibility mask."""
+    left, right = np.zeros(9), np.zeros(9)
+    left[0], left[6], right[0], right[6] = 1., 1., 1., 1.
+    left[1:3], left[3:5] = a[0], a[1]
+    right[1:3], right[3:5] = b[0], b[1]
+    return 1.0 if _iafgi_tcp_conflict(left,right,r,s,parameters[3],parameters[4],parameters[5]) else 0.0
+
+
+@njit
+def iafgi_start_risk(a, b, r, s, parameters):
+    if r < s:
+        return 1.0 if _iafgi_initial_conflict(a,b,r,s,parameters) else 0.0
+    return 1.0 if _iafgi_initial_conflict(b,a,s,r,parameters) else 0.0
 
 
 class BaselineStatus(str, Enum):
@@ -315,6 +338,31 @@ class CommonBaselineEvaluator:
         if self._terminal_failure_improves(completed,total,max(ends,default=0.)):
             self.tcp_diagnostics['terminal_failure']=dict(witness,total_tasks=total,
                 completed_tasks=completed,remaining_tasks=total-completed)
+            if getattr(self,'_capture_initial_failure_routes',False):
+                self._iafgi_terminal_routes=tuple(tuple(route) for route in route_ids)
+
+    def native_initial_result(self,routes,travel,processing,points,parameters,ids,patterns,directions=None):
+        """Memoize this run's existing native kernel; no alternate evaluator.
+
+        Keys retain cuts, actual TCP geometry/durations, parameters and explicit
+        directions. Only opt-in initialization paths use this cache.
+        """
+        from mrta_reference.tcp_scheduler import tcp_select_directions
+        from .wag_vns import _priority_arrays
+        vectors=(tcp_select_directions(routes,travel,points,parameters) if directions is None else directions)
+        key=(tuple(patterns),tuple(float(p) for p in parameters),tuple(tuple(
+            (ids[int(n)],*map(float,points[n].ravel()),float(processing[n]),int(bit))
+            for n,bit in zip(route,bits)) for route,bits in zip(routes,vectors)))
+        if not hasattr(self,'_initial_native_results'):
+            self._initial_native_results={}
+        if key not in self._initial_native_results:
+            started=time.perf_counter()
+            native=_priority_arrays(routes,travel,processing,points,parameters,vectors)
+            self.accounting.scheduler_time+=time.perf_counter()-started
+            self.accounting.reference_calls+=1
+            self.observe_tcp_native(native,routes,ids)
+            self._initial_native_results[key]=native
+        return self._initial_native_results[key]
 
     def _terminal_failure_improves(self,completed,total,end_time):
         terminal=self.tcp_diagnostics['terminal_failure']
@@ -628,7 +676,7 @@ class CommonBaselineEvaluator:
             status = BaselineStatus.COMPLETED
         elif self.accounting.numeric_failure:
             status = BaselineStatus.NUMERIC_FAILURE
-        elif self.accounting.candidate_count == 0:
+        elif self.accounting.candidate_count == 0 or termination_reason == 'INITIALIZATION_ONLY':
             status = BaselineStatus.INITIALIZATION_FAILED
         else:
             status = BaselineStatus.TIME_LIMIT_NO_FEASIBLE

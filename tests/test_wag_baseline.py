@@ -6,6 +6,97 @@ from dataclasses import replace
 import pytest
 
 
+def test_iafgi_wag_default_original_and_bounded_qualified_variants():
+    from mrta_reference.model import TCP_SCIENTIFIC_CONFIG_V1
+    from mrta_reference.scope import TCP_SCOPE_V1
+    c=TCP_SCIENTIFIC_CONFIG_V1;parents=_parents()
+    patterns=_initial_patterns(parents,c,scope=TCP_SCOPE_V1)
+    default=generate_wag_assignments(parents,patterns,c,max_variants=None,scope=TCP_SCOPE_V1)
+    original=generate_wag_assignments(parents,patterns,c,max_variants=None,scope=TCP_SCOPE_V1,init_mode='original')
+    assert default==original
+    new=generate_wag_assignments(parents,patterns,c,max_variants=None,scope=TCP_SCOPE_V1,init_mode='iafgi')
+    assert 0<len(new)<=25
+    for solution in new:
+        _assert_valid(solution,c)
+
+
+def test_iafgi_wag_retained_atoms_and_directed_repair_preserve_ownership():
+    import mrta_baselines.wag_vns as w
+    from mrta_reference.model import TCP_SCIENTIFIC_CONFIG_V1
+    from mrta_reference.scope import TCP_SCOPE_V1
+    from mrta_reference.fixed_taskset import expand_routes
+    ts,_,_= _fixed_original_wag_fixture();c=TCP_SCIENTIFIC_CONFIG_V1
+    retained={'p::seg_000':0,'q::seg_005':1}
+    variants=w.generate_wag_assignments(ts.parents,ts.patterns,c,max_variants=None,
+        scope=TCP_SCOPE_V1,retained_assignments=retained,init_mode='iafgi')
+    for solution in variants:
+        owner={n:r for r,route in enumerate(expand_routes(solution.routes)) for n in route}
+        assert set(owner)=={t.task_id for t in ts.tasks}
+        assert all(owner[n]==r for n,r in retained.items())
+    base=variants[0]
+    witness={'next_tasks':[route.block_ids[0] if route.block_ids else None for route in base.routes]}
+    candidates=w._iafgi_wag_repairs(base,witness,c,scope=TCP_SCOPE_V1,retained_assignments=retained)
+    assert len(candidates)<=4
+    for candidate in candidates:
+        owner={n:r for r,route in enumerate(expand_routes(candidate.routes)) for n in route}
+        assert set(owner)=={t.task_id for t in ts.tasks} and all(owner[n]==r for n,r in retained.items())
+
+
+def test_iafgi_wag_prescribed_x_children_are_not_reassigned():
+    import mrta_baselines.wag_vns as w
+    from mrta_reference.geometry import build_legal_pattern_catalog
+    from mrta_reference.model import TCP_SCIENTIFIC_CONFIG_V1
+    from mrta_reference.scope import TCP_SCOPE_V1
+    c=TCP_SCIENTIFIC_CONFIG_V1
+    parents=(ParentWeld('x',(2.,9.),(14.,9.)),ParentWeld('u',(17.,9.),(18.,9.)),
+             ParentWeld('l',(1.,2.),(2.,2.)))
+    catalog=build_legal_pattern_catalog(parents,c,TCP_SCOPE_V1)
+    patterns=tuple(next(p for p in catalog[parent.parent_id] if p.kind is
+        (SplitKind.X_SPLIT if parent.parent_id=='x' else SplitKind.WHOLE)) for parent in parents)
+    base=w.generate_wag_assignments(parents,patterns,c,max_variants=1,scope=TCP_SCOPE_V1,init_mode='iafgi')[0]
+    witness={'next_tasks':[route.block_ids[0] if route.block_ids else None for route in base.routes]}
+    for solution in (base,*w._iafgi_wag_repairs(base,witness,c,scope=TCP_SCOPE_V1)):
+        owners={name:route.robot_id for route in solution.routes for name in route.block_ids}
+        assert owners['x::0']==0 and owners['x::1']==1
+        _assert_valid(solution,c)
+
+
+@pytest.mark.parametrize('mode',('original','iafgi'))
+def test_iafgi_wag_initialization_only_never_enters_vns(monkeypatch,mode):
+    import math
+    import mrta_baselines.wag_vns as w
+    from mrta_reference.fixed_taskset import generate_taskset
+    from mrta_reference.model import TCP_SCIENTIFIC_CONFIG_V1
+    from mrta_reference.scope import TCP_SCOPE_V1
+    def forbidden(*a,**k):raise AssertionError('entered VNS Move/Swap/LNS')
+    for name in ('wag_move_candidates','wag_swap_candidates','wag_lns_candidates'):
+        monkeypatch.setattr(w,name,forbidden)
+    ts=generate_taskset((ParentWeld('a',(1.,10.),(2.,10.)),ParentWeld('b',(18.,10.),(19.,10.))),TCP_SCIENTIFIC_CONFIG_V1)
+    result=w.run_adapted_wag_vns(ts.parents,TCP_SCIENTIFIC_CONFIG_V1,w.AdaptedWAGConfig(),seed=7,
+        time_limit=math.inf,scope=TCP_SCOPE_V1,checkpoints=(),certify=False,candidate_evaluator=w.priority_schedule,
+        fixed_taskset=ts,init_mode=mode,initialization_only=True)
+    assert result.iterations==0 and result.termination_reason=='INITIALIZATION_ONLY'
+    assert result.certifier_calls==0 and result.initial_reference_calls==result.reference_calls
+    assert result.tcp_diagnostics['search']['native_evaluations']==0
+
+
+def test_iafgi_wag_original_only_matches_default_initial_candidate():
+    import math
+    from dataclasses import replace
+    import mrta_baselines.wag_vns as w
+    from mrta_reference.fixed_taskset import generate_taskset
+    from mrta_reference.model import TCP_SCIENTIFIC_CONFIG_V1
+    from mrta_reference.scope import TCP_SCOPE_V1
+    ts=generate_taskset((ParentWeld('a',(1.,10.),(2.,10.)),ParentWeld('b',(18.,10.),(19.,10.))),TCP_SCIENTIFIC_CONFIG_V1)
+    kw=dict(seed=17,time_limit=math.inf,scope=TCP_SCOPE_V1,checkpoints=(),certify=False,
+        candidate_evaluator=w.priority_schedule,fixed_taskset=ts)
+    settings=replace(w.AdaptedWAGConfig(),imax=1)
+    full=w.run_adapted_wag_vns(ts.parents,TCP_SCIENTIFIC_CONFIG_V1,settings,**kw)
+    only=w.run_adapted_wag_vns(ts.parents,TCP_SCIENTIFIC_CONFIG_V1,settings,**kw,initialization_only=True)
+    assert full.initial_candidate.solution==only.solution
+    assert full.initial_candidate.metrics.cmax==only.metrics.cmax
+
+
 def _fixed_original_wag_fixture():
     from mrta_reference.fixed_taskset import generate_taskset
     from mrta_reference.model import ParentWeld, ScientificConfig
