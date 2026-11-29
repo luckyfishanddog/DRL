@@ -2971,6 +2971,7 @@ def _run_hga_oriented_native(parents, config, settings, *, seed, scope, checkpoi
                 workspace.points, workspace.parameters, previous.directions)
             accounting.scheduler_time += time.perf_counter() - started
             accounting.reference_calls += 1
+            evaluator.observe_tcp_native(native,previous.routes,workspace.ids)
             previous.cmax = float(native[0])
             if unique:
                 _remember_vnd(cache, identity, terminal, previous)
@@ -3019,6 +3020,7 @@ def _run_hga_oriented_native(parents, config, settings, *, seed, scope, checkpoi
             if route_objective:
                 accounting.scheduler_time += time.perf_counter() - started
                 accounting.reference_calls += 1
+                evaluator.observe_tcp_native(native,routes,workspace.ids)
             record(routes, directions, selected, native[0], f'HGA_ORIENTED_INITIAL_{index}',
                    native=native if route_objective else None)
         population.append(local(routes, directions, selected))
@@ -3030,6 +3032,7 @@ def _run_hga_oriented_native(parents, config, settings, *, seed, scope, checkpoi
             last_progress = now
     initialization_time = time.perf_counter() - init_started
     initial_candidate, initial_calls = evaluator.best, accounting.reference_calls
+    evaluator.start_tcp_search()
     iterations, attempts = 0, 0
 
     def objective(item):

@@ -10,6 +10,28 @@
 
 主方法使用GNN监督学习排序，结合固定任务域上的瓶颈重构与原生调度评价。
 
+## 当前实验：TCP事件调度下的1000排样配对基线
+
+使用已有3000个TRAIN，按当前固定原子任务数排序后分成10组，每组确定性选择100个；包含已完成的`train_15`。WAG与HGA使用相同1000排样和首轮种子20261129。仅复用`results/tcp_event_v1/fixed_euclidean_split/`内匹配当前配置的完整结果，旧`native_priority`教师不参与。当前已纳入两条`train_15`历史记录，完整实验由离线HPC运行；实际进度、原因计数、规模分组、换种子和配对Cmax统一更新到[唯一实验汇总](docs/TCP_EVENT_V1_SCALE1000_BASELINES.md)。
+
+在HPC迁移包根目录执行`commands\06_run_scale1000_baselines.cmd`。先完成WAG的20个分层先行排样，再根据实际峰值内存选择最多56个单线程进程完成其余980个；随后按相同步骤运行HGA。先行20个包含已复用的`train_15`，计入正式1000个。进程数受CPU数量及可用内存约束，资源允许时使用56进程。WAG保持500轮，HGA保持200000次，无时间上限、无独立认证，不改变文献算法。
+
+两种方法的首轮完成后，仅对WAG初始化失败的排样增加种子20261130、20261131；HGA从首轮失败中分层选最多30个，每个增加上述两个完整预算种子。重复结果单列，不替代首轮；若失败不足30个则全部选择，某规模组不足3个则向其他组补足。
+
+结果写入`results/tcp_event_v1/scale1000_baselines/wag_vns.csv`、`hga.csv`，必要时续写`_002.csv`等，每片严格小于100000000字节。每完成一条就追加并flush；再次执行同一命令只补未完成或ERROR记录。WAG初始化失败以0轮、`INITIALIZATION_FAILED`记录并视为该种子已结束；HGA完整200000次后无解为`NO_FEASIBLE_AFTER_FULL_BUDGET`，不会被当作超时重跑。旧`train_15`的原始CSV保持原样，缺失的阶段细分记为未记录。
+
+可选命令（在迁移包根目录执行）：
+
+```cmd
+commands\06_run_scale1000_baselines.cmd --check-only
+commands\06_run_scale1000_baselines.cmd --phase pilot
+commands\06_run_scale1000_baselines.cmd --phase first
+commands\06_run_scale1000_baselines.cmd --phase repeat
+commands\06_run_scale1000_baselines.cmd --phase summary
+```
+
+`--check-only`只读取既有TRAIN并打印1000/20的选择，不运行求解或写结果。`--phase pilot`只完成各方法20个先行排样，`first`完成首轮，`repeat`要求对应方法首轮已齐，`summary`只更新汇总。默认`all`自动完成全部阶段；按Ctrl+C可中断，重新执行恢复，正在求解但尚未落盘的单个排样需重算。此前的`scale3000-teachers`及02/03教师CMD不用于本次实验。
+
 2026-11-29：正式 GNN、WAG+VNS、HGA 入口在正确性和测速验收后，默认升级为 `tcp_event_v1`：`TCP_SCIENTIFIC_CONFIG_V1` / `TCP_SCOPE_V1` / `NATIVE_TCP_OPERATION_EVENT_V1`。同轨仅保持 TCP 纵向间距 SD=3.5m，对轨冲突为 `abs(dx)<=3.0 AND abs(dy)<3.0`；采用连续时间、操作级最早安全开始派工，WAIT 原地保持 TCP。Python reference 继续只作 oracle。
 
 Y 共享带改为 `[5,7]`：能整条分配就不做 Y 拆分，否则选带内最接近等长的切点，使最短子焊缝最长；先 Y、后原长段拆分，其他切分规则不变。新任务域由原父几何在内存重建。新结果/未来新训练目标分别使用 `results/tcp_event_v1/` 和 `models/tcp_event_v1/`；旧数据和权重保留。旧实验入口设置 `MRTA_SCIENCE_VERSION=native_priority` 复现，底层 `ScientificConfig()` 仍保留历史默认。

@@ -64,6 +64,9 @@ class BaselineAccounting:
     construction_rejected: int = 0
     direction_infeasible: int = 0
     remaining_deadlock: int = 0
+    initial_tcp_conflict: int = 0
+    dispatch_deadlock: int = 0
+    native_feasible: int = 0
     infeasible: int = 0
     numeric_failure: int = 0
     scheduler_time: float = 0.0
@@ -161,6 +164,7 @@ class BaselineResult:
     initial_candidate: EvaluatedCandidate | None
     initial_reference_calls: int
     timely_best: EvaluatedCandidate | None = None
+    tcp_diagnostics: Mapping[str, Any] | None = None
 
     @property
     def final_certified(self) -> bool:
@@ -272,6 +276,72 @@ class CommonBaselineEvaluator:
         self.failure_diagnostics: list[str] = []
         self.reference_evaluator = NativeReferenceEvaluator(scope)
         self._evaluated_routes: dict[tuple, EvaluatedCandidate] = {}
+        self.tcp_phase = 'initialization'
+        self.tcp_diagnostics = dict(
+            initialization=dict(native_evaluations=0,initial_tcp_conflict=0,dispatch_deadlock=0,feasible=0,numeric_failure=0),
+            search=dict(native_evaluations=0,initial_tcp_conflict=0,dispatch_deadlock=0,feasible=0,numeric_failure=0),
+            first_failure=None)
+
+    def _count_tcp_outcome(self, outcome):
+        counts = self.tcp_diagnostics[self.tcp_phase]
+        counts['native_evaluations'] += 1
+        counts[outcome] += 1
+        field_name = 'native_feasible' if outcome=='feasible' else outcome
+        if field_name in ('native_feasible','initial_tcp_conflict','dispatch_deadlock'):
+            setattr(self.accounting,field_name,getattr(self.accounting,field_name)+1)
+
+    def _remember_tcp_failure(self, outcome, route_ids, operations):
+        """Keep one brief witness, using operations already returned by TCP."""
+        if outcome not in ('initial_tcp_conflict','dispatch_deadlock') or self.tcp_diagnostics['first_failure'] is not None:
+            return
+        completed_welds,completed_posts,next_tasks,next_kinds,ends = [],[],[],[],[]
+        for route,ops in zip(route_ids,operations):
+            completed_welds.append(sum(kind==2 for kind,_,_ in ops))
+            done = sum(kind==3 for kind,_,_ in ops)
+            completed_posts.append(done)
+            next_tasks.append(route[done] if done<len(route) else None)
+            last_kind = next((kind for kind,_,_ in reversed(ops) if kind!=4),None)
+            next_kinds.append(None if done>=len(route) else
+                              1 if last_kind is None else 0 if last_kind==3 else last_kind+1)
+            ends.append(ops[-1][2] if ops else 0.)
+        self.tcp_diagnostics['first_failure'] = dict(phase=self.tcp_phase,reason=outcome,
+            dispatch_code=1 if outcome=='initial_tcp_conflict' else 2,
+            completed_weld_blocks=completed_welds,completed_post_blocks=completed_posts,
+            next_tasks=next_tasks,next_operation_kinds=next_kinds,executed_end_times=ends)
+
+    def observe_tcp_native(self, native, routes, ids):
+        """Observe this existing kernel return; never schedule or change fitness."""
+        if not self.config.tcp_constraints:
+            return
+        value,_,operations,_ = native
+        outcome = ('numeric_failure' if math.isnan(value) else 'feasible' if math.isfinite(value) else
+                   'dispatch_deadlock' if any(len(ops) for ops in operations) else 'initial_tcp_conflict')
+        self._count_tcp_outcome(outcome)
+        if outcome in ('initial_tcp_conflict','dispatch_deadlock') and self.tcp_diagnostics['first_failure'] is None:
+            route_ids = [[ids[int(node)] for node in route] for route in routes]
+            compact = [[(int(op[8]),ids[int(op[7])],float(op[6])) for op in ops] for ops in operations]
+            self._remember_tcp_failure(outcome,route_ids,compact)
+
+    def observe_tcp_schedule(self, schedule, solution):
+        if not self.config.tcp_constraints:
+            return
+        outcome = ('feasible' if schedule.feasible else 'initial_tcp_conflict' if
+                   schedule.status in (ScheduleStatus.INFEASIBLE,ScheduleStatus.DEADLOCK) and not schedule.operations else
+                   'dispatch_deadlock' if schedule.status is ScheduleStatus.DEADLOCK else 'numeric_failure')
+        self._count_tcp_outcome(outcome)
+        if outcome in ('initial_tcp_conflict','dispatch_deadlock') and self.tcp_diagnostics['first_failure'] is None:
+            codes = {'MOVE':0,'SETUP':1,'WELD':2,'POST':3,'WAIT':4}
+            compact = [[(codes[op.kind.value],op.block_id,float(op.end_time)) for op in schedule.operations
+                        if op.robot_id==r] for r in range(4)]
+            self._remember_tcp_failure(outcome,[list(route.block_ids) for route in solution.routes],compact)
+
+    def start_tcp_search(self):
+        if self.config.tcp_constraints:
+            self.tcp_diagnostics['initialization_accounting_snapshot'] = dict(
+                reference_calls=self.accounting.reference_calls,
+                initial_tcp_conflict=self.accounting.initial_tcp_conflict,
+                dispatch_deadlock=self.accounting.dispatch_deadlock,native_feasible=self.accounting.native_feasible)
+        self.tcp_phase = 'search'
 
     @property
     def elapsed(self) -> float:
@@ -408,6 +478,8 @@ class CommonBaselineEvaluator:
             )
         self.accounting.scheduler_time += time.perf_counter() - scheduler_started
         self.accounting.reference_calls += int(native_schedule is None)
+        if native_schedule is None:
+            self.observe_tcp_schedule(schedule,solution)
         self.accounting.x_pattern_reference_evaluated += int(has_x)
         self.accounting.y_pattern_reference_evaluated += int(has_y)
         if schedule.status is ScheduleStatus.DEADLOCK:
@@ -563,4 +635,9 @@ class CommonBaselineEvaluator:
             termination_reason=termination_reason,
             initial_candidate=initial_candidate,
             initial_reference_calls=initial_reference_calls,
+            tcp_diagnostics=({**self.tcp_diagnostics, 'available':True,
+                'initialization_feasible':initial_candidate is not None,'final_feasible':best is not None,
+                'initial_reference_calls':initial_reference_calls,
+                'search_reference_calls':self.accounting.reference_calls-initial_reference_calls}
+                if self.config.tcp_constraints else None),
         )

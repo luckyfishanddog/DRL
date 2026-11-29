@@ -1796,6 +1796,7 @@ def _evaluate_routed_assignment(
             native_arrays = _priority_arrays(arrays, travel, processing, points, parameters)
             evaluator.accounting.scheduler_time += time.perf_counter() - scheduler_started
             evaluator.accounting.reference_calls += 1
+            evaluator.observe_tcp_native(native_arrays,arrays,table_ids)
             value = native_arrays[0]
             scored.add(routes)
             if not math.isfinite(value) or (evaluator.best is not None and value >= evaluator.best.metrics.cmax - 1.e-8):
@@ -1894,6 +1895,7 @@ def run_adapted_wag_vns(
     initialization_time = time.perf_counter() - init_started
     initial_candidate = evaluator.best
     initial_reference_calls = evaluator.accounting.reference_calls
+    evaluator.start_tcp_search()
 
     iterations = 0
     while (

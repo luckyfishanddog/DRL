@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import argparse
-from concurrent.futures import ProcessPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, as_completed, wait
 import csv
 from dataclasses import asdict
 import io
@@ -42,6 +42,10 @@ SEEDS = (20261110,20261111,20261112)
 HISTORICAL_RESULTS = ROOT/'results/fixed_euclidean_split'
 RESULTS = ROOT/f'results/{SCIENCE_VERSION}/fixed_euclidean_split'
 TEACHER_RESULTS = ROOT/f'results/{SCIENCE_VERSION}/scale3000_teachers'
+PAIR_RESULTS = ROOT/'results/tcp_event_v1/scale1000_baselines'
+PAIR_REPORT = ROOT/'docs/TCP_EVENT_V1_SCALE1000_BASELINES.md'
+PAIR_SEED = 20261129
+PAIR_REPEAT_SEEDS = (20261130,20261131)
 TRAIN_DATA = ROOT/'data/weld_layout'
 BASE_SEED = 20261110
 REPORT = ROOT/'docs/UNIFIED_NATIVE_CMAX_REPORT.md'
@@ -125,7 +129,7 @@ def append_row(method, row, *, directory=None):
     writer.writerow(row)
     text = buffer.getvalue()
     if (path.stat().st_size if path.exists() else 0)+len(text.encode('utf-8')) >= LIMIT:
-        if directory != TEACHER_RESULTS:
+        if directory not in (TEACHER_RESULTS,PAIR_RESULTS):
             raise ValueError(f'result file would exceed 100MB: {path}')
         number = int(path.stem.rsplit('_',1)[1])+1 if path.stem != method else 2
         if number > 999:
@@ -202,7 +206,8 @@ def complete_budget(row, method):
     try:
         return (row.get('split') == 'train'
                 and row.get('method', method) == method
-                and row.get('status') in ('FEASIBLE','DEADLOCK','INFEASIBLE','NUMERIC_FAILURE')
+                and row.get('status') in ('FEASIBLE','DEADLOCK','INFEASIBLE','NUMERIC_FAILURE',
+                                         'NO_FEASIBLE_AFTER_FULL_BUDGET','TIME_LIMIT_NO_FEASIBLE')
                 and row.get('termination_reason') == 'ITERATION_LIMIT'
                 and int(row.get('iterations') or -1) == (500 if method == 'wag_vns' else 200000))
     except (ValueError, TypeError):
@@ -383,6 +388,56 @@ def restore_solution(taskset, row):
     return solution,tuple(tuple(bits) for bits in payload['directions'])
 
 
+def normalize_budget_status(row, method):
+    """Read legacy labels correctly, without rewriting the original CSV."""
+    row = dict(row)
+    try:
+        if (method=='hga' and int(row.get('iterations') or -1)==200000
+                and row.get('termination_reason')=='ITERATION_LIMIT'
+                and row.get('status') in ('TIME_LIMIT_NO_FEASIBLE','NO_FEASIBLE_AFTER_FULL_BUDGET')):
+            row['status'] = 'NO_FEASIBLE_AFTER_FULL_BUDGET'
+    except (ValueError,TypeError):
+        pass
+    return row
+
+
+def peak_working_set_mb():
+    """Observed process peak; no extra dependency or sampling process."""
+    try:
+        if sys.platform=='win32':
+            import ctypes
+            class Counters(ctypes.Structure):
+                _fields_ = [('cb',ctypes.c_ulong),('faults',ctypes.c_ulong)]+[(name,ctypes.c_size_t) for name in
+                    ('peak','current','peak_paged','paged','peak_nonpaged','nonpaged','pagefile','peak_pagefile')]
+            counters = Counters();counters.cb = ctypes.sizeof(counters)
+            ctypes.windll.kernel32.GetCurrentProcess.restype = ctypes.c_void_p
+            handle = ctypes.windll.kernel32.GetCurrentProcess()
+            if not ctypes.windll.psapi.GetProcessMemoryInfo(ctypes.c_void_p(handle),ctypes.byref(counters),counters.cb):
+                return None
+            return counters.peak/2**20
+        import resource
+        value = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        return value/(2**20 if sys.platform=='darwin' else 1024.)
+    except (OSError,AttributeError,ImportError):
+        return None
+
+
+def available_memory_mb():
+    if sys.platform!='win32':
+        return None
+    try:
+        import ctypes
+        class Status(ctypes.Structure):
+            _fields_ = [('length',ctypes.c_ulong),('load',ctypes.c_ulong)]+[(name,ctypes.c_ulonglong) for name in
+                ('total','available','total_page','available_page','total_virtual','available_virtual','extended')]
+        status=Status();status.length=ctypes.sizeof(status)
+        if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+            return status.available/2**20
+    except (OSError,AttributeError):
+        pass
+    return None
+
+
 def baseline_job(item, *, purpose='fixed_taskset_experiment'):
     from numba import set_num_threads
     set_num_threads(1)
@@ -401,8 +456,14 @@ def baseline_job(item, *, purpose='fixed_taskset_experiment'):
                    coordination_calls=result.reference_calls)
         schedule = result.schedule
         expected = settings.imax if method == 'wag_vns' else settings.max_iterations
-        if result.iterations != expected:
+        if method=='wag_vns' and result.iterations==0 and result.termination_reason=='INITIALIZATION_FAILED':
+            row['status'] = 'INITIALIZATION_FAILED'
+        elif result.termination_reason=='TIME_LIMIT' and (schedule is None or not schedule.feasible):
+            row['status'] = 'TIME_LIMIT_NO_FEASIBLE'
+        elif result.iterations != expected:
             row['status'] = 'INCOMPLETE'
+        elif method=='hga' and result.termination_reason=='ITERATION_LIMIT' and (schedule is None or not schedule.feasible):
+            row['status'] = 'NO_FEASIBLE_AFTER_FULL_BUDGET'
         elif result.solution is None or schedule is None:
             row['status'] = result.status.value
         else:
@@ -418,7 +479,8 @@ def baseline_job(item, *, purpose='fixed_taskset_experiment'):
                 evaluation_policy=EXPERIMENT_SCOPE.reference_scheduler_policy_id,
                 scientific_configuration=CONFIG.configuration_id,scope_id=EXPERIMENT_SCOPE.scope_id,
                 scientific_parameters=CONFIG.scientific_mapping(),
-                formal_diagnostics=() if schedule is None else schedule.diagnostics))
+                formal_diagnostics=() if schedule is None else schedule.diagnostics,
+                tcp_diagnostics=getattr(result,'tcp_diagnostics',None)))
     except Exception as error:
         import traceback
         row.update(status='ERROR',termination_reason='ERROR',diagnostic=json_text(dict(error=repr(error),traceback=traceback.format_exc())))
@@ -428,12 +490,371 @@ def baseline_job(item, *, purpose='fixed_taskset_experiment'):
         detail['purpose'] = purpose
         detail['single_thread'] = True
         detail['cold_jit_included'] = True
+        if purpose=='scale1000_baselines':
+            detail.update(worker_peak_rss_mb=peak_working_set_mb(),atomic_tasks=len(ts.tasks),parent_welds=len(ts.parents))
         if purpose == 'single_full_budget_timing':
             detail['runtime_context'] = os.environ.get('FIXED_EXPERIMENT_RUNTIME_CONTEXT','')
         row['diagnostic'] = json_text(detail)
     row['runtime_s'] = time.perf_counter()-started
     print('FIXED_BASELINE_RESULT',json_text({k:v for k,v in row.items() if k not in ('solution','diagnostic')}),flush=True)
     return row
+
+
+def _midpoint_sample(values, count):
+    return [values[(2*i+1)*len(values)//(2*count)] for i in range(count)]
+
+
+def paired_train_selection(tasksets):
+    ranked = sorted(tasksets,key=lambda item:(len(item[1].tasks),item[0]))
+    if len(ranked)!=3000 or len({name for name,_ in ranked})!=3000:
+        raise ValueError('paired experiment requires the existing 3000 distinct TRAIN layouts')
+    chosen,strata = [],{}
+    for layer in range(10):
+        group = [name for name,_ in ranked[layer*300:(layer+1)*300]]
+        positions = {name:i for i,name in enumerate(group)}
+        selected = _midpoint_sample(group,100)
+        if 'train_15' in positions and 'train_15' not in selected:
+            replace_name = min(selected,key=lambda name:(abs(positions[name]-positions['train_15']),positions[name]))
+            selected.remove(replace_name);selected.append('train_15')
+        selected.sort(key=positions.get)
+        chosen.extend(selected)
+        strata.update({name:layer+1 for name in selected})
+    if len(set(chosen))!=1000 or 'train_15' not in strata:
+        raise ValueError('paired selection must contain train_15 and 1000 unique layouts')
+    return chosen,strata
+
+
+def paired_pilot_selection(names, strata):
+    selected=[]
+    for layer in range(1,11):
+        group=[name for name in names if strata[name]==layer]
+        sample=_midpoint_sample(group,2)
+        if 'train_15' in group and 'train_15' not in sample:
+            index=group.index('train_15')
+            sample.remove(min(sample,key=lambda name:abs(group.index(name)-index)))
+            sample.append('train_15')
+        selected.extend(sample)
+    return selected
+
+
+def _pair_recipe_matches(row, method):
+    try:
+        detail=json.loads(row['diagnostic'])
+        settings=AdaptedWAGConfig() if method=='wag_vns' else AdaptedHGAConfig(vnd_objective='ROUTE_CYCLE')
+        return (row['split']=='train' and row['method']==method
+            and detail['evaluation_policy']==TCP_SCOPE_V1.reference_scheduler_policy_id
+            and detail['scientific_parameters']==TCP_SCIENTIFIC_CONFIG_V1.scientific_mapping()
+            and json.loads(row['parameters'])==asdict(settings))
+    except (ValueError,TypeError,KeyError):
+        return False
+
+
+def paired_run_complete(row, method):
+    if not _pair_recipe_matches(row,method):
+        return False
+    if row.get('status')=='FEASIBLE':
+        try:
+            if not math.isfinite(float(row.get('native_cmax_s') or 'nan')) or float(row['native_cmax_s'])<=0:
+                return False
+        except (TypeError,ValueError):
+            return False
+    return complete_budget(row,method) or (method=='wag_vns' and row.get('status')=='INITIALIZATION_FAILED'
+        and row.get('termination_reason')=='INITIALIZATION_FAILED' and str(row.get('iterations'))=='0')
+
+
+def paired_completed_rows(method, names):
+    completed={}
+    for source in read_rows(method,directory=PAIR_RESULTS):
+        row=normalize_budget_status(source,method)
+        if row.get('layout_id') not in names or not paired_run_complete(row,method):
+            continue
+        key=row['layout_id'],int(row['seed'])
+        if key in completed:
+            raise ValueError(f'duplicate completed paired experiment key: {method}/{key}')
+        completed[key]=row
+    return completed
+
+
+def _tag_pair_row(row, tasksets, strata, *, historical=False):
+    row=dict(row);detail=json.loads(row.get('diagnostic') or '{}');name=row['layout_id']
+    detail.update(atomic_tasks=len(tasksets[name].tasks),parent_welds=len(tasksets[name].parents),task_decile=strata[name],
+                  experiment_round='first' if int(row['seed'])==PAIR_SEED else 'seed_repeat')
+    if historical:
+        detail.update(historical_reused=True,tcp_diagnostics=None,
+            missing_tcp_detail_reason='The completed historical run predates phase/reason counters; it is not rerun.')
+    row['diagnostic']=json_text(detail)
+    return row
+
+
+def seed_paired_history(methods, tasksets, strata):
+    """Import completed same-profile timing rows, leaving originals untouched."""
+    for method in methods:
+        completed=paired_completed_rows(method,tasksets)
+        for source in read_rows(method,directory=ROOT/'results/tcp_event_v1/fixed_euclidean_split'):
+            row=normalize_budget_status(source,method)
+            key=row.get('layout_id'),int(row.get('seed') or -1)
+            if key[0] not in tasksets or key[1]!=PAIR_SEED or key in completed or not paired_run_complete(row,method):
+                continue
+            row=_tag_pair_row(row,tasksets,strata,historical=True)
+            append_row(method,row,directory=PAIR_RESULTS);completed[key]=row
+            print('PAIRED_HISTORY_REUSED',method,*key,row['status'],flush=True)
+
+
+def _paired_error(item, error):
+    method,split,name,_,seed=item
+    return dict(method=method,split=split,layout_id=name,seed=seed,status='ERROR',termination_reason='ERROR',
+                diagnostic=json_text(dict(error=repr(error),input_adapter=WAG_INPUT_ADAPTER if method=='wag_vns' else HGA_INPUT_ADAPTER)))
+
+
+def run_paired_batch(method, keys, completed, tasksets, strata, workers):
+    pending=[(method,'train',name,tasksets[name],seed) for name,seed in keys if (name,seed) not in completed]
+    pending.sort(key=lambda item:(-len(item[3].tasks),item[2],item[4]))
+    print('PAIRED_BATCH_START',json_text(dict(method=method,pending=len(pending),workers=min(workers,len(pending)))),flush=True)
+    def save(item,row):
+        if (row.get('method'),row.get('layout_id'),int(row.get('seed',-1)))!=(method,item[2],item[4]):
+            raise RuntimeError('baseline worker returned a different method/layout/seed')
+        row=_tag_pair_row(row,tasksets,strata)
+        append_row(method,row,directory=PAIR_RESULTS)
+        if paired_run_complete(row,method):completed[row['layout_id'],int(row['seed'])]=row
+        print('PAIRED_PROGRESS',method,row['layout_id'],row['seed'],row['status'],len(completed),flush=True)
+    if workers==1:
+        for item in pending:save(item,baseline_job(item,purpose='scale1000_baselines'))
+    elif pending:
+        pool=ProcessPoolExecutor(max_workers=min(workers,len(pending)));active={};remaining=iter(pending)
+        try:
+            for _ in range(min(len(pending),2*workers)):
+                item=next(remaining);active[pool.submit(baseline_job,item,purpose='scale1000_baselines')]=item
+            while active:
+                done,_=wait(active,timeout=10.,return_when=FIRST_COMPLETED)
+                if not done:print('PAIRED_WAIT',method,'in_flight',len(active),'completed',len(completed),flush=True)
+                for future in done:
+                    item=active.pop(future)
+                    try:row=future.result()
+                    except Exception as error:row=_paired_error(item,error)
+                    save(item,row)
+                    item=next(remaining,None)
+                    if item is not None:active[pool.submit(baseline_job,item,purpose='scale1000_baselines')]=item
+        finally:
+            for future in active:future.cancel()
+            pool.shutdown(wait=True,cancel_futures=True)
+    missing=[key for key in keys if key not in completed]
+    if missing:raise RuntimeError(f'{method}: incomplete paired runs; saved rows kept, retry {len(missing)} missing/error cases')
+
+
+def measured_workers(method, pilot, completed, requested, remaining):
+    observations=[]
+    for name in pilot:
+        row=completed.get((name,PAIR_SEED))
+        if row:
+            detail=json.loads(row['diagnostic']);peak=detail.get('worker_peak_rss_mb')
+            if peak is not None and math.isfinite(float(peak)) and float(peak)>0:
+                observations.append((float(peak),float(row['runtime_s'])))
+    chosen=min(requested,os.cpu_count() or requested)
+    available=available_memory_mb()
+    peak=max((p for p,_ in observations),default=None)
+    if peak is not None and available is not None:
+        chosen=min(chosen,max(1,int(.8*available/(1.25*peak))))
+    timing=mean(t for _,t in observations) if observations else None
+    print('PAIRED_PILOT_RESOURCES',json_text(dict(method=method,pilot_layouts=len(pilot),
+        measured_layouts=len(observations),max_worker_peak_mb=peak,available_memory_mb=available,
+        requested_workers=requested,selected_workers=chosen,
+        estimated_remaining_s=timing*remaining/chosen if timing is not None else None,
+        estimate_note='Pilot runtimes include cold JIT; elapsed-time estimate is approximate.')),
+        flush=True)
+    return chosen
+
+
+def hga_repeat_selection(first, names, strata):
+    groups={layer:[name for name in names if strata[name]==layer and name in first and first[name]['status']!='FEASIBLE']
+            for layer in range(1,11)}
+    target=min(30,sum(len(group) for group in groups.values()))
+    quotas={layer:min(3,len(group)) for layer,group in groups.items()}
+    while sum(quotas.values())<target:
+        for layer,group in groups.items():
+            if quotas[layer]<len(group) and sum(quotas.values())<target:quotas[layer]+=1
+    return [name for layer,group in groups.items() for name in _midpoint_sample(group,quotas[layer])]
+
+
+def _initial_feasibility(method, row, detail):
+    stats=detail.get('tcp_diagnostics')
+    if stats and stats.get('available'):
+        return stats['initialization_feasible']
+    if method=='wag_vns':
+        if row['status']=='INITIALIZATION_FAILED':return False
+        if row['status']=='FEASIBLE':return True
+    if row['status']=='NO_FEASIBLE_AFTER_FULL_BUDGET':return False
+    return None
+
+
+def _size_trend(groups, *, field='no_feasible'):
+    """Binomial score test for an ordered decile trend; normal approximation."""
+    n=sum(g['completed'] for g in groups);fail=sum(g[field] for g in groups)
+    if n!=1000 or fail in (0,n):return None
+    p=fail/n;average=sum(g['decile']*g['completed'] for g in groups)/n
+    numerator=sum((g['decile']-average)*(g[field]-p*g['completed']) for g in groups)
+    variance=p*(1.-p)*sum(g['completed']*(g['decile']-average)**2 for g in groups)
+    z=numerator/math.sqrt(variance)
+    return dict(outcome=field,z=z,p_two_sided=math.erfc(abs(z)/math.sqrt(2.)),
+                note='Exploratory ordered-decile score test; normal approximation; no multiple-test adjustment.')
+
+
+def paired_experiment_summary(tasksets, names, strata, *, write_report=True):
+    completed={method:paired_completed_rows(method,set(names)) for method in ('wag_vns','hga')}
+    first={method:{name:rows[name,PAIR_SEED] for name in names if (name,PAIR_SEED) in rows}
+           for method,rows in completed.items()}
+    summaries={}
+    for method,rows in first.items():
+        times=[float(r['runtime_s']) for r in rows.values()]
+        costs=[float(r['native_cmax_s']) for r in rows.values() if r['status']=='FEASIBLE' and r.get('native_cmax_s')]
+        phases={phase:dict(native_evaluations=0,initial_tcp_conflict=0,dispatch_deadlock=0,feasible=0,numeric_failure=0)
+                for phase in ('initialization','search')}
+        init_failed=init_unknown=available=0;deadlocked_names=set()
+        failed_initial_counts=dict(initial_tcp_conflict=0,dispatch_deadlock=0,numeric_failure=0)
+        for row in rows.values():
+            detail=json.loads(row['diagnostic']);stats=detail.get('tcp_diagnostics')
+            feasible=_initial_feasibility(method,row,detail)
+            init_failed+=feasible is False;init_unknown+=feasible is None
+            if stats and stats.get('available'):
+                available+=1
+                for phase in phases:
+                    for key in phases[phase]:phases[phase][key]+=int(stats[phase].get(key,0))
+                if feasible is False:
+                    for key in failed_initial_counts:failed_initial_counts[key]+=int(stats['initialization'].get(key,0))
+                observed=sum(stats[p].get('initial_tcp_conflict',0)+stats[p].get('dispatch_deadlock',0) for p in phases)
+            else:
+                observed=detail.get('search_accounting',{}).get('remaining_deadlock',0)
+            if row['status']!='FEASIBLE' and observed>0:deadlocked_names.add(row['layout_id'])
+        groups=[]
+        for decile in range(1,11):
+            group=[name for name in names if strata[name]==decile]
+            done=[rows[name] for name in group if name in rows]
+            groups.append(dict(decile=decile,target=100,completed=len(done),
+                min_tasks=min(len(tasksets[n].tasks) for n in group),max_tasks=max(len(tasksets[n].tasks) for n in group),
+                no_feasible=sum(r['status']!='FEASIBLE' for r in done),
+                deadlocked=sum(r['layout_id'] in deadlocked_names for r in done),
+                deadlock_rate=sum(r['layout_id'] in deadlocked_names for r in done)/len(done) if done else None,
+                failure_rate=sum(r['status']!='FEASIBLE' for r in done)/len(done) if done else None))
+        failed_names=([name for name,row in rows.items() if row['status']=='INITIALIZATION_FAILED'] if method=='wag_vns'
+                      else hga_repeat_selection(rows,names,strata))
+        repeat_rows=[completed[method][name,seed] for name in failed_names for seed in PAIR_REPEAT_SEEDS
+                     if (name,seed) in completed[method]]
+        repeat_complete=[name for name in failed_names if all((name,seed) in completed[method] for seed in PAIR_REPEAT_SEEDS)]
+        rescued=sum(any(completed[method][name,seed]['status']=='FEASIBLE' for seed in PAIR_REPEAT_SEEDS) for name in repeat_complete)
+        summaries[method]=dict(target_layouts=1000,completed=len(rows),full_budget_completed=sum(complete_budget(r,method) for r in rows.values()),
+            feasible=len(costs),feasible_rate=len(costs)/len(rows) if rows else None,no_feasible=len(rows)-len(costs),
+            deadlocked_layouts=len(deadlocked_names),initialization_failed=init_failed,initialization_unknown=init_unknown,
+            runtime_mean_s=mean(times) if times else None,runtime_median_s=median(times) if times else None,
+            cmax_mean_s=mean(costs) if costs else None,cmax_median_s=median(costs) if costs else None,
+            phase_detail_available_layouts=available,phase_detail_missing_layouts=len(rows)-available,
+            phase_counts=phases,failed_initialization_counts=failed_initial_counts,size_groups=groups,size_trend=_size_trend(groups,field='deadlocked'),
+            repeat_target_layouts=len(failed_names),repeat_completed_layouts=len(repeat_complete),
+            repeat_completed_runs=len(repeat_rows),repeat_feasible_runs=sum(r['status']=='FEASIBLE' for r in repeat_rows),
+            repeat_feasible_rate=sum(r['status']=='FEASIBLE' for r in repeat_rows)/len(repeat_rows) if repeat_rows else None,
+            repeat_rescued_layouts=rescued,repeat_success_rate=rescued/len(repeat_complete) if repeat_complete else None,
+            three_initializations_failed=(len(repeat_complete)-rescued if method=='wag_vns' else None))
+    common=sorted(name for name in names if all(name in first[m] and first[m][name]['status']=='FEASIBLE' for m in first))
+    changes=[100.*(float(first['hga'][n]['native_cmax_s'])/float(first['wag_vns'][n]['native_cmax_s'])-1.) for n in common]
+    summary=dict(first_seed=PAIR_SEED,repeat_seeds=PAIR_REPEAT_SEEDS,methods=summaries,
+        paired_cmax=dict(common_feasible=len(common),hga_relative_to_wag_median_pct=median(changes) if changes else None))
+    print('PAIRED_EXPERIMENT_SUMMARY',json_text(summary),flush=True)
+    if write_report:
+        def show(value):
+            if value is None:return '未记录/未完成'
+            return f'{value:.6f}' if isinstance(value,float) else str(value)
+        a,b=summaries['wag_vns'],summaries['hga']
+        lines=['# TCP_EVENT_V1：1000个配对TRAIN排样实验',
+            '',f'固定首轮 seed={PAIR_SEED}；额外种子为 {PAIR_REPEAT_SEEDS[0]}、{PAIR_REPEAT_SEEDS[1]}。',
+            '10个任务规模十分位组各100个，含 train_15；WAG 500轮、HGA 200000个有效子代，无时间上限。',
+            '评价：TCP_SCIENTIFIC_CONFIG_V1 / NATIVE_TCP_OPERATION_EVENT_V1；无独立认证。',
+            '', '## 首轮总体结果','', '|指标|WAG+VNS|HGA|','|---|---:|---:|']
+        for label,key in (('目标排样数','target_layouts'),('已完成首轮','completed'),('完成规定迭代数','full_budget_completed'),
+            ('可行数','feasible'),('可行率（已完成首轮）','feasible_rate'),('无可行解排样数','no_feasible'),
+            ('有TCP死锁证据的终局失败数','deadlocked_layouts'),('初始化未获可行解','initialization_failed'),
+            ('初始化状态未记录','initialization_unknown'),('平均耗时/秒','runtime_mean_s'),('中位耗时/秒','runtime_median_s'),
+            ('可行Cmax均值/秒','cmax_mean_s'),('可行Cmax中位数/秒','cmax_median_s'),
+            ('有完整原因细分的排样数','phase_detail_available_layouts'),('缺少原因细分的历史排样数','phase_detail_missing_layouts')):
+            lines.append(f'|{label}|{show(a[key])}|{show(b[key])}|')
+        lines += ['',f'共同可行的首轮配对排样：{len(common)}；HGA相对WAG的Cmax变化中位数（%）：{show(summary["paired_cmax"]["hga_relative_to_wag_median_pct"])}。',
+            'Cmax仅统计可行解，额外种子的成功不替代首轮。train_15的已完成原始记录直接复用，历史运行没有阶段细分和代表性失败个体时标为未记录，不重跑、不补造。',
+            '', '## 原生评价中的死锁原因','', '|方法/阶段|原生评价次数|初始TCP冲突|派工过程死锁|可行评价|数值异常|','|---|---:|---:|---:|---:|---:|']
+        for method,stats in summaries.items():
+            for phase,counts in stats['phase_counts'].items():
+                lines.append('|'+method+'/'+phase+'|'+'|'.join(str(counts[k]) if stats['phase_detail_available_layouts'] else '未记录' for k in ('native_evaluations','initial_tcp_conflict','dispatch_deadlock','feasible','numeric_failure'))+'|')
+        lines += ['', '原因计数仅汇总有完整阶段统计的新运行，历史缺失不补零、不推断。上述为实际原生评价次数，包含缓存命中后原本仍执行的评价；不是不同失败基因的去重数量。初始TCP冲突对应code=1（所有操作为空），派工死锁对应code=2（已产生部分操作）。每个新运行仅保存第一个代表性失败的阶段、各机器人已完成块数、下一任务及操作结束时间，位于原CSV的tcp_diagnostics.first_failure。',
+            '', '## 规模分组与换种子','', '|方法/十分位组|原子任务范围|已完成|无可行解|失败率|有TCP死锁证据的终局失败|其比例|','|---|---|---:|---:|---:|---:|---:|']
+        for method,stats in summaries.items():
+            for g in stats['size_groups']:
+                lines.append(f'|{method}/{g["decile"]}|{g["min_tasks"]}–{g["max_tasks"]}|{g["completed"]}|{g["no_feasible"]}|{show(g["failure_rate"])}|{g["deadlocked"]}|{show(g["deadlock_rate"])}|')
+            lines += ['',f'{method}规模趋势检验（有TCP死锁证据的终局失败比例）：{json_text(stats["size_trend"])}。全成功、全失败或首轮未齐时不计算显著性；该检验为探索性正态近似，未作多重校正。',
+                f'{method}额外种子：目标{stats["repeat_target_layouts"]}个排样，完成{stats["repeat_completed_runs"]}次，得到可行解{stats["repeat_feasible_runs"]}次，逐次可行率{show(stats["repeat_feasible_rate"])}；双种子完成的{stats["repeat_completed_layouts"]}个排样中，{stats["repeat_rescued_layouts"]}个至少成功一次，排样成功率{show(stats["repeat_success_rate"])}。']
+        lines += ['',f'WAG三次初始化均失败：{show(a["three_initializations_failed"])}个（仅对额外两种子均完成者统计）。',
+            '', '## 研究判断','']
+        if a['completed']<1000 or b['completed']<1000:
+            lines.append('首轮尚未齐全，以上为真实进度，尚不能对普遍性、规模效应或正式对照组作最终判断。')
+        else:
+            def dominant(counts):
+                initial,dispatch=counts['initial_tcp_conflict'],counts['dispatch_deadlock']
+                if initial+dispatch==0:return '尚无可分类的TCP失败评价'
+                larger='初始TCP约束冲突' if initial>dispatch else '派工过程死锁' if dispatch>initial else '两类数量相等'
+                return f'初始TCP约束冲突{initial}次、派工过程死锁{dispatch}次，{larger}；按评价次数比较，不等同独立排样数量'
+            if any(s['repeat_completed_runs']<2*s['repeat_target_layouts'] for s in summaries.values()):
+                lines.append('首轮已齐全，规定的额外种子尚未全部结束，随机性判断仍需等待重复结果。')
+            hga_causes={key:sum(b['phase_counts'][phase][key] for phase in ('initialization','search'))
+                        for key in ('initial_tcp_conflict','dispatch_deadlock')}
+            lines += [f'1. WAG初始化失败为{a["initialization_failed"]}/1000（{a["initialization_failed"]/10.:.1f}%）；该数量与500轮后失败分开，初始化失败实际迭代为0。',
+                f'2. WAG未获初始可行解的排样中，初始化原因计数为{json_text(a["failed_initialization_counts"])}；缺少细分的历史排样为{a["phase_detail_missing_layouts"]}个。原WAG最多25个局部边界偏移分配，不是穷举全部合法分配。',
+                f'   原因比较：{dominant(a["failed_initialization_counts"])}。',
+                f'3. HGA在完整预算内首轮获得可行解{b["feasible"]}个；初始化未获可行解{b["initialization_failed"]}个，首轮最终无解{b["no_feasible"]}个。',
+                f'4. HGA原生失败评价：{dominant(hga_causes)}。阶段细分见上表，不能仅凭初始TCP冲突就推断方向编码错误或物理无解。',
+                f'5. 规模效应以分层失败率和趋势结果为准：WAG={json_text(a["size_trend"])}；HGA={json_text(b["size_trend"])}。',
+                f'6. 有TCP死锁证据的终局失败分别为WAG {a["deadlocked_layouts"]}/1000、HGA {b["deadlocked_layouts"]}/1000，反映共同TCP规则下的可行性限制。没有替代调度器对照，不能把失败全部因果归于调度器或断言其为唯一主要瓶颈；换种子用于评估随机性，不证明物理无解。',
+                '7. 在文献搜索过程和本次共同TCP条件均保持不变的前提下，可作为当前模型下的适配对照完整报告可行率和失败。Cmax比较只限共同可行排样，不能把无解赋予虚构Cmax或等同原论文场景复现。']
+        lines += ['', '原始结果：results/tcp_event_v1/scale1000_baselines/wag_vns.csv、hga.csv及必要的续片。',
+            '仅本次TCP配置结果参与统计，旧native_priority、旧教师和历史其他评价结果不混入。']
+        PAIR_REPORT.parent.mkdir(parents=True,exist_ok=True)
+        write_text(PAIR_REPORT,'\n'.join(lines)+'\n')
+    return summary
+
+
+def scale1000_baselines(methods=('wag_vns','hga'), *, workers=56, phase='all', check_only=False):
+    if SCIENCE_VERSION!='tcp_event_v1' or CONFIG!=TCP_SCIENTIFIC_CONFIG_V1 or EXPERIMENT_SCOPE!=TCP_SCOPE_V1:
+        raise ValueError('scale1000-baselines requires tcp_event_v1; native_priority history is excluded')
+    if not 1<=workers<=56:
+        raise ValueError('paired experiment workers must be in 1..56')
+    tasksets,_=scale3000_tasksets();names,strata=paired_train_selection(tasksets)
+    by_name={name:ts for name,ts in tasksets if name in strata};pilot=paired_pilot_selection(names,strata)
+    if check_only:
+        print('PAIRED_SELECTION',json_text(dict(layouts=len(names),per_decile={i:sum(strata[n]==i for n in names) for i in range(1,11)},
+            pilot=pilot,pilot_count=len(pilot),includes_train_15='train_15' in names,first_seed=PAIR_SEED,
+            workers=workers,threads_per_worker=1)),flush=True)
+        return
+    if phase=='summary':return paired_experiment_summary(by_name,names,strata)
+    seed_paired_history(methods,by_name,strata)
+    selected_workers={}
+    try:
+        if phase in ('all','pilot','first'):
+            for method in methods:
+                completed=paired_completed_rows(method,set(names))
+                run_paired_batch(method,[(n,PAIR_SEED) for n in pilot],completed,by_name,strata,
+                                 min(workers,os.cpu_count() or workers))
+                count=sum((n,PAIR_SEED) not in completed for n in names)
+                chosen=measured_workers(method,pilot,completed,workers,count);selected_workers[method]=chosen
+                paired_experiment_summary(by_name,names,strata)
+                if phase!='pilot':
+                    run_paired_batch(method,[(n,PAIR_SEED) for n in names],completed,by_name,strata,chosen)
+                    paired_experiment_summary(by_name,names,strata)
+        if phase in ('all','repeat'):
+            for method in methods:
+                completed=paired_completed_rows(method,set(names))
+                first={n:completed[n,PAIR_SEED] for n in names if (n,PAIR_SEED) in completed}
+                if len(first)!=1000:raise ValueError(f'{method}: finish all 1000 first-seed runs before seed repeats')
+                selected=([n for n in names if first[n]['status']=='INITIALIZATION_FAILED'] if method=='wag_vns'
+                          else hga_repeat_selection(first,names,strata))
+                chosen=selected_workers.get(method) or measured_workers(method,pilot,completed,workers,2*len(selected))
+                run_paired_batch(method,[(n,seed) for n in selected for seed in PAIR_REPEAT_SEEDS],completed,by_name,strata,chosen)
+    finally:
+        summary=paired_experiment_summary(by_name,names,strata)
+    return summary
 
 
 def benchmark(methods, layout_id, seed):
@@ -515,14 +936,20 @@ def update_report():
 
 def main():
     parser = argparse.ArgumentParser(__doc__)
-    parser.add_argument('stage',choices=('prepare','baselines','benchmark','summary','scale3000-teachers'))
+    parser.add_argument('stage',choices=('prepare','baselines','benchmark','summary','scale3000-teachers','scale1000-baselines'))
     parser.add_argument('--workers',type=int,default=56)
     parser.add_argument('--method',choices=('wag_vns','hga','both'),default='both')
     parser.add_argument('--split',choices=('train','validation','test','all'))
     parser.add_argument('--layout',default='train_03')
     parser.add_argument('--seed',type=int,default=20261111)
     parser.add_argument('--check-only',action='store_true',help='TRAIN coverage/selection only; no baseline runs or writes')
+    parser.add_argument('--phase',choices=('all','pilot','first','repeat','summary'),default='all',help='paired 1000-layout experiment phase')
     args = parser.parse_args()
+    if args.stage=='scale1000-baselines':
+        if args.split not in (None,'train'):parser.error('scale1000-baselines reads TRAIN only')
+        scale1000_baselines(('wag_vns','hga') if args.method=='both' else (args.method,),
+            workers=args.workers,phase=args.phase,check_only=args.check_only)
+        return
     if args.stage=='scale3000-teachers':
         if args.split not in (None,'train'):
             parser.error('scale3000-teachers reads TRAIN only')
@@ -530,7 +957,7 @@ def main():
                            workers=args.workers,check_only=args.check_only)
         return
     if args.check_only:
-        parser.error('--check-only is supported by scale3000-teachers')
+        parser.error('--check-only is supported by scale3000-teachers and scale1000-baselines')
     if args.stage=='benchmark':
         benchmark(('wag_vns','hga') if args.method=='both' else (args.method,),args.layout,args.seed)
     if args.stage in ('prepare','all'): prepare()
@@ -543,4 +970,8 @@ def main():
 
 
 if __name__ == '__main__':
-    main()
+    try:
+        main()
+    except KeyboardInterrupt:
+        print('Interrupted. Completed CSV rows are kept; rerun the same command to resume.',flush=True)
+        raise SystemExit(130)
