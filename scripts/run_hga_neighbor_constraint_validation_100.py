@@ -45,8 +45,10 @@ def check_spacing(raw,spacing):
         raise ValueError('actual rectangle clearance differs from the saved spacing')
 
 
-def select_layouts():
+def select_layouts(*,excluded=(),preferred=None):
+    """Keep midpoint strata; optional replacements stay in the same stratum."""
     selected=[]
+    excluded=set(excluded)
     for spacing,path in SOURCES.items():
         rows=[json.loads(line) for line in path.open(encoding='utf-8')]
         if len(rows)!=(3000 if spacing==.3 else 500) or len({row['layout_id'] for row in rows})!=len(rows):
@@ -59,8 +61,18 @@ def select_layouts():
         ranked.sort(key=lambda item:item[:2])
         for stratum in range(10):
             group=ranked[stratum*len(ranked)//10:(stratum+1)*len(ranked)//10]
+            used=set()
             for k in range(10):
-                atoms,name,raw,ts=group[(2*k+1)*len(group)//20]
+                start=(2*k+1)*len(group)//20
+                available=[entry for entry in group[start:]+group[:start]
+                    if entry[1] not in used and (spacing,entry[1]) not in excluded]
+                if not available:raise ValueError('not enough unused layouts in this size stratum')
+                chosen=available[0]
+                if preferred is not None:
+                    chosen=next((entry for entry in available if preferred(dict(spacing=spacing,
+                        raw=entry[2],taskset=entry[3],stratum=stratum+1,atoms=entry[0]))),chosen)
+                atoms,name,raw,ts=chosen
+                used.add(name)
                 check_spacing(raw,spacing)
                 selected.append(dict(spacing=spacing,raw=raw,taskset=ts,stratum=stratum+1,atoms=atoms))
     if len(selected)!=200 or len({(x['spacing'],x['raw']['layout_id']) for x in selected})!=200:

@@ -219,6 +219,252 @@ def test_vnd_tcp_budget_spans_passes_and_returns_last_accepted_native(
     np.testing.assert_array_equal(state[3],expected[2])
 
 
+@pytest.fixture
+def hga_k2_entry():
+    import importlib.util
+    from pathlib import Path
+    path=Path(__file__).resolve().parents[1]/'scripts/run_hga_tcp_candidate_cap_2_validation_100.py'
+    spec=importlib.util.spec_from_file_location('hga_k2_validation_test',path)
+    module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
+    return module
+
+
+def _hga_k2_item(name='mock_0',spacing=.3):
+    from types import SimpleNamespace
+    return dict(spacing=spacing,raw=dict(layout_id=name,geometry_seed=11),
+        taskset=SimpleNamespace(parents=(),tasks=tuple(range(4))),atoms=4,stratum=1)
+
+
+def _hga_k2_row(entry,item,*,feasible=True):
+    row=entry.base_row(item)
+    row.update(status='FEASIBLE' if feasible else 'NO_FEASIBLE_AFTER_FULL_BUDGET',
+        iterations=200000,termination_reason='ITERATION_LIMIT',runtime_s=10.,
+        initialization_runtime_s=2.,search_runtime_s=8.,reference_calls=21,
+        vnd_native_candidate_evaluations=14,final_feasible=int(feasible),
+        final_deadlock=int(not feasible),terminal_failure_reason='' if feasible else 'dispatch_deadlock',
+        native_cmax_s=900. if feasible else '',worker_peak_rss_mb=100.)
+    for key,value in zip(entry.COUNTS,(18,6,6,6)):
+        row['search.'+key]=value
+    return row
+
+
+def test_hga_k2_validation_real_selection_and_legacy_matching(hga_k2_entry):
+    from collections import Counter
+    entry=hga_k2_entry;history=entry.history_rows();items=entry.select_layouts(history)
+    assert len(items)==len({entry.item_key(x) for x in items})==200
+    assert Counter((x['spacing'],x['stratum']) for x in items)=={
+        (spacing,layer):10 for spacing in (.3,.5) for layer in range(1,11)}
+    assert all((x['spacing'],x['raw']['layout_id']) not in entry.EXCLUDED for x in items)
+    assert all(x['atoms']==len(x['taskset'].tasks) for x in items)
+    for item in items:
+        old=entry.matching_history(item,history)
+        if old is not None:
+            assert old['geometry_seed']==item['raw']['geometry_seed']
+            assert old['atomic_task_count']==item['atoms']
+            if item['spacing']==.3:
+                assert old['geometry_seed_source']=='original_input_layout_id'
+
+
+def test_hga_k2_validation_replacement_stays_in_stratum_and_allows_missing_history(monkeypatch,hga_k2_entry):
+    import io,json
+    from types import SimpleNamespace
+    entry=hga_k2_entry;s=entry.selection
+    class Source:
+        def __init__(self,n):self.n=n
+        def open(self,**kwargs):
+            return io.StringIO('\n'.join(json.dumps(dict(layout_id=f'mock_{i:04d}',geometry_seed=i,
+                parents=[dict(parent_id=f'p{i+1}',start=[0,0],end=[1,0])])) for i in range(self.n)))
+    monkeypatch.setattr(s,'SOURCES',{.3:Source(3000),.5:Source(500)})
+    monkeypatch.setattr(s,'generate_taskset',lambda parents,config:
+        SimpleNamespace(tasks=range(int(parents[0].parent_id[1:]))))
+    monkeypatch.setattr(s,'check_spacing',lambda *args:None)
+    items=s.select_layouts(excluded={(.3,'mock_0015')},preferred=lambda item:
+        item['stratum']!=10 and int(item['raw']['layout_id'].split('_')[1])%3==0)
+    assert len(items)==200 and items[0]['raw']['layout_id']=='mock_0018'
+    assert items[90]['raw']['layout_id']=='mock_2715'  # No history in layer 10: keep 10 samples.
+    for item in items:
+        index=int(item['raw']['layout_id'].split('_')[1]);size=300 if item['spacing']==.3 else 50
+        assert (item['stratum']-1)*size<=index<item['stratum']*size
+
+
+@pytest.mark.parametrize('change',('candidate_feedback','partial','seed','parameters','iafgi'))
+def test_hga_k2_validation_rejects_nonlegacy_and_partial_history(hga_k2_entry,change):
+    import csv,json
+    entry=hga_k2_entry
+    path=entry.ROOT/'results/tcp_event_v1/hga_iafgi_spacing_0p5_500.csv'
+    with path.open(encoding='utf-8-sig',newline='') as stream:
+        row=next(r for r in csv.DictReader(stream) if r['method']=='HGA-original')
+    assert entry.legacy_row(row,.5) is not None
+    if change=='candidate_feedback':
+        row['vnd_native_candidate_evaluations']='1'
+    elif change=='partial':
+        row['iterations']='199999'
+    elif change=='seed':
+        row['seed']='20261130'
+    elif change=='parameters':
+        parameters=json.loads(row['parameters']);parameters['vnd_tcp_candidate_cap']=2
+        row['parameters']=json.dumps(parameters)
+    else:
+        row['method']='HGA-IAFGI';row['init_mode']='iafgi'
+    assert entry.legacy_row(row,.5) is None
+
+
+def test_hga_k2_validation_geometry_join_and_unknown_final_reason(hga_k2_entry):
+    import csv,json
+    entry=hga_k2_entry
+    path=entry.ROOT/'results/tcp_event_v1/scale1000_baselines/hga.csv'
+    with path.open(encoding='utf-8-sig',newline='') as stream:
+        saved=next(r for r in csv.DictReader(stream) if r['status']=='NO_FEASIBLE_AFTER_FULL_BUDGET')
+    row=entry.legacy_row(saved,.3)
+    assert row is not None and row['geometry_seed'] is None and row['final_deadlock'] is None
+    item=_hga_k2_item(row['layout_id']);item['atoms']=row['atomic_task_count']
+    history={entry.identity(row):row}
+    assert entry.matching_history(item,history)['geometry_seed']==11
+    row['geometry_seed']=12
+    assert entry.matching_history(item,history) is None
+    row['geometry_seed']=None;item['atoms']+=1
+    assert entry.matching_history(item,history) is None
+
+
+@pytest.mark.parametrize('feasible,iterations',((True,200000),(False,200000),(False,123)))
+def test_hga_k2_validation_worker_exact_parameters_and_full_budget(monkeypatch,hga_k2_entry,feasible,iterations):
+    from types import SimpleNamespace
+    entry=hga_k2_entry;item=_hga_k2_item();calls=[]
+    def run(parents,config,settings,**kwargs):
+        calls.append((parents,config,settings,kwargs))
+        return SimpleNamespace(iterations=iterations,
+            termination_reason='ITERATION_LIMIT' if iterations==200000 else 'TIME_LIMIT',
+            schedule=SimpleNamespace(feasible=True,cmax=900.) if feasible else None,
+            actual_runtime=10.,initialization_time=2.,search_time=8.,reference_calls=21,certifier_calls=0,
+            accounting=dict(vnd_native_candidate_evaluations=14,vnd_unique_calls=7),
+            tcp_diagnostics=dict(terminal_failure=dict(reason='dispatch_deadlock'),
+                initialization=dict(native_evaluations=3),search=dict(native_evaluations=18,
+                dispatch_deadlock=6,initial_tcp_conflict=6,feasible=6)))
+    monkeypatch.setattr(entry,'run_adapted_hga',run)
+    row=entry.run_job(item,dict(hostname='unit_test'))
+    assert len(calls)==1 and calls[0][2].vnd_tcp_candidate_cap==2
+    assert entry.base.SETTINGS.vnd_tcp_candidate_cap is None
+    kwargs=calls[0][3]
+    assert kwargs==dict(seed=20261129,time_limit=float('inf'),scope=entry.SCOPE,checkpoints=(),
+        certify=False,candidate_evaluator=entry.priority_schedule,fixed_taskset=item['taskset'],
+        init_mode='original',initialization_only=False)
+    assert entry.complete_row(row)==(iterations==200000)
+    assert row['final_deadlock']==int(iterations==200000 and not feasible)
+    assert row['native_cmax_s']==(900. if feasible else '')
+
+
+def test_hga_k2_validation_csv_tail_repair_and_completed_resume(monkeypatch,tmp_path,hga_k2_entry):
+    entry=hga_k2_entry;items=[_hga_k2_item(f'mock_{i}') for i in range(2)]
+    monkeypatch.setattr(entry,'RESULTS',tmp_path)
+    monkeypatch.setattr(entry,'CSV_PATH',tmp_path/'results.csv')
+    monkeypatch.setattr(entry,'SUMMARY_PATH',tmp_path/'summary.md')
+    entry.ensure_csv()
+    entry.append_row('results',_hga_k2_row(entry,items[0]),directory=tmp_path,fieldnames=entry.FIELDS)
+    incomplete=entry.base_row(items[1]);incomplete.update(status='INCOMPLETE',iterations=20,error='')
+    entry.append_row('results',incomplete,directory=tmp_path,fieldnames=entry.FIELDS)
+    with entry.CSV_PATH.open('ab') as stream:stream.write(b'bad,partial')
+    completed,latest=entry.read_results(items)
+    assert len(completed)==1 and len(latest)==2
+    entry.ensure_csv()
+    assert entry.CSV_PATH.read_bytes().endswith(b'\n') and b'bad,partial' not in entry.CSV_PATH.read_bytes()
+    entry.append_row('results',_hga_k2_row(entry,items[1]),directory=tmp_path,fieldnames=entry.FIELDS)
+    monkeypatch.setattr(entry,'ProcessPoolExecutor',lambda **kwargs:pytest.fail('completed row ran again'))
+    assert entry.run(items,{},dict(cpu_workers=1,memory_budget_mb=2048.))
+    wrong=_hga_k2_row(entry,items[0]);wrong['parameters']=entry.json_text(__import__('dataclasses').asdict(entry.base.SETTINGS))
+    entry.append_row('results',wrong,directory=tmp_path,fieldnames=entry.FIELDS)
+    with pytest.raises(ValueError,match='K=2 recipe'):entry.read_results(items)
+
+
+def test_hga_k2_validation_interrupt_saves_inflight_and_resume_skips_it(monkeypatch,tmp_path,hga_k2_entry):
+    from concurrent.futures import Future,wait as real_wait
+    entry=hga_k2_entry;items=[_hga_k2_item(f'mock_{i}') for i in range(3)];submitted=[]
+    for name,value in (('RESULTS',tmp_path),('CSV_PATH',tmp_path/'results.csv'),('SUMMARY_PATH',tmp_path/'summary.md')):
+        monkeypatch.setattr(entry,name,value)
+    class Pool:
+        def __init__(self,**kwargs):assert kwargs['max_workers']==1
+        def submit(self,function,item,environment):
+            submitted.append(item['raw']['layout_id']);future=Future()
+            future.set_result(_hga_k2_row(entry,item));return future
+        def shutdown(self,**kwargs):pass
+    first=[True]
+    def interrupted_wait(*args,**kwargs):
+        if first[0]:
+            first[0]=False;raise KeyboardInterrupt
+        return real_wait(*args,**kwargs)
+    monkeypatch.setattr(entry,'ProcessPoolExecutor',Pool)
+    monkeypatch.setattr(entry,'wait',interrupted_wait)
+    environment=dict(cpu_workers=1,memory_budget_mb=2048.)
+    assert not entry.run(items,{},environment)
+    assert len(entry.read_results(items)[0])==1
+    assert entry.run(items,{},environment)
+    assert len(entry.read_results(items)[0])==3 and submitted==['mock_0','mock_1','mock_2']
+
+
+def test_hga_k2_validation_rates_use_native_denominator_and_common_feasible_cmax(monkeypatch,tmp_path,hga_k2_entry):
+    entry=hga_k2_entry;old=_hga_k2_row(entry,_hga_k2_item());new=dict(old,native_cmax_s=810.)
+    failure=_hga_k2_row(entry,_hga_k2_item('failed'),feasible=False)
+    failure['final_deadlock']=None
+    a=dict(old,**{'search.native_evaluations':10,'search.dispatch_deadlock':1,
+        'search.initial_tcp_conflict':4,'search.feasible':5})
+    b=dict(failure,**{'search.native_evaluations':100,'search.dispatch_deadlock':90,
+        'search.initial_tcp_conflict':10,'search.feasible':0})
+    stats=entry.aggregate([a,b])
+    assert stats['n']==2 and stats['unknown_terminal']==1
+    assert stats['counts']['native_evaluations']==110 and stats['counts']['dispatch_deadlock']==91
+    pairs=entry.pair_stats([(old,new),(failure,new),(old,failure)])
+    assert pairs['gains']==pairs['losses']==1 and pairs['cmax']==pytest.approx([-10.])
+    items=[_hga_k2_item(),_hga_k2_item('failed')]
+    historical={entry.identity(row):dict(row,geometry_seed_source='history') for row in (a,b)}
+    completed={entry.identity(row):row for row in (a,b)}
+    monkeypatch.setattr(entry,'SUMMARY_PATH',tmp_path/'summary.md')
+    entry.summarize(items,historical,completed,completed,{})
+    text=entry.SUMMARY_PATH.read_text(encoding='utf-8')
+    assert '82.727%' in text and all(label in text for label in ('表1','表2','表3','跨环境','率不可确定'))
+
+
+def test_hga_k2_validation_reads_legacy_continuation_shards(monkeypatch,tmp_path,hga_k2_entry):
+    import csv
+    entry=hga_k2_entry
+    with (entry.ROOT/'results/tcp_event_v1/scale1000_baselines/hga.csv').open(encoding='utf-8-sig',newline='') as stream:
+        saved=next(row for row in csv.DictReader(stream) if entry.legacy_row(row,.3) is not None)
+    directory=tmp_path/'results/tcp_event_v1/scale1000_baselines'
+    directory.mkdir(parents=True)
+    for name,row in (('hga.csv',dict(saved,iterations='123')),
+                     ('hga_002.csv',dict(saved,layout_id='from_shard'))):
+        with (directory/name).open('w',encoding='utf-8',newline='') as stream:
+            writer=csv.DictWriter(stream,fieldnames=list(row));writer.writeheader();writer.writerow(row)
+    monkeypatch.setattr(entry,'ROOT',tmp_path)
+    assert set(entry.history_rows())=={(.3,'from_shard',20261129)}
+
+
+def test_hga_k2_validation_resources_respect_allocation_and_memory(monkeypatch,hga_k2_entry):
+    entry=hga_k2_entry
+    for key in list(entry.os.environ):
+        if key.startswith(('SLURM_','PBS_','LSB_')):monkeypatch.delenv(key)
+    monkeypatch.setenv('SLURM_CPUS_PER_TASK','2');monkeypatch.setenv('SLURM_MEM_PER_NODE','2048')
+    info=entry.resource_info(40)
+    assert info['allocated_cpus']<=2 and info['cpu_workers']<=2
+    assert info['memory_budget_mb']<=1638.4 and entry.worker_count(info)==1
+    assert all(entry.os.environ[key]=='1' for key in ('NUMBA_NUM_THREADS','OMP_NUM_THREADS',
+        'MKL_NUM_THREADS','OPENBLAS_NUM_THREADS','NUMEXPR_NUM_THREADS'))
+
+
+def test_hga_k2_validation_final_report_does_not_hide_feasibility_loss(monkeypatch,tmp_path,hga_k2_entry):
+    entry=hga_k2_entry;items=[];historical={};completed={}
+    for spacing in (.3,.5):
+        for index in range(100):
+            item=_hga_k2_item(f'mock_{spacing}_{index}',spacing);items.append(item)
+            old=dict(_hga_k2_row(entry,item),runtime_s=20.,search_runtime_s=18.,geometry_seed_source='history')
+            new=_hga_k2_row(entry,item,feasible=not(spacing==.5 and index==0))
+            historical[entry.item_key(item)]=old;completed[entry.item_key(item)]=new
+    monkeypatch.setattr(entry,'SUMMARY_PATH',tmp_path/'summary.md')
+    entry.summarize(items,historical,completed,completed,{})
+    text=entry.SUMMARY_PATH.read_text(encoding='utf-8')
+    assert '200/200' in text and '旧可行→新失败1' in text
+    assert '变化方向不一致' in text and '不能据此全面采用' in text
+    assert '无法据此证明严格同机提速' in text
+
+
 def test_hga_historical_parameters_missing_tcp_cap_mean_unlimited():
     import json
     from dataclasses import asdict,replace
