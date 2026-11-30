@@ -11,6 +11,105 @@ from mrta_reference.scope import FORMAL_SCOPE_V1_1
 from mrta_reference.solution import canonicalize
 
 
+def _constraint_runner(monkeypatch):
+    import importlib
+    from pathlib import Path
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1]/'scripts'))
+    return importlib.import_module('run_hga_neighbor_constraint_validation_100')
+
+
+def test_neighbor_validation_selection_is_stratified_deterministic_and_rebuilds_current_tasks(monkeypatch,tmp_path):
+    import json
+    from types import SimpleNamespace
+    m=_constraint_runner(monkeypatch);sources={}
+    for spacing,n in ((.3,3000),(.5,500)):
+        path=tmp_path/f'{spacing}.jsonl'
+        rows=[dict(layout_id=f'layout_{i:04d}',geometry_seed=i,spacing_m=spacing,
+            parents=[dict(parent_id=str(i),start=[0.,0.],end=[1.,0.])]) for i in range(n)]
+        path.write_text(''.join(json.dumps(row)+'\n' for row in rows),encoding='utf-8');sources[spacing]=path
+    monkeypatch.setattr(m,'SOURCES',sources)
+    rebuilt=[]
+    def tasks(parents,config):
+        assert config is m.CONFIG
+        rebuilt.append(parents[0].parent_id)
+        return SimpleNamespace(tasks=tuple(range(100+int(parents[0].parent_id)%100)))
+    monkeypatch.setattr(m,'generate_taskset',tasks)
+    checked=[];monkeypatch.setattr(m,'check_spacing',lambda raw,spacing:checked.append((spacing,raw['layout_id'])))
+    first=m.select_layouts()
+    assert len(rebuilt)==3500 and len(first)==len(checked)==200
+    assert all(sum(item['spacing']==gap and item['stratum']==layer for item in first)==10 for gap in sources for layer in range(1,11))
+    for path in sources.values():path.write_text('\n'.join(reversed(path.read_text(encoding='utf-8').splitlines()))+'\n',encoding='utf-8')
+    again=m.select_layouts()
+    key=lambda item:(item['spacing'],item['stratum'],item['raw']['layout_id'],item['atoms'])
+    assert list(map(key,first))==list(map(key,again))
+
+
+def test_neighbor_validation_worker_keeps_full_settings_and_phase_times(monkeypatch):
+    import math
+    from types import SimpleNamespace
+    m=_constraint_runner(monkeypatch);raw=_hga500_raw();raw['spacing_m']=.3
+    ts=SimpleNamespace(parents=('parents',),tasks=('a',));item=dict(raw=raw,taskset=ts,spacing=.3,stratum=1)
+    calls=[]
+    def run(parents,config,settings,**kwargs):
+        calls.append(kwargs)
+        assert parents==ts.parents and config is m.CONFIG and settings is m.SETTINGS
+        assert settings.max_iterations==200000 and settings.vnd_max_passes is settings.vnd_candidate_cap is None
+        assert kwargs['time_limit']==math.inf and kwargs['seed']==20261129 and kwargs['scope'] is m.SCOPE
+        assert kwargs['certify'] is False and kwargs['initialization_only'] is False and kwargs['checkpoints']==()
+        feasible=kwargs['init_mode']=='iafgi'
+        return SimpleNamespace(iterations=200000,termination_reason='ITERATION_LIMIT',certifier_calls=0,
+            schedule=SimpleNamespace(feasible=True,cmax=123.) if feasible else None,
+            reference_calls=37,actual_runtime=16.,initialization_time=2.,search_time=14.,
+            tcp_diagnostics=dict(initialization_feasible=False,terminal_failure=dict(reason='dispatch_deadlock'),
+                initialization_vnd_runtime_s=1.,search_vnd_runtime_s=8.,
+                initialization=dict(native_evaluations=7,initial_tcp_conflict=0,dispatch_deadlock=7,feasible=0,numeric_failure=0),
+                search=dict(native_evaluations=30,initial_tcp_conflict=5,dispatch_deadlock=20 if feasible else 25,feasible=5 if feasible else 0,numeric_failure=0)))
+    monkeypatch.setattr(m,'run_adapted_hga',run)
+    for spacing in (.3,.5):
+        item['spacing']=spacing
+        for method in m.METHODS:
+            row=m.run_job(item,method)
+            assert row['spacing_m']==spacing and m.base.complete_row(row,spacing=spacing)
+            assert row['search_vnd_runtime_s']==8. and row['initialization_vnd_runtime_s']==1.
+            assert row['final_deadlock']==int(method=='HGA-original')
+    assert [kw['init_mode'] for kw in calls]==['original','iafgi','original','iafgi']
+
+
+def test_neighbor_validation_resume_keys_include_spacing_and_default_is_40(monkeypatch,tmp_path):
+    from concurrent.futures import Future
+    import sys
+    m=_constraint_runner(monkeypatch)
+    monkeypatch.setattr(m,'RESULTS',tmp_path);monkeypatch.setattr(m,'CSV_PATH',tmp_path/'results.csv')
+    monkeypatch.setattr(m,'available_memory_mb',lambda:100000.)
+    monkeypatch.setattr(m.base.os,'cpu_count',lambda:128)
+    selected=[dict(spacing=spacing,raw=_hga500_raw(i+1),stratum=i//10+1,atoms=1,taskset=None)
+              for spacing in (.3,.5) for i in range(100)]
+    def result(item,method):
+        row=_hga500_row(m.base,item['raw'],method);row.update(spacing_m=item['spacing'],size_stratum=item['stratum'])
+        return row
+    m.ensure_csv();first=result(selected[0],'HGA-original')
+    m.append_row(m.CSV_PATH.stem,first,directory=m.RESULTS,fieldnames=m.FIELDS)
+    calls=[];sizes=[]
+    def job(item,method):calls.append((item['spacing'],item['raw']['layout_id'],method));return result(item,method)
+    monkeypatch.setattr(m,'run_job',job)
+    monkeypatch.setattr(m,'summarize',lambda selected:m.read_results(selected)[0])
+    class Pool:
+        def __init__(self,max_workers):sizes.append(max_workers)
+        def submit(self,function,*args):
+            f=Future();f.set_result(function(*args));return f
+        def shutdown(self,**kwargs):pass
+    monkeypatch.setattr(m,'ProcessPoolExecutor',Pool)
+    m.run(selected,40)
+    assert len(calls)==len(set(calls))==399 and sizes==[40]
+    assert (.5,selected[0]['raw']['layout_id'],'HGA-original') in calls
+    assert len(m.read_results(selected)[0])==400
+    m.run(selected,40);assert len(calls)==399
+    observed=[];monkeypatch.setattr(m,'select_layouts',lambda:[])
+    monkeypatch.setattr(m,'run',lambda items,workers:observed.append(workers))
+    monkeypatch.setattr(sys,'argv',['entry','--stage','run']);m.main()
+    assert observed==[40]
+
+
 def _hga_spacing_runner():
     import importlib.util
     from pathlib import Path
@@ -717,12 +816,14 @@ def test_tcp_scale1000_hga_statistics_do_not_change_small_run(monkeypatch):
                 candidate_evaluator=priority_schedule,fixed_taskset=ts)
     enabled=run_adapted_hga(ts.parents,TCP_SCIENTIFIC_CONFIG_V1,settings,**kwargs)
     stats=enabled.tcp_diagnostics
-    assert enabled.iterations==4 and enabled.reference_calls==8
-    assert stats['initialization']['native_evaluations']==4 and stats['search']['native_evaluations']==4
+    assert enabled.iterations==4
+    assert sum(stats[phase]['native_evaluations'] for phase in ('initialization','search'))==enabled.reference_calls
+    assert stats['initialization']['native_evaluations']==enabled.initial_reference_calls
     for phase in ('initialization','search'):
         assert sum(stats[phase][k] for k in ('initial_tcp_conflict','dispatch_deadlock','feasible','numeric_failure'))==stats[phase]['native_evaluations']
     monkeypatch.setattr(CommonBaselineEvaluator,'observe_tcp_native',lambda *a:None)
     monkeypatch.setattr(CommonBaselineEvaluator,'observe_tcp_schedule',lambda *a:None)
+    monkeypatch.setattr(CommonBaselineEvaluator,'observe_tcp_vnd',lambda *a:None)
     disabled=run_adapted_hga(ts.parents,TCP_SCIENTIFIC_CONFIG_V1,settings,**kwargs)
     assert enabled.status==disabled.status and enabled.reference_calls==disabled.reference_calls
     assert enabled.directions==disabled.directions

@@ -1,6 +1,21 @@
 from __future__ import annotations
 
 
+def test_neighbor_constraints_tcp_whole_regions_and_inherited_atomic_qualification():
+    from mrta_reference.model import ScientificConfig,TCP_SCIENTIFIC_CONFIG_V1,ParentWeld
+    from mrta_reference.fixed_taskset import generate_taskset
+    c=TCP_SCIENTIFIC_CONFIG_V1
+    assert c.delta_y==1. and c.by==(5.,7.) and ScientificConfig().delta_y==.5
+    for name,low,high,owners in (('lower',4.,6.,(2,3)),('upper',6.,8.,(0,1)),('shared',5.,7.,(0,1,2,3))):
+        ts=generate_taskset((ParentWeld(name,(2.,low),(2.,high)),),c)
+        assert ts.statistics['y_split_count']==0
+        assert all(task.eligible_robots==owners for task in ts.tasks)
+    ts=generate_taskset((ParentWeld('cross',(2.,2.),(2.,10.)),),c)
+    assert ts.statistics['y_split_count']==1
+    assert {task.eligible_robots for task in ts.tasks}=={(0,1),(2,3)}
+    assert all(task.eligible_robots==((2,3) if task.u_end<=.5 else (0,1)) for task in ts.tasks)
+
+
 def test_fixed_euclidean_strict_lengths_and_conservation():
     import math
     import pytest
@@ -608,7 +623,8 @@ def test_new_y_cut_is_canonical_and_independently_certified(point_id):
     parent=ParentWeld('p',(2.,4.),(2.,8.))
     pattern=next(p for p in generate_y_split_patterns(parent,CONFIG) if p.point_id==point_id)
     sol=canonicalize((parent,),(pattern,),{2:('p::0',),0:('p::1',)},CONFIG,scope=FORMAL_SCOPE_V2)
-    schedule=NativeReferenceEvaluator(FORMAL_SCOPE_V2)(sol,CONFIG,orientations={0:(1,),2:(0,)})
+    # The upper robot leaves the cut; both robots must not finish on it.
+    schedule=NativeReferenceEvaluator(FORMAL_SCOPE_V2)(sol,CONFIG,orientations={0:(0,),2:(0,)})
     assert schedule.status is ScheduleStatus.FEASIBLE
     assert certify_schedule(sol,schedule,CONFIG,scope=FORMAL_SCOPE_V2).certified
     forged=replace(schedule,operations=())
@@ -624,7 +640,7 @@ def test_midpoint_on_removed_y_line_keeps_its_new_identity_and_certifies(mid_y):
     parent=ParentWeld('p',(1.,mid_y-1.),(5.,mid_y+1.))
     pattern=next(p for p in generate_y_split_patterns(parent,CONFIG) if p.point_id=='MIDPOINT')
     sol=canonicalize((parent,),(pattern,),{2:('p::0',),0:('p::1',)},CONFIG,scope=FORMAL_SCOPE_V2)
-    schedule=NativeReferenceEvaluator(FORMAL_SCOPE_V2)(sol,CONFIG,orientations={0:(1,),2:(0,)})
+    schedule=NativeReferenceEvaluator(FORMAL_SCOPE_V2)(sol,CONFIG,orientations={0:(0,),2:(0,)})
     report=certify_schedule(sol,schedule,CONFIG,scope=FORMAL_SCOPE_V2)
     assert report.certified,report.errors
 
@@ -1213,7 +1229,9 @@ def test_br_teachers_require_native_cmax_complete_routes_and_train_status(monkey
     runner=importlib.import_module('run_gnn_vns_br')
     solution=json.dumps(dict(routes=[['a'],[],[],[]],directions=[[0],[],[],[]]))
     valid=dict(split='train',layout_id='train_A',status='FEASIBLE',termination_reason='ITERATION_LIMIT',iterations='500',
-               native_cmax_s='100',cmax_s='999',solution=solution)
+               native_cmax_s='100',cmax_s='999',solution=solution,diagnostic=json.dumps(dict(
+                   evaluation_policy=runner.EXPERIMENT_SCOPE.reference_scheduler_policy_id,
+                   scientific_parameters=runner.CONFIG.scientific_mapping())))
     rows=[valid,dict(valid,native_cmax_s='200',cmax_s='1')]
     rows.extend(dict(valid,native_cmax_s=value) for value in ('','nan','inf','bad','0','-1'))
     rows.extend([dict(valid,status='DEADLOCK'),dict(valid,termination_reason='ERROR'),
@@ -1570,11 +1588,23 @@ def test_br_result_resume_discards_only_the_interrupted_csv_tail(monkeypatch):
     assert [r['layout_id'] for r in runner.read_results('scale1000')]==['validation_01','validation_02']
 
 
-def _depth_runner(monkeypatch):
+def _depth_runner(monkeypatch, *, historical=False):
     import importlib
     from pathlib import Path
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1]/'scripts'))
-    return importlib.import_module('run_gnn_vns_br')
+    runner=importlib.import_module('run_gnn_vns_br')
+    if historical:
+        from mrta_reference.model import ScientificConfig
+        from mrta_reference.scope import FORMAL_SCOPE_V2
+        monkeypatch.setenv('MRTA_SCIENCE_VERSION','native_priority')
+        monkeypatch.setattr(runner,'SCIENCE_VERSION','native_priority')
+        monkeypatch.setattr(runner,'CONFIG',ScientificConfig())
+        monkeypatch.setattr(runner,'EXPERIMENT_SCOPE',FORMAL_SCOPE_V2)
+        for field,name in (('WEIGHTS','gnn_vns_br_atomic_16d.pt'),('SCALE_WEIGHTS','gnn_vns_br_atomic_16d_scale3000.pt')):
+            monkeypatch.setattr(runner,field,runner.ROOT/'models'/name)
+        monkeypatch.setattr(runner,'DEPTH_CSV',runner.ROOT/'results/native_priority/gnn_depth_sensitivity_validation.csv')
+        monkeypatch.setattr(runner,'DEADLOCK_CSV',runner.ROOT/'results/native_priority/gnn_deadlock_diagnosis.csv')
+    return runner
 
 
 def test_br_depth_old_two_layer_checkpoint_and_exact_legacy_forward(monkeypatch):
@@ -1857,7 +1887,7 @@ def test_deadlock_diagnostic_cached_trace_and_run_one_do_not_reschedule(monkeypa
 
 
 def test_deadlock_diagnosis_selects_four_depth_547_cases_and_rejects_duplicates(monkeypatch):
-    runner=_depth_runner(monkeypatch)
+    runner=_depth_runner(monkeypatch,historical=True)
     original,tasksets=runner.deadlock_diagnosis_targets()
     assert len(original)==len(tasksets)==547
     assert set(original)=={(depth,name,20261110) for depth,name,_ in tasksets}
@@ -1912,7 +1942,7 @@ def test_deadlock_diagnosis_csv_retries_errors_and_resumes_by_layout(monkeypatch
     import csv
     from concurrent.futures import Future
     from types import SimpleNamespace
-    runner=_depth_runner(monkeypatch)
+    runner=_depth_runner(monkeypatch,historical=True)
     sources,_=runner.deadlock_diagnosis_targets()
     common=sorted({key[1] for key in sources if all((d,key[1],20261110) in sources for d in (1,2,3,4))})[0]
     missing={(1,common,20261110),(3,common,20261110)}
@@ -1961,7 +1991,7 @@ def test_deadlock_diagnostic_real_feasible_and_deadlock_smoke_preserves_search(m
     import numpy as np
     import torch
     from mrta_search import gnn_vns_br as br
-    runner=_depth_runner(monkeypatch);torch.set_num_threads(1)
+    runner=_depth_runner(monkeypatch,historical=True);torch.set_num_threads(1)
     models=runner._load_depth_validation_models()
     rows=runner.read_results(path=runner.DEPTH_CSV)
     deadsets=[{r['layout_id'] for r in rows if int(r['gat_layers'])==d and r['status']=='DEADLOCK'} for d in (1,2,3,4)]
@@ -1990,7 +2020,7 @@ def test_deadlock_diagnostic_real_feasible_and_deadlock_smoke_preserves_search(m
 def test_deadlock_diagnosis_real_windows_worker_initialization(monkeypatch):
     from concurrent.futures import ProcessPoolExecutor
     import torch
-    runner=_depth_runner(monkeypatch);torch.set_num_threads(1)
+    runner=_depth_runner(monkeypatch,historical=True);torch.set_num_threads(1)
     w,_=_br_fixed_fixture()
     source=dict(status='DEADLOCK',rounds='0',coordination_calls='1')
     items=[(d,f'diagnostic_toy_{d}',w.taskset,source,20261110) for d in (1,4)]

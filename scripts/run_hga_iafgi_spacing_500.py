@@ -220,10 +220,10 @@ def ensure_csv():
             csv.DictWriter(stream,fieldnames=FIELDS).writeheader();stream.flush()
 
 
-def complete_row(row):
+def complete_row(row, *, spacing=.5):
     try:
         if not (row['method'] in METHODS and row['init_mode']==METHODS[row['method']]
-                and int(row['seed'])==SEED and float(row['spacing_m'])==.5
+                and int(row['seed'])==SEED and float(row['spacing_m'])==spacing
                 and int(row['iterations'])==200000 and row['termination_reason']=='ITERATION_LIMIT'
                 and row['status'] in ('FEASIBLE','NO_FEASIBLE_AFTER_FULL_BUDGET') and not row['error']
                 and row['scientific_configuration']==CONFIG.configuration_id

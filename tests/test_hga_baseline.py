@@ -29,8 +29,157 @@ def test_hga500_iafgi_continues_into_evolution_and_existing_vnd():
         candidate_evaluator=h.priority_schedule,fixed_taskset=ts,init_mode='iafgi',initialization_only=False)
     assert result.iterations==4 and result.termination_reason=='ITERATION_LIMIT'
     assert result.accounting['vnd_unique_calls']+result.accounting['vnd_cache_hits']==settings.mu+4
-    assert result.tcp_diagnostics['search']['native_evaluations']==4
-    assert result.reference_calls-result.initial_reference_calls==4 and result.certifier_calls==0
+    observed=result.tcp_diagnostics['search']['native_evaluations']
+    assert result.reference_calls-result.initial_reference_calls==observed and result.certifier_calls==0
+    assert observed>=0  # Actual calls include screened VND proposals; cache hits add none.
+
+
+def test_neighbor_constraints_m1_all_qualified_robots_slots_and_directions(monkeypatch):
+    import numpy as np
+    import mrta_baselines.hga as h
+    from mrta_reference.model import TCP_SCIENTIFIC_CONFIG_V1
+    from mrta_reference.tcp_scheduler import numeric_parameters
+    routes=[np.array([0,1]),np.array([2]),np.empty(0,dtype=np.int64),np.empty(0,dtype=np.int64)]
+    bits=[np.zeros(len(route),np.int64) for route in routes]
+    travel=np.zeros((3,3,2,2));processing=np.ones(3);eligible=np.ones((3,4),dtype=np.bool_)
+    seen=[]
+    def reject(state,candidate,ds,*unused):
+        if len(candidate[0])==1:
+            moved=next(node for node in (0,1) if node not in candidate[0])
+            for r in (1,2,3):
+                if moved in candidate[r]:
+                    k=list(candidate[r]).index(moved);seen.append((moved,r,k,int(ds[r][k])))
+        return False
+    monkeypatch.setattr(h,'_vnd_tcp_candidate',reject)
+    state=h._vnd_tcp_state();h._vnd_tcp_current(state,np.inf,[np.empty((0,9)) for _ in range(4)],routes,np.zeros(4))
+    h._vnd_oriented_arrays.py_func(routes,bits,travel,processing,np.zeros((3,2,2)),eligible,np.arange(3),
+        np.tile(np.arange(3),(3,1)),numeric_parameters(TCP_SCIENTIFIC_CONFIG_V1),3,0,0,
+        h._oriented_scratch(3,3),np.zeros(4,np.int64),route_objective=True,native_state=state)
+    expected={(u,r,k,bit) for u in (0,1) for r in (1,2,3) for k in range(len(routes[r])+1) for bit in (0,1)}
+    assert expected<=set(seen)
+
+
+@pytest.mark.parametrize('move',(2,3,5,6))
+def test_neighbor_constraints_whole_segments_check_internal_qualification(move):
+    import numpy as np
+    import mrta_baselines.hga as h
+    routes=[np.array([0,1,2,3]),np.empty(0,np.int64),np.array([4,5,6,7]),np.empty(0,np.int64)]
+    ds=[np.zeros(len(route),np.int64) for route in routes]
+    eligible=np.ones((8,4),np.bool_);scratch=h._oriented_scratch(8,8)
+    # Mark an interior atom, not merely the endpoints of a transferred fragment.
+    eligible[1,2]=False;eligible[5,0]=False
+    for r in range(4):h._refresh_oriented_route(r,routes[r],ds[r],np.zeros((8,8,2,2)),np.ones(8),eligible,scratch)
+    iu,iv=(1,1) if move in (2,3) else (0,2) if move==5 else (0,0)
+    a,b=h._move_segments(routes,move,0,iu,2,iv)
+    assert not np.isfinite(h._oriented_segment_cost(a,0,scratch,np.zeros((8,8,2,2)),np.arange(8)))
+    assert not np.isfinite(h._oriented_segment_cost(b,2,scratch,np.zeros((8,8,2,2)),np.arange(8)))
+    eligible[:]=True
+    for r in range(4):h._refresh_oriented_route(r,routes[r],ds[r],np.zeros((8,8,2,2)),np.ones(8),eligible,scratch)
+    assert np.isfinite(h._oriented_segment_cost(a,0,scratch,np.zeros((8,8,2,2)),np.arange(8)))
+    assert np.isfinite(h._oriented_segment_cost(b,2,scratch,np.zeros((8,8,2,2)),np.arange(8)))
+
+
+def test_neighbor_constraints_tcp_veto_and_existing_deadlock_progress(monkeypatch):
+    import numpy as np
+    import mrta_baselines.hga as h
+    routes=[np.array([0,1]),np.array([2,3]),np.empty(0,np.int64),np.empty(0,np.int64)]
+    bits=[np.zeros(len(route),np.int64) for route in routes]
+    empty=[np.empty((0,9)) for _ in range(4)]
+    def operations(count):
+        rows=np.zeros((count,9));rows[:,8]=3.;rows[:,6]=np.arange(1,count+1)
+        return [rows,*empty[1:]]
+    state=h._vnd_tcp_state();h._vnd_tcp_current(state,100.,operations(1),routes,np.ones(4))
+    outcomes=iter(((np.inf,operations(2),np.full(4,2.)),(np.inf,operations(2),np.full(4,2.)),
+        (np.inf,empty,np.zeros(4)),(90.,operations(4),np.full(4,90.))))
+    calls=[]
+    def native(*unused):calls.append(1);return next(outcomes)
+    monkeypatch.setattr(h,'tcp_fixed_arrays',native)
+    assert not h._vnd_tcp_candidate.py_func(state,routes,bits,None,None,None)
+    assert state[0][0]==100.
+    h._vnd_tcp_current(state,np.inf,operations(1),routes,np.ones(4))
+    assert h._vnd_tcp_candidate.py_func(state,routes,bits,None,None,None)
+    assert sum(len(rows) for rows in state[1][:4])==2
+    assert not h._vnd_tcp_candidate.py_func(state,routes,bits,None,None,None)
+    assert h._vnd_tcp_candidate.py_func(state,routes,bits,None,None,None)
+    assert state[0][0]==90. and len(calls)==4
+    assert list(state[4])==[1,2,1,0]
+
+
+def test_neighbor_constraints_merged_original_and_iafgi_insertion_qualify_union():
+    import numpy as np
+    import mrta_baselines.hga as h
+    from mrta_reference.fixed_taskset import generate_taskset
+    from mrta_reference.model import TCP_SCIENTIFIC_CONFIG_V1
+    from mrta_reference.scope import TCP_SCOPE_V1
+    ts=generate_taskset((ParentWeld('p',(0.,9.),(6.6,9.)),),TCP_SCIENTIFIC_CONFIG_V1)
+    w=h._HGAWorkspace(ts.parents,TCP_SCIENTIFIC_CONFIG_V1,TCP_SCOPE_V1,patterns=ts.patterns)
+    first,second=map(int,w.atomic_nodes[:2]);union=w.fixed_lookup[w.fixed_starts[first],w.fixed_stops[second]]
+    eligible=w.eligible.copy();eligible[union,0]=False
+    routes=[np.array([second]),np.empty(0,np.int64),np.empty(0,np.int64),np.empty(0,np.int64)]
+    ds=[np.zeros(len(route),np.int64) for route in routes]
+    r,_,_=h._insert_fixed_oriented(first,routes,ds,eligible,w.travel,w.processing,w.fixed_starts,w.fixed_stops,w.fixed_lookup,False)
+    assert r==1
+    options=h._iafgi_fixed_options(first,routes,ds,eligible,w.travel,w.processing,w.points,w.parameters,w.fixed_starts,w.fixed_stops,w.fixed_lookup)
+    assert len(options)>0 and set(options[:,0])=={1.}
+
+
+def test_neighbor_constraints_full_hga_reuses_initial_and_final_native_arrays(monkeypatch):
+    import math
+    import mrta_baselines.hga as h
+    import mrta_baselines.wag_vns as wag
+    from mrta_reference.model import TCP_SCIENTIFIC_CONFIG_V1
+    from mrta_reference.scope import TCP_SCOPE_V1
+    ts,_=_iafgi_hga_fixture();original=wag._priority_arrays;keys=[]
+    def native(routes,travel,processing,points,parameters,ds=None,**kwargs):
+        keys.append(tuple(tuple(zip(map(int,route),map(int,bits))) for route,bits in zip(routes,ds)))
+        return original(routes,travel,processing,points,parameters,ds,**kwargs)
+    def forbidden(*args,**kwargs):
+        raise AssertionError('post-VND or final native evaluation was repeated')
+    monkeypatch.setattr(wag,'_priority_arrays',native)
+    monkeypatch.setattr(h,'_priority_arrays',forbidden)
+    settings=h.AdaptedHGAConfig(mu=2,lambda_size=2,alpha=2,max_iterations=3,
+        initialization_reference_limit=2,vnd_objective='ROUTE_CYCLE')
+    result=h.run_adapted_hga(ts.parents,TCP_SCIENTIFIC_CONFIG_V1,settings,seed=20261129,
+        time_limit=math.inf,scope=TCP_SCOPE_V1,checkpoints=(),certify=False,
+        candidate_evaluator=h.priority_schedule,fixed_taskset=ts,init_mode='original')
+    assert result.iterations==3 and result.certifier_calls==0
+    assert result.schedule is not None and result.schedule.feasible
+    assert sum(op.kind.value=='WELD' for op in result.schedule.operations)==len(ts.tasks)
+    assert len(keys)==len(set(keys)) and len(keys)<=settings.mu
+    assert sum(result.tcp_diagnostics[phase]['native_evaluations'] for phase in ('initialization','search'))==result.reference_calls
+
+
+def test_neighbor_constraints_fixed_merge_advances_deadlock_and_returns_exact_timeline():
+    import numpy as np
+    import mrta_baselines.hga as h
+    from mrta_baselines.wag_vns import _priority_arrays
+    from mrta_reference.fixed_taskset import generate_taskset,expand_routes
+    from mrta_reference.model import TCP_SCIENTIFIC_CONFIG_V1
+    from mrta_reference.scope import TCP_SCOPE_V1
+    parents=(ParentWeld('p',(0.,9.),(6.6,9.)),ParentWeld('q',(14.,9.),(20.,9.)),
+             ParentWeld('l',(0.,2.),(6.6,2.)),ParentWeld('r',(14.,2.),(20.,2.)))
+    ts=generate_taskset(parents,TCP_SCIENTIFIC_CONFIG_V1)
+    w=h._HGAWorkspace(ts.parents,TCP_SCIENTIFIC_CONFIG_V1,TCP_SCOPE_V1,patterns=ts.patterns)
+    nodes={task.task_id:int(node) for task,node in zip(ts.tasks,w.atomic_nodes)}
+    groups={name:[nodes[t.task_id] for t in ts.tasks if t.source_parent_id==name] for name in ('p','q','l','r')}
+    routes=[np.array(groups['p'][:1]),np.array(groups['p'][1:]+groups['q']),np.array(groups['l']),np.array(groups['r'])]
+    bits=[np.zeros(len(route),np.int64) for route in routes]
+    routes,bits=h._merge_fixed_arrays(routes,bits,w.fixed_starts,w.fixed_stops,w.fixed_lookup)
+    assert not np.isfinite(_priority_arrays(routes,w.travel,w.processing,w.points,w.parameters,bits)[0])
+    state=h._vnd_tcp_state()
+    result=h._vnd_oriented_arrays(routes,bits,w.travel,w.processing,w.points,w.eligible,w.vnd_parent_index,
+        w.nearest,w.parameters,20,0,0,w.oriented_scratch,np.zeros(4,np.int64),route_objective=True,
+        fixed_starts=w.fixed_starts,fixed_stops=w.fixed_stops,fixed_lookup=w.fixed_lookup,native_state=state)
+    current,ds=result[:2]
+    assert np.isfinite(state[0][0]) and result[4]>0
+    expected=_priority_arrays(current,w.travel,w.processing,w.points,w.parameters,ds)
+    assert state[0][0]==pytest.approx(expected[0])
+    for actual,wanted in zip(state[1][:4],expected[2]):np.testing.assert_array_equal(actual,wanted)
+    solution=w.solution(current,w.initial_selected);atoms=expand_routes(solution.routes)
+    owned=[atom for route in atoms for atom in route]
+    assert len(owned)==len(set(owned))==len(ts.tasks)
+    owners={atom:r for r,route in enumerate(atoms) for atom in route}
+    assert all(owners[task.task_id] in task.eligible_robots for task in ts.tasks)
 
 
 def test_iafgi_hga_mrv_coverage_and_uncertain_risk_is_not_hard_mask():

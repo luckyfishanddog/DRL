@@ -43,6 +43,23 @@ CandidateEvaluator = Callable[[CanonicalSolution, ScientificConfig], ScheduleRes
 
 
 @njit
+def tcp_failure_order(completed, total, end_time):
+    """The existing terminal-failure ordering, shared with native VND."""
+    return completed, completed/total if total else 0., end_time
+
+
+@njit
+def tcp_operation_progress(operations, total):
+    completed, end_time = 0, 0.
+    for rows in operations:
+        for row in rows:
+            completed += int(row[8] == 3.)
+        if len(rows):
+            end_time = max(end_time, rows[-1,6])
+    return tcp_failure_order(completed,total,end_time)
+
+
+@njit
 def iafgi_motion_risk(a, b, r, s, parameters):
     """Soft simultaneous unit-time traversal risk, never a feasibility mask."""
     left, right = np.zeros(9), np.zeros(9)
@@ -370,8 +387,28 @@ class CommonBaselineEvaluator:
             return True
         previous=terminal['completed_tasks']
         old_total=terminal['total_tasks']
-        return (completed,completed/total if total else 0.,end_time) > (
-            previous,previous/old_total if old_total else 0.,max(terminal['executed_end_times'],default=0.))
+        return tcp_failure_order(completed,total,end_time) > tcp_failure_order(
+            previous,old_total,max(terminal['executed_end_times'],default=0.))
+
+    def observe_tcp_vnd(self, state, ids):
+        """Merge counts and two brief witnesses from evaluations already done in VND."""
+        values,operations,routes,_,counts = state
+        phase = self.tcp_diagnostics[self.tcp_phase]
+        phase['native_evaluations'] += int(sum(counts))
+        for key,count in zip(('initial_tcp_conflict','dispatch_deadlock','feasible','numeric_failure'),counts):
+            phase[key] += int(count)
+            field = 'native_feasible' if key=='feasible' else key
+            if field in ('initial_tcp_conflict','dispatch_deadlock','native_feasible'):
+                setattr(self.accounting,field,getattr(self.accounting,field)+int(count))
+        for slot in (1,2):
+            if math.isnan(values[slot]):
+                continue
+            offset = 4*slot
+            compact = [[(int(op[8]),ids[int(op[7])],float(op[6])) for op in rows]
+                       for rows in operations[offset:offset+4]]
+            route_ids = [[ids[int(node)] for node in route] for route in routes[offset:offset+4]]
+            reason = 'dispatch_deadlock' if any(len(rows) for rows in compact) else 'initial_tcp_conflict'
+            self._remember_tcp_failure(reason,route_ids,compact)
 
     def observe_tcp_native(self, native, routes, ids):
         """Observe this existing kernel return; never schedule or change fitness."""
@@ -414,7 +451,8 @@ class CommonBaselineEvaluator:
             self.tcp_diagnostics['initialization_accounting_snapshot'] = dict(
                 reference_calls=self.accounting.reference_calls,
                 initial_tcp_conflict=self.accounting.initial_tcp_conflict,
-                dispatch_deadlock=self.accounting.dispatch_deadlock,native_feasible=self.accounting.native_feasible)
+                dispatch_deadlock=self.accounting.dispatch_deadlock,native_feasible=self.accounting.native_feasible,
+                local_search_time=self.accounting.local_search_time)
         self.tcp_phase = 'search'
 
     @property
@@ -712,6 +750,10 @@ class CommonBaselineEvaluator:
             tcp_diagnostics=({**self.tcp_diagnostics, 'available':True,
                 'initialization_feasible':initial_candidate is not None,'final_feasible':best is not None,
                 'initial_reference_calls':initial_reference_calls,
-                'search_reference_calls':self.accounting.reference_calls-initial_reference_calls}
+                'search_reference_calls':self.accounting.reference_calls-initial_reference_calls,
+                'initialization_vnd_runtime_s':self.tcp_diagnostics.get('initialization_accounting_snapshot',{}).get(
+                    'local_search_time',self.accounting.local_search_time),
+                'search_vnd_runtime_s':self.accounting.local_search_time-self.tcp_diagnostics.get(
+                    'initialization_accounting_snapshot',{}).get('local_search_time',self.accounting.local_search_time)}
                 if self.config.tcp_constraints else None),
         )

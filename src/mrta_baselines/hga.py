@@ -8,6 +8,7 @@ from typing import Mapping, Sequence
 
 import numpy as np
 from numba import njit
+from numba.typed import List as NativeList
 from mrta_reference.tcp_scheduler import numeric_parameters, tcp_event_arrays, tcp_fixed_arrays, initial_pair_conflict
 from mrta_reference.scope import TCP_EVENT_POLICY_ID
 
@@ -47,6 +48,7 @@ from .common import (
     EvaluatedCandidate,
     canonical_config_hash,
     iafgi_motion_risk, iafgi_start_risk,
+    tcp_operation_progress,
 )
 
 
@@ -1467,6 +1469,8 @@ def _insert_fixed_oriented(node, routes, directions, eligible, travel, processin
                 partner[k] = True
                 lo,hi,first = min(lo,starts[old]),max(hi,stops[old]),min(first,k)
         union = lookup[lo,hi]
+        if union < 0 or not eligible[union,r]:
+            continue
         keep = np.where(~partner)[0]
         route,bits = routes[r][keep],directions[r][keep]
         base = _oriented_route_cost(route,bits,travel,processing)
@@ -1700,14 +1704,75 @@ def _fixed_move_merges(a, b, ru, rv, current, robot, position, atom_node, starts
 
 
 @njit
+def _vnd_tcp_state():
+    # Slots: selected timeline, first failure, most advanced failure.
+    operations,routes = NativeList(),NativeList()
+    for _ in range(12):
+        operations.append(np.empty((0,9)))
+        routes.append(np.empty(0,np.int64))
+    return np.full(4,np.nan),operations,routes,np.zeros(4),np.zeros(4,np.int64)
+
+
+@njit
+def _vnd_tcp_current(state,value,operations,routes,completion):
+    state[0][0],state[0][3] = value,1.
+    state[3][:] = completion
+    for r in range(4):
+        state[1][r],state[2][r] = operations[r],routes[r]
+
+
+@njit
+def _vnd_tcp_observe(state,value,operations,routes):
+    nonempty,total = False,0
+    for r in range(4):
+        nonempty = nonempty or len(operations[r])>0
+        total += len(routes[r])
+    outcome = 3 if math.isnan(value) else 2 if math.isfinite(value) else 1 if nonempty else 0
+    state[4][outcome] += 1
+    if outcome not in (0,1):
+        return
+    progress = tcp_operation_progress(operations,total)
+    for slot in (1,2):
+        offset = slot*4
+        keep = math.isnan(state[0][slot])
+        if slot==2 and not keep:
+            old_total = 0
+            for r in range(4):old_total += len(state[2][offset+r])
+            keep = progress > tcp_operation_progress(state[1][offset:offset+4],old_total)
+        if keep:
+            state[0][slot] = value
+            for r in range(4):
+                state[1][offset+r],state[2][offset+r] = operations[r],routes[r]
+
+
+@njit
+def _vnd_tcp_candidate(state,routes,bits,points,processing,parameters):
+    value,operations,completion = tcp_fixed_arrays(routes,bits,points,processing,parameters)
+    _vnd_tcp_observe(state,value,operations,routes)
+    if math.isfinite(value):
+        accept = True  # The route-cost improvement was screened by the caller.
+    elif math.isfinite(state[0][0]) or math.isnan(value):
+        accept = False
+    else:
+        total,old_total = 0,0
+        for r in range(4):
+            total += len(routes[r]);old_total += len(state[2][r])
+        accept = tcp_operation_progress(operations,total) > tcp_operation_progress(state[1][:4],old_total)
+    if accept:
+        _vnd_tcp_current(state,value,operations,routes,completion)
+    return accept
+
+
+@njit
 def _vnd_oriented_arrays(routes, directions, travel, processing, points, eligible, parent_index,
                            nearest, parameters, alpha, max_passes, candidate_cap, scratch,
                            move_cache_hits=None, use_schedule_bound=True, route_objective=False,
-                           teacher_trace=None, fixed_starts=None, fixed_stops=None, fixed_lookup=None):
+                           teacher_trace=None, fixed_starts=None, fixed_stops=None, fixed_lookup=None,
+                           native_state=None):
     """Complete oriented M1--M6, using coordinated or route-cycle Cmax.
 
-    Route-cycle mode never schedules a candidate. Coordinated mode retains its
-    native rejected-pair progress rule for nonfinite objectives.
+    TCP route-cycle mode screens costs before native feasibility/progress.
+    Historical route-cycle and coordinated modes keep their existing rules.
     """
     # Fixed-priority prefix bounds are invalid under four-robot dispatch.
     # Processing/travel lower bounds below remain valid for both policies.
@@ -1718,6 +1783,12 @@ def _vnd_oriented_arrays(routes, directions, travel, processing, points, eligibl
     dirty, pairs = np.ones(4, np.bool_), np.zeros(2)
     failures = np.full((4, 2), np.nan)
     score, rejected = np.inf, 0
+    tcp_mode = route_objective and len(parameters)>6
+    tcp_state = _vnd_tcp_state() if native_state is None else native_state
+    if tcp_mode and tcp_state[0][3] != 1.:
+        value,tcp_ops,completion = tcp_fixed_arrays(current,bits,points,processing,parameters)
+        _vnd_tcp_observe(tcp_state,value,tcp_ops,current)
+        _vnd_tcp_current(tcp_state,value,tcp_ops,current,completion)
     if not route_objective:
         score, ops, pairs, nominal, follows = _fixed_native_update(
             current, bits, points, processing, parameters, ops, pairs, nominal, follows, dirty, np.inf,
@@ -1792,10 +1863,34 @@ def _vnd_oriented_arrays(routes, directions, travel, processing, points, eligibl
                                      candidates, candidate_counts)
         improved = False
         for move in range(1, 7):
-            for k in range(candidate_counts[move - 1]):
-                u, v = candidates[move - 1, k, 0], candidates[move - 1, k, 1]
-                ru, iu = robot[u], position[u]
-                rv, iv = robot[v], position[v]
+            slots = 0
+            if tcp_mode and move==1:
+                for target in range(4):
+                    if target!=longest:
+                        slots += 2*(lengths[target]+1)
+            count = lengths[longest]*slots if tcp_mode and move==1 else candidate_counts[move-1]
+            for k in range(count):
+                move_bit = -1
+                if tcp_mode and move==1:
+                    ru,iu = longest,k//slots
+                    u = current[ru][iu]
+                    remaining = k%slots
+                    rv = 0
+                    for target in range(4):
+                        if target==ru:
+                            continue
+                        width = 2*(lengths[target]+1)
+                        if remaining<width:
+                            rv=target;break
+                        remaining-=width
+                    iv,move_bit = remaining//2-1,remaining%2
+                    v = current[rv][iv] if iv>=0 else u
+                    if not eligible[u,rv]:
+                        continue
+                else:
+                    u, v = candidates[move - 1, k, 0], candidates[move - 1, k, 1]
+                    ru, iu = robot[u], position[u]
+                    rv, iv = robot[v], position[v]
                 if candidate_cap > 0 and operations >= candidate_cap:
                     return current, bits, score, operations, accepted, False, True, rejected
                 operations += 1
@@ -1822,6 +1917,62 @@ def _vnd_oriented_arrays(routes, directions, travel, processing, points, eligibl
                         continue
                     merge_needed = _fixed_move_merges(a_fixed,b_fixed,ru,rv,current,robot,position,
                         atom_node,fixed_starts,fixed_stops,fixed_lookup)
+                if tcp_mode:
+                    seg_a,seg_b = _move_segments(current,move,ru,iu,rv,iv)
+                    # Prefix qualification and route deltas precede allocation
+                    # and every actual TCP call. Merging needs exact costs.
+                    if not merge_needed:
+                        cu = _oriented_segment_cost(seg_a,ru,scratch,travel,parent_index)
+                        cv = 0. if move==4 else _oriented_segment_cost(seg_b,rv,scratch,travel,parent_index)
+                        if move==1 and move_bit!=bits[ru][iu]:
+                            if iv>=0:
+                                old = current[rv][iv]
+                                cv += travel[old,u,bits[rv][iv],move_bit]-travel[old,u,bits[rv][iv],bits[ru][iu]]
+                            if iv+1<lengths[rv]:
+                                following = current[rv][iv+1]
+                                cv += travel[u,following,move_bit,bits[rv][iv+1]]-travel[u,following,bits[ru][iu],bits[rv][iv+1]]
+                        lower = max(cu,cv)
+                        for r in range(4):
+                            if r!=ru and (move==4 or r!=rv):
+                                lower=max(lower,costs[r])
+                        if not math.isfinite(lower) or lower>score+1.e-8*max(1.,abs(score)):
+                            continue
+                    candidate,candidate_bits = list(current),list(bits)
+                    candidate[ru] = _materialize_segments(seg_a,current)
+                    candidate_bits[ru] = _materialize_directions(seg_a,bits)
+                    if move!=4:
+                        candidate[rv] = _materialize_segments(seg_b,current)
+                        candidate_bits[rv] = _materialize_directions(seg_b,bits)
+                    if move==1:
+                        candidate_bits[rv][iv+1] = move_bit
+                    if merge_needed:
+                        candidate,candidate_bits = _merge_fixed_arrays(candidate,candidate_bits,fixed_starts,fixed_stops,fixed_lookup)
+                    legal,value,changed = True,0.,False
+                    for r in range(4):
+                        for node in candidate[r]:
+                            if not eligible[node,r]:legal=False
+                        value=max(value,_oriented_route_cost(candidate[r],candidate_bits[r],travel,processing))
+                        if (len(candidate[r])!=len(current[r]) or
+                            not np.array_equal(candidate[r],current[r]) or
+                            not np.array_equal(candidate_bits[r],bits[r])):changed=True
+                    if not legal or not changed or not math.isfinite(value):
+                        continue
+                    # A deadlocked incumbent may advance with an equal route
+                    # cost, using exactly the existing POST/ratio/time order.
+                    if math.isfinite(tcp_state[0][0]):
+                        if value>=score-1.e-8:continue
+                    elif value>score+1.e-8*max(1.,abs(score)):
+                        continue
+                    if move_cache_hits is not None and len(move_cache_hits)>3:
+                        move_cache_hits[3]+=1
+                    if _vnd_tcp_candidate(tcp_state,candidate,candidate_bits,points,processing,parameters):
+                        if teacher_trace is not None:
+                            _trace_vnd_action(teacher_trace,trace_slot,move,u,v,ru,iu,rv,iv,operations,True)
+                        current,bits,score = candidate,candidate_bits,value
+                        dirty[:]=True
+                        accepted+=1;improved=True
+                        break
+                    continue
                 if fixed_starts is not None and merge_needed:
                     # Old unmerged interval bounds can overestimate setup and
                     # travel after a union. Materialize the original M1--M6
@@ -2862,6 +3013,7 @@ class _NumericIndividual:
     edges: np.ndarray
     directions: list | None = None
     rejected_pairs: int = 0
+    native: tuple | None = None
 
 
 def _remember_vnd(cache, identity, result_identity, individual):
@@ -3046,7 +3198,8 @@ def _run_hga_oriented_native(parents, config, settings, *, seed, scope, checkpoi
     last_progress = time.perf_counter()
 
     route_objective = settings.vnd_objective == 'ROUTE_CYCLE'
-    reuse_native=config.tcp_constraints and (initialization_only or init_mode=='iafgi')
+    reuse_native=config.tcp_constraints
+    tcp_vnd=config.tcp_constraints and route_objective
 
     def initial_native(routes,directions):
         return evaluator.native_initial_result(routes,workspace.travel,workspace.processing,
@@ -3080,6 +3233,10 @@ def _run_hga_oriented_native(parents, config, settings, *, seed, scope, checkpoi
         unique = previous is None
         if unique:
             hits = np.zeros(4, np.int64)
+            native_state = _vnd_tcp_state() if tcp_vnd else None
+            if tcp_vnd and evaluator.tcp_phase=='initialization':
+                original_native=initial_native(routes,directions)
+                _vnd_tcp_current(native_state,original_native[0],original_native[2],routes,original_native[3])
             trace = (vnd_observer.begin(workspace,selected,evaluator.elapsed,accounting.candidate_count)
                      if vnd_observer is not None else None)
             result, bits, score, operations, _, pass_hit, candidate_hit, rejected = _vnd_oriented_arrays(
@@ -3088,7 +3245,10 @@ def _run_hga_oriented_native(parents, config, settings, *, seed, scope, checkpoi
                 settings.vnd_max_passes or 0, settings.vnd_candidate_cap or 0, workspace.oriented_scratch, hits,
                 route_objective=route_objective,teacher_trace=trace,
                 fixed_starts=workspace.fixed_starts, fixed_stops=workspace.fixed_stops,
-                fixed_lookup=workspace.fixed_lookup)
+                fixed_lookup=workspace.fixed_lookup,native_state=native_state)
+            if tcp_vnd:
+                accounting.reference_calls += int(sum(native_state[4]))
+                evaluator.observe_tcp_vnd(native_state,workspace.ids)
             if trace is not None:
                 vnd_observer.end(workspace,selected,trace)
             accounting.cheap_candidate_operations += operations
@@ -3106,6 +3266,8 @@ def _run_hga_oriented_native(parents, config, settings, *, seed, scope, checkpoi
             encoded = [2 * r + d for r, d in zip(result, bits)]
             previous = _NumericIndividual(result, selected.copy(), float(score), lower, terminal,
                                            _numeric_edges(encoded, 2 * len(workspace.processing)), bits, rejected)
+            if tcp_vnd:
+                previous.native=(float(native_state[0][0]),bits,list(native_state[1][:4]),native_state[3].copy())
             if not route_objective:
                 _remember_vnd(cache, identity, terminal, previous)
         else:
@@ -3117,7 +3279,9 @@ def _run_hga_oriented_native(parents, config, settings, *, seed, scope, checkpoi
         if route_objective:
             # Exactly one complete fixed-gene native evaluation per improved
             # individual, including VND cache hits. The best recorder reuses it.
-            if reuse_native and evaluator.tcp_phase=='initialization':
+            if tcp_vnd:
+                native=previous.native
+            elif reuse_native and evaluator.tcp_phase=='initialization':
                 native=initial_native(previous.routes,previous.directions)
             else:
                 started = time.perf_counter()
@@ -3291,7 +3455,8 @@ def _run_hga_oriented_native(parents, config, settings, *, seed, scope, checkpoi
         initial_candidate=initial_candidate, initial_reference_calls=initial_calls,
         diagnostics=((
             'explicit oriented genes; complete route-cycle M1-M6 VND; native coordinated population selection',
-            'one fixed-gene native evaluation per complete individual; no internal NATIVE') if route_objective else (
+            ('qualified route-cost proposals checked by shared TCP kernel; final native arrays reused'
+             if tcp_vnd else 'one fixed-gene native evaluation per complete individual; no internal NATIVE')) if route_objective else (
             'explicit oriented genes; complete M1-M6 VND; same fixed-gene native Cmax in VND and population',
             'only native rejected-pair progress breaks nonfinite-Cmax ties; no internal NATIVE')))
 
