@@ -20,6 +20,165 @@ def _hga_spacing_runner():
     return module
 
 
+def _hga500_runner(monkeypatch):
+    import importlib
+    from pathlib import Path
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1]/'scripts'))
+    return importlib.import_module('run_hga_iafgi_spacing_500')
+
+
+def _hga500_raw(index=1):
+    return dict(layout_id=f'hga_iafgi_0p5_{index:04d}',geometry_seed=202611290000+index,
+        parts=[{}],parents=[dict(parent_id='a',start=[1.,10.],end=[2.,10.])])
+
+
+def _hga500_row(m,raw,method,feasible=True,reason='dispatch_deadlock'):
+    row=m.base_row(raw,method)
+    row.update(status='FEASIBLE' if feasible else 'NO_FEASIBLE_AFTER_FULL_BUDGET',
+        iterations=200000,termination_reason='ITERATION_LIMIT',initial_feasible=0,
+        final_deadlock=int(not feasible and reason=='dispatch_deadlock'),
+        terminal_failure_reason='' if feasible else reason,atomic_task_count=1,
+        initialization_native_evaluations=40,initialization_initial_tcp_conflict=0,
+        initialization_dispatch_deadlock=40,initialization_feasible_evaluations=0,initialization_numeric_failure=0,
+        search_native_evaluations=200000,search_dispatch_deadlock=199000 if feasible else 200000,
+        search_initial_tcp_conflict=0,search_feasible_evaluations=1000 if feasible else 0,search_numeric_failure=0,
+        coordination_calls=200040,native_cmax_s=100. if feasible else '',runtime_s=20.,
+        initialization_runtime_s=1.,worker_peak_rss_mb=600.)
+    return row
+
+
+def _hga500_paths(monkeypatch,m,tmp_path):
+    monkeypatch.setattr(m,'RESULTS',tmp_path)
+    monkeypatch.setattr(m,'CSV_PATH',tmp_path/'experiment.csv')
+    monkeypatch.setattr(m,'SUMMARY_PATH',tmp_path/'summary.md')
+
+
+def test_hga500_full_worker_calls_both_modes_and_keeps_candidate_deadlock_separate(monkeypatch):
+    import math
+    from dataclasses import asdict
+    from types import SimpleNamespace
+    m=_hga500_runner(monkeypatch);raw=_hga500_raw();calls=[]
+    def forbidden(*a,**kw):
+        raise AssertionError('wrapper must not schedule a second time')
+    monkeypatch.setattr(m,'priority_schedule',forbidden)
+    def run(parents,config,settings,**kw):
+        calls.append(kw)
+        assert asdict(settings)==dict(mu=20,lambda_size=10,alpha=20,max_iterations=200000,
+            initialization_reference_limit=20,vnd_max_passes=None,vnd_candidate_cap=None,
+            pattern_mutation_probability=.15,direction_encoding='EXPLICIT',vnd_objective='ROUTE_CYCLE')
+        assert config is m.CONFIG and kw['scope'] is m.SCOPE and kw['seed']==20261129
+        assert kw['time_limit']==math.inf and kw['checkpoints']==() and kw['certify'] is False
+        assert kw['initialization_only'] is False and kw['candidate_evaluator'] is forbidden
+        assert len(kw['fixed_taskset'].tasks)==1
+        feasible=kw['init_mode']=='iafgi'
+        return SimpleNamespace(iterations=200000,termination_reason='ITERATION_LIMIT',certifier_calls=0,
+            schedule=SimpleNamespace(feasible=True,cmax=100.) if feasible else None,
+            reference_calls=200040,actual_runtime=20.,initialization_time=1.,tcp_diagnostics=dict(
+                initialization_feasible=False,terminal_failure=dict(reason='dispatch_deadlock'),
+                initialization=dict(native_evaluations=40,dispatch_deadlock=40,initial_tcp_conflict=0,feasible=0,numeric_failure=0),
+                search=dict(native_evaluations=200000,dispatch_deadlock=199000 if feasible else 200000,
+                    initial_tcp_conflict=0,feasible=1000 if feasible else 0,numeric_failure=0)))
+    monkeypatch.setattr(m,'run_adapted_hga',run)
+    original=m.run_job((raw,'HGA-original'));iafgi=m.run_job((raw,'HGA-IAFGI'))
+    assert [kw['init_mode'] for kw in calls]==['original','iafgi']
+    assert m.complete_row(original) and m.complete_row(iafgi)
+    assert original['final_deadlock']==1 and original['status']=='NO_FEASIBLE_AFTER_FULL_BUDGET'
+    assert iafgi['search_dispatch_deadlock']==199000 and iafgi['final_deadlock']==0 and iafgi['status']=='FEASIBLE'
+
+
+def test_hga500_errors_and_incomplete_runs_are_not_experimental_failures(monkeypatch,tmp_path):
+    from types import SimpleNamespace
+    m=_hga500_runner(monkeypatch);_hga500_paths(monkeypatch,m,tmp_path);raw=_hga500_raw()
+    counts=dict(native_evaluations=0,dispatch_deadlock=0,initial_tcp_conflict=0,feasible=0,numeric_failure=0)
+    monkeypatch.setattr(m,'run_adapted_hga',lambda *a,**kw:SimpleNamespace(iterations=0,
+        termination_reason='INITIALIZATION_ONLY',certifier_calls=0,schedule=None,reference_calls=0,
+        actual_runtime=1.,initialization_time=1.,tcp_diagnostics=dict(initialization_feasible=False,
+            terminal_failure=dict(reason='dispatch_deadlock'),initialization=counts,search=counts)))
+    row=m.run_job((raw,'HGA-original'))
+    assert row['status']=='INCOMPLETE' and row['final_deadlock']==0 and not m.complete_row(row)
+    def broken(*a,**kw):
+        raise ValueError('deliberate test error')
+    monkeypatch.setattr(m,'run_adapted_hga',broken)
+    error=m.run_job((raw,'HGA-IAFGI'))
+    assert error['status']=='ERROR' and error['final_deadlock']==0
+    m.ensure_csv()
+    for saved in (row,error):m.append_row(m.CSV_PATH.stem,saved,directory=m.RESULTS,fieldnames=m.FIELDS)
+    stats=m.summarize([raw])
+    assert stats['paired_completed']==0
+    for group in stats['methods'].values():
+        assert group['completed']==group['feasible']==group['final_deadlock']==0
+        assert group['feasible_rate'] is None and group['final_deadlock_rate'] is None
+
+
+def test_hga500_summary_uses_matched_final_outcomes_and_phase_denominators(monkeypatch,tmp_path):
+    m=_hga500_runner(monkeypatch);_hga500_paths(monkeypatch,m,tmp_path)
+    layouts=[_hga500_raw(i) for i in range(1,5)];m.ensure_csv()
+    outcomes=((True,True),(False,True),(True,False),(False,False))
+    for raw,(original,iafgi) in zip(layouts,outcomes):
+        for method,feasible in zip(m.METHODS,(original,iafgi)):
+            reason='initial_tcp_conflict' if raw is layouts[-1] and method=='HGA-original' else 'dispatch_deadlock'
+            row=_hga500_row(m,raw,method,feasible,reason)
+            m.append_row(m.CSV_PATH.stem,row,directory=m.RESULTS,fieldnames=m.FIELDS)
+    summary=m.summarize(layouts)
+    assert summary['paired_completed']==4 and set(summary['pairs'].values())=={1}
+    assert len(summary['pairs'])==4 and summary['feasible_change_pp']==0.
+    assert summary['final_deadlock_change_pp']==25.
+    a,b=summary['methods'].values()
+    assert a['feasible_rate']==b['feasible_rate']==.5
+    assert a['final_deadlock_rate']==.25 and b['final_deadlock_rate']==.5
+    assert a['phases']['search']['native_evaluations']==800000
+    assert a['phases']['search']['dispatch_deadlock_rate']==798000/800000
+    assert '尚未完成两组各500次完整运行' in m.SUMMARY_PATH.read_text(encoding='utf-8')
+
+
+def test_hga500_resume_uses_completed_keys_repairs_tail_and_has_no_three_worker_cap(monkeypatch,tmp_path):
+    import pytest
+    from concurrent.futures import Future
+    m=_hga500_runner(monkeypatch);_hga500_paths(monkeypatch,m,tmp_path)
+    monkeypatch.setattr(m,'COUNT',2);monkeypatch.setattr(m.os,'cpu_count',lambda:128)
+    monkeypatch.setattr(m,'available_memory_mb',lambda:100000.)
+    layouts=[_hga500_raw(1),_hga500_raw(2)];m.ensure_csv()
+    first=_hga500_row(m,layouts[0],'HGA-original')
+    m.append_row(m.CSV_PATH.stem,first,directory=m.RESULTS,fieldnames=m.FIELDS)
+    with m.CSV_PATH.open('ab') as stream:stream.write(b'interrupted final row')
+    calls=[];sizes=[]
+    def job(item):
+        calls.append((item[0]['layout_id'],item[1]));return _hga500_row(m,*item)
+    monkeypatch.setattr(m,'run_job',job)
+    class Pool:
+        def __init__(self,max_workers):sizes.append(max_workers)
+        def submit(self,function,item):
+            result=Future();result.set_result(function(item));return result
+        def shutdown(self,**kwargs):pass
+    monkeypatch.setattr(m,'ProcessPoolExecutor',Pool)
+    m.run_experiment(layouts,40)
+    assert sizes==[40] and len(calls)==3 and len(set(calls))==3
+    assert (layouts[0]['layout_id'],'HGA-original') not in calls
+    assert len(m.read_results(layouts)[0])==4
+    assert b'interrupted final row' not in m.CSV_PATH.read_bytes()
+    m.run_experiment(layouts,40)
+    assert len(calls)==3
+    with pytest.raises(ValueError,match='1..40'):
+        m.cpu_limit(56)
+
+
+def test_hga500_generator_passes_spacing_without_changing_packing_defaults(monkeypatch):
+    from pathlib import Path
+    from types import SimpleNamespace
+    m=_hga500_runner(monkeypatch);calls=[];raw=_hga500_raw()
+    def pack(parts,seed,*,spacing):
+        calls.append((parts,seed,spacing));return ['placement']
+    packing=SimpleNamespace(SPACING=.3,pack_platform=pack,dataset_record=lambda *args:raw)
+    monkeypatch.setattr(m,'_packing',packing,raising=False)
+    monkeypatch.setattr(m,'_parts',['TRAIN part'],raising=False)
+    monkeypatch.setattr(m,'_welds',{},raising=False)
+    monkeypatch.setattr(m,'_workbook',Path('C_layout_geometry.xlsx'),raising=False)
+    checked=[];monkeypatch.setattr(m,'check_geometry',lambda record:checked.append(record))
+    assert m.generate_layout((raw['layout_id'],raw['geometry_seed'])) is raw
+    assert calls==[(['TRAIN part'],raw['geometry_seed'],.5)] and checked==[raw]
+    assert packing.SPACING==.3
+
+
 def test_hga_spacing_job_preserves_full_budget_and_phase_statistics(monkeypatch):
     import json
     import math

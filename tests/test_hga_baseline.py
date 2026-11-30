@@ -15,6 +15,24 @@ def _iafgi_hga_fixture():
     return ts,w
 
 
+def test_hga500_iafgi_continues_into_evolution_and_existing_vnd():
+    import math
+    import mrta_baselines.hga as h
+    from mrta_reference.model import TCP_SCIENTIFIC_CONFIG_V1
+    from mrta_reference.scope import TCP_SCOPE_V1
+    ts,_=_iafgi_hga_fixture()
+    # A four-task unit fixture, never one of the formal 500 layouts.
+    settings=h.AdaptedHGAConfig(mu=2,lambda_size=2,alpha=2,max_iterations=4,
+        initialization_reference_limit=2,vnd_objective='ROUTE_CYCLE')
+    result=h.run_adapted_hga(ts.parents,TCP_SCIENTIFIC_CONFIG_V1,settings,seed=20261129,
+        time_limit=math.inf,scope=TCP_SCOPE_V1,checkpoints=(),certify=False,
+        candidate_evaluator=h.priority_schedule,fixed_taskset=ts,init_mode='iafgi',initialization_only=False)
+    assert result.iterations==4 and result.termination_reason=='ITERATION_LIMIT'
+    assert result.accounting['vnd_unique_calls']+result.accounting['vnd_cache_hits']==settings.mu+4
+    assert result.tcp_diagnostics['search']['native_evaluations']==4
+    assert result.reference_calls-result.initial_reference_calls==4 and result.certifier_calls==0
+
+
 def test_iafgi_hga_mrv_coverage_and_uncertain_risk_is_not_hard_mask():
     import numpy as np
     import random
