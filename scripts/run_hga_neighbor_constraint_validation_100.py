@@ -5,7 +5,6 @@ import argparse
 from collections import Counter
 from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
 import csv
-from dataclasses import asdict
 from itertools import combinations
 import math
 from pathlib import Path
@@ -145,7 +144,7 @@ def history_rows():
             detail=json.loads(row.get('diagnostic') or '{}')
             if detail.get('scientific_parameters')!=CONFIG.scientific_mapping() or detail.get('evaluation_policy')!=SCOPE.reference_scheduler_policy_id:
                 continue
-            if json.loads(row.get('parameters') or '{}')!=asdict(SETTINGS):continue
+            if not base.matching_parameters(row.get('parameters') or '{}',SETTINGS):continue
             if row['status'] not in ('FEASIBLE','NO_FEASIBLE_AFTER_FULL_BUDGET','TIME_LIMIT_NO_FEASIBLE'):continue
             history[.3,row['layout_id'],'HGA-original',SEED]=row
     path=ROOT/'results/tcp_event_v1/hga_iafgi_spacing_0p5_500.csv'

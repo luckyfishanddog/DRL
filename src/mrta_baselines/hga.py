@@ -69,13 +69,16 @@ class AdaptedHGAConfig:
     pattern_mutation_probability: float = 0.15
     direction_encoding: str = "EXPLICIT"
     vnd_objective: str = "COORDINATED"
+    vnd_tcp_candidate_cap: int | None = None
 
     def __post_init__(self) -> None:
         if min(self.mu, self.lambda_size, self.alpha, self.max_iterations) <= 0:
             raise ValueError("HGA integer parameters must be positive")
         if self.initialization_reference_limit <= 0:
             raise ValueError("initialization_reference_limit must be positive")
-        if any(x is not None and x <= 0 for x in (self.vnd_max_passes, self.vnd_candidate_cap)):
+        if any(x is not None and x <= 0 for x in (
+            self.vnd_max_passes, self.vnd_candidate_cap, self.vnd_tcp_candidate_cap
+        )):
             raise ValueError("VND bounds must be positive")
         if not 0.0 <= self.pattern_mutation_probability <= 1.0:
             raise ValueError("pattern_mutation_probability must be in [0,1]")
@@ -1768,7 +1771,7 @@ def _vnd_oriented_arrays(routes, directions, travel, processing, points, eligibl
                            nearest, parameters, alpha, max_passes, candidate_cap, scratch,
                            move_cache_hits=None, use_schedule_bound=True, route_objective=False,
                            teacher_trace=None, fixed_starts=None, fixed_stops=None, fixed_lookup=None,
-                           native_state=None):
+                           native_state=None, tcp_candidate_cap=0):
     """Complete oriented M1--M6, using coordinated or route-cycle Cmax.
 
     TCP route-cycle mode screens costs before native feasibility/progress.
@@ -1819,6 +1822,7 @@ def _vnd_oriented_arrays(routes, directions, travel, processing, points, eligibl
     candidates = np.empty((6, len(active_ids) * alpha, 2), np.int64)
     candidate_counts = np.zeros(6, np.int64)
     passes, operations, accepted = 0, 0, 0
+    tcp_candidates = 0  # One budget across all passes and M1--M6.
     atom_node = np.empty(0,np.int64) if fixed_lookup is None else np.empty(fixed_lookup.shape[0],np.int64)
     while True:
         if max_passes > 0 and passes >= max_passes:
@@ -1965,12 +1969,18 @@ def _vnd_oriented_arrays(routes, directions, travel, processing, points, eligibl
                         continue
                     if move_cache_hits is not None and len(move_cache_hits)>3:
                         move_cache_hits[3]+=1
+                    tcp_candidates += 1
                     if _vnd_tcp_candidate(tcp_state,candidate,candidate_bits,points,processing,parameters):
                         if teacher_trace is not None:
                             _trace_vnd_action(teacher_trace,trace_slot,move,u,v,ru,iu,rv,iv,operations,True)
                         current,bits,score = candidate,candidate_bits,value
                         dirty[:]=True
                         accepted+=1;improved=True
+                    # The candidate's TCP decision and native state are final
+                    # before returning, including when this last call rejects.
+                    if tcp_candidate_cap > 0 and tcp_candidates >= tcp_candidate_cap:
+                        return current, bits, score, operations, accepted, False, False, rejected
+                    if improved:
                         break
                     continue
                 if fixed_starts is not None and merge_needed:
@@ -3245,7 +3255,8 @@ def _run_hga_oriented_native(parents, config, settings, *, seed, scope, checkpoi
                 settings.vnd_max_passes or 0, settings.vnd_candidate_cap or 0, workspace.oriented_scratch, hits,
                 route_objective=route_objective,teacher_trace=trace,
                 fixed_starts=workspace.fixed_starts, fixed_stops=workspace.fixed_stops,
-                fixed_lookup=workspace.fixed_lookup,native_state=native_state)
+                fixed_lookup=workspace.fixed_lookup,native_state=native_state,
+                tcp_candidate_cap=settings.vnd_tcp_candidate_cap or 0)
             if tcp_vnd:
                 accounting.reference_calls += int(sum(native_state[4]))
                 evaluator.observe_tcp_vnd(native_state,workspace.ids)

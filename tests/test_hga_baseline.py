@@ -123,7 +123,8 @@ def test_neighbor_constraints_merged_original_and_iafgi_insertion_qualify_union(
     assert len(options)>0 and set(options[:,0])=={1.}
 
 
-def test_neighbor_constraints_full_hga_reuses_initial_and_final_native_arrays(monkeypatch):
+@pytest.mark.parametrize('tcp_cap',(None,2))
+def test_neighbor_constraints_full_hga_reuses_initial_and_final_native_arrays(monkeypatch,tcp_cap):
     import math
     import mrta_baselines.hga as h
     import mrta_baselines.wag_vns as wag
@@ -138,7 +139,7 @@ def test_neighbor_constraints_full_hga_reuses_initial_and_final_native_arrays(mo
     monkeypatch.setattr(wag,'_priority_arrays',native)
     monkeypatch.setattr(h,'_priority_arrays',forbidden)
     settings=h.AdaptedHGAConfig(mu=2,lambda_size=2,alpha=2,max_iterations=3,
-        initialization_reference_limit=2,vnd_objective='ROUTE_CYCLE')
+        initialization_reference_limit=2,vnd_objective='ROUTE_CYCLE',vnd_tcp_candidate_cap=tcp_cap)
     result=h.run_adapted_hga(ts.parents,TCP_SCIENTIFIC_CONFIG_V1,settings,seed=20261129,
         time_limit=math.inf,scope=TCP_SCOPE_V1,checkpoints=(),certify=False,
         candidate_evaluator=h.priority_schedule,fixed_taskset=ts,init_mode='original')
@@ -147,6 +148,97 @@ def test_neighbor_constraints_full_hga_reuses_initial_and_final_native_arrays(mo
     assert sum(op.kind.value=='WELD' for op in result.schedule.operations)==len(ts.tasks)
     assert len(keys)==len(set(keys)) and len(keys)<=settings.mu
     assert sum(result.tcp_diagnostics[phase]['native_evaluations'] for phase in ('initialization','search'))==result.reference_calls
+    if tcp_cap is not None:
+        assert result.accounting['vnd_native_candidate_evaluations']<=tcp_cap*result.accounting['vnd_unique_calls']
+
+
+@pytest.mark.parametrize('cached_baseline',(False,True))
+@pytest.mark.parametrize('second_accept',(False,True))
+@pytest.mark.parametrize('tcp_cap',(None,2))
+def test_vnd_tcp_budget_spans_passes_and_returns_last_accepted_native(
+        monkeypatch,cached_baseline,second_accept,tcp_cap):
+    import numpy as np
+    import mrta_baselines.hga as h
+    from mrta_reference.model import TCP_SCIENTIFIC_CONFIG_V1
+    from mrta_reference.tcp_scheduler import numeric_parameters
+    routes=[np.arange(8,dtype=np.int64),*[np.empty(0,np.int64) for _ in range(3)]]
+    bits=[np.zeros(len(route),np.int64) for route in routes]
+    travel=np.zeros((8,8,2,2));processing=np.ones(8);eligible=np.ones((8,4),np.bool_)
+    eligible[0,1]=False  # Screened proposals must not spend the TCP budget.
+    state=h._vnd_tcp_state();hits=np.zeros(4,np.int64)
+    native_calls=[];candidate_calls=[];passes=[];accepted=[]
+    original_collect=h._collect_oriented_candidates
+    original_candidate=h._vnd_tcp_candidate.py_func
+    def collect(*args):
+        passes.append(1)
+        return original_collect(*args)
+    def native(rs,ds,*unused):
+        stamp=len(native_calls)+1
+        ops=[]
+        for route,directions in zip(rs,ds):
+            rows=np.zeros((len(route),9))
+            rows[:,0]=route;rows[:,1]=directions;rows[:,6]=stamp;rows[:,8]=3.
+            ops.append(rows)
+        value=np.inf if len(candidate_calls)==2 and not second_accept else 100.-stamp
+        result=value,ops,np.full(4,float(stamp))
+        native_calls.append(result)
+        return result
+    def candidate(st,rs,ds,*args):
+        assert all(eligible[node,r] for r,route in enumerate(rs) for node in route)
+        candidate_calls.append((len(passes),h._oriented_identity(rs,ds)))
+        keep=original_candidate(st,rs,ds,*args)
+        if keep:accepted.append((candidate_calls[-1][1],native_calls[-1]))
+        return keep
+    monkeypatch.setattr(h,'_collect_oriented_candidates',collect)
+    monkeypatch.setattr(h,'_vnd_tcp_candidate',candidate)
+    monkeypatch.setattr(h,'tcp_fixed_arrays',native)
+    if cached_baseline:
+        value,ops,completion=native(routes,bits)
+        h._vnd_tcp_current(state,value,ops,routes,completion)
+    initial_calls=len(native_calls)
+    settings=h.AdaptedHGAConfig(vnd_objective='ROUTE_CYCLE',vnd_tcp_candidate_cap=tcp_cap)
+    result=h._vnd_oriented_arrays.py_func(routes,bits,travel,processing,np.zeros((8,2,2)),
+        eligible,np.arange(8),np.tile(np.arange(8),(8,1)),numeric_parameters(TCP_SCIENTIFIC_CONFIG_V1),
+        8,0,0,h._oriented_scratch(8,8),hits,route_objective=True,native_state=state,
+        tcp_candidate_cap=settings.vnd_tcp_candidate_cap or 0)
+    assert candidate_calls[0][0]==1 and candidate_calls[1][0]==2
+    assert len(candidate_calls)==hits[3]
+    assert len(native_calls)-initial_calls==len(candidate_calls)+int(not cached_baseline)
+    if tcp_cap==2:
+        assert len(candidate_calls)==2 and len(passes)==2
+        assert result[4]==1+int(second_accept)
+        assert not result[5] and not result[6]  # Independent of existing structural caps.
+    else:
+        assert len(candidate_calls)>2 and len(passes)>2
+    identity,expected=accepted[-1]
+    assert h._oriented_identity(*result[:2])==identity
+    assert tuple(tuple(map(int,route)) for route in state[2][:4])==tuple(
+        tuple(node for node,direction in route) for route in identity)
+    assert state[0][0]==expected[0]
+    for actual,wanted in zip(state[1][:4],expected[1]):np.testing.assert_array_equal(actual,wanted)
+    np.testing.assert_array_equal(state[3],expected[2])
+
+
+def test_hga_historical_parameters_missing_tcp_cap_mean_unlimited():
+    import json
+    from dataclasses import asdict,replace
+    from pathlib import Path
+    import importlib.util
+    path=Path(__file__).resolve().parents[1]/'scripts/run_hga_iafgi_spacing_500.py'
+    spec=importlib.util.spec_from_file_location('hga_budget_history',path)
+    script=importlib.util.module_from_spec(spec);spec.loader.exec_module(script)
+    legacy=asdict(script.SETTINGS);legacy.pop('vnd_tcp_candidate_cap')
+    assert script.matching_parameters(json.dumps(legacy))
+    assert script.matching_parameters(json.dumps(asdict(script.SETTINGS)))
+    assert not script.matching_parameters(json.dumps(legacy),replace(script.SETTINGS,vnd_tcp_candidate_cap=2))
+    legacy['alpha']=19
+    assert not script.matching_parameters(json.dumps(legacy))
+
+
+@pytest.mark.parametrize('cap',(0,-1))
+def test_hga_tcp_candidate_budget_must_be_positive(cap):
+    with pytest.raises(ValueError,match='VND bounds'):
+        AdaptedHGAConfig(vnd_tcp_candidate_cap=cap)
 
 
 def test_neighbor_constraints_fixed_merge_advances_deadlock_and_returns_exact_timeline():
@@ -730,6 +822,7 @@ def test_hga_defaults_preserve_paper_budget_and_disable_vnd_caps():
     assert config.initialization_reference_limit == config.mu
     assert config.vnd_candidate_cap is None
     assert config.vnd_max_passes is None
+    assert config.vnd_tcp_candidate_cap is None
 
 
 def test_m1_m6_segment_costs_match_materialized_full_route_costs():

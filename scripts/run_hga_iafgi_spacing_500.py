@@ -220,6 +220,13 @@ def ensure_csv():
             csv.DictWriter(stream,fieldnames=FIELDS).writeheader();stream.flush()
 
 
+def matching_parameters(parameters, settings=SETTINGS):
+    saved = json.loads(parameters)
+    # Historical HGA records predate the independent TCP candidate budget.
+    saved.setdefault('vnd_tcp_candidate_cap',None)
+    return saved == asdict(settings)
+
+
 def complete_row(row, *, spacing=.5):
     try:
         if not (row['method'] in METHODS and row['init_mode']==METHODS[row['method']]
@@ -228,7 +235,7 @@ def complete_row(row, *, spacing=.5):
                 and row['status'] in ('FEASIBLE','NO_FEASIBLE_AFTER_FULL_BUDGET') and not row['error']
                 and row['scientific_configuration']==CONFIG.configuration_id
                 and row['evaluation_policy']==SCOPE.reference_scheduler_policy_id
-                and json.loads(row['parameters'])==asdict(SETTINGS)):
+                and matching_parameters(row['parameters'])):
             return False
         feasible = row['status']=='FEASIBLE'
         if feasible and not (math.isfinite(float(row['native_cmax_s'])) and float(row['native_cmax_s'])>0):

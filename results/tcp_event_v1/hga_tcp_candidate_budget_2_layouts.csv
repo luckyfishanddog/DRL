@@ -1,0 +1,5 @@
+layout_id,spacing_m,atomic_task_count,vnd_tcp_candidate_cap,iterations,runtime_s,initialization_runtime_s,search_runtime_s,reference_calls,vnd_native_candidate_evaluations,search.native_evaluations,search.dispatch_deadlock,search.initial_tcp_conflict,search.feasible,final_feasible,final_deadlock,terminal_failure_reason,native_cmax_s
+scale_train_0930,0.3,150,None,200000,1911.163865200244,3.595503800082952,1907.4958371999674,200040,0,200000,48073,151927,0,0,,,
+scale_train_0930,0.3,150,2,200000,376.5438026000047,63.35126790002687,313.19253469997784,574239,382826,574179,294578,279601,0,0,1,dispatch_deadlock,
+hga_iafgi_0p5_0361,0.5,150,None,200000,971.3514312999323,1.898813399951905,969.4526178999804,200040,,200000,89432,110568,0,0,1,dispatch_deadlock,
+hga_iafgi_0p5_0361,0.5,150,2,200000,320.52484899997944,65.34688879997702,255.17796020000242,518343,345562,518283,202736,299572,15975,1,0,,6606.0360310655815
