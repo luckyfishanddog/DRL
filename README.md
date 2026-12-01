@@ -124,11 +124,13 @@ M1也可沿已有原子边界迁移合并作业的端部原子，再按新归属
 
 平台Excel读取、几何转换与原有哈希校验集中在 `src/mrta_data/platform_instances.py`；workbook/family角色与访问检查集中在 `src/mrta_data/dataset_split.py`。`data/manifests/`采用中性文件名；已保存的身份字段、历史几何路径和哈希保持原样。仓库外`../ppo`仅作为历史几何数据及生成工具的来源，现有算法不调用其中的训练代码。
 
-- 原始排样：data/weld_layout/train.jsonl、validation.jsonl、test.jsonl。
-- 固定任务及原始结果：[results/fixed_euclidean_split/](results/fixed_euclidean_split/)。
-- 新方法统一入口：[scripts/run_gnn_vns_br.py](scripts/run_gnn_vns_br.py)。
+- 原始排样：`data/weld_layout/{train,validation,test}.jsonl`；scale1000排样：`data/weld_layout/scale1000/`。
+- WAG/HGA固定任务入口：[scripts/run_fixed_taskset_experiment.py](scripts/run_fixed_taskset_experiment.py)。
+- 当前GNN模型：`models/gnn_vns_br*.pt`；owner-cf仅保留反事实历史证据。
+- 固定任务及原始结果：[results/fixed_euclidean_split/](results/fixed_euclidean_split/)，现有3000排样教师：`results/native_priority/scale3000_teachers/`。
+- GNN-VNS-BR统一入口：[scripts/run_gnn_vns_br.py](scripts/run_gnn_vns_br.py)。
 - 完整实测、配对Cmax变化及失败记录：[现有实验报告](docs/FIXED_EUCLIDEAN_SPLIT_EXPERIMENT.md)。
-- 本轮删除清单、统一调用关系与针对性测试：[原生Cmax重构报告](docs/UNIFIED_NATIVE_CMAX_REPORT.md)。
+- 原生Cmax与调度边界：[原生Cmax重构报告](docs/UNIFIED_NATIVE_CMAX_REPORT.md)；动态拆分历史报告仅保存在[归档目录](docs/archive/dynamic_split/)。
 
 准备检查和小规模监督学习使用同一入口；`--layouts`只接受不重复且实际存在的TRAIN排样ID。省略该参数才遍历全部TRAIN，Pilot必须显式指定8个排样，不执行全量训练或VALIDATION/TEST。
 
@@ -143,7 +145,7 @@ M1也可沿已有原子边界迁移合并作业的端部原子，再按新归属
 
 既有WAG/HGA和旧23维VALIDATION不重跑。此前3条TRAIN Smoke仍保存在results/new_dataset_final/gnn_vns_br_edgeaware.csv；历史数据直接查阅旧CSV和既有实验报告。当前summary打印原生路径中的汇总，不重写历史报告。
 
-动态拆分的激活、取消与切分点切换已从候选执行、生成及活动算子中移除；相关旧动态GNN搜索入口停用，必要的历史读取、几何校验和WAG/HGA共享函数保留。Scope仅移除恢复政策元数据，现有几何校验继续保留；它不能用于改变固定原子边界。
+旧动态拆分搜索入口、专用算法模块、模型、结果和训练数据已经移除；历史报告集中归档，不再作为正式运行入口。旧SA-OI-ALNS、LNS、JRRB及其逐候选评价/统计框架也已删除。固定构造仍需要的联合插入与方向邻域原语已整合进`src/mrta_search/gnn_constructor.py`；方向优化模块继续服务WAG/HGA公共评价和原生调度器。固定模式只通过`generate_taskset()`取得不可变的原子边界，机器人迁移、连续原子合并、焊缝排序、方向和调度优化均不得重新选择父焊缝拆分模式。
 
 当前在线时间包含初始化、GNN推理、原生候选评价和结果封装，最终不再追加B32。离线样本生成和训练时间单列。新增文件均位于DRL分类目录，单文件小于100MB；不生成训练样本副本、额外调度器、hash、manifest或实验身份体系。
 
@@ -306,3 +308,12 @@ GNN 仍不传会改变提前返回行为的 `pair_status` 参数。诊断单独�
 四层共同失败的 134 个排样均成功共同重现；131 个最终失败阶段完全一致，132 个决定性 WAIT 标志一致。当前主要失败环节集中在同轨固定优先级调度及其 WAIT 约束。这些记录定位了当前策略拒绝方案的环节，不能据此证明排样在其他调度策略下也物理无解。
 
 本地现有 `deadlock-diagnose` 入口已读取 completed=547、pending=0、workers=0 并复现各层汇总，未提交新的搜索任务，CSV 内容保持不变。详细机器人、操作、原生作业 ID、时间和位置保留在同一 CSV 的分支 JSON 列中，没有新增独立报告或样本副本。
+
+
+## HGA-TCP-GI：初始化插入K=2
+
+HGA专属IAFGI及其回溯实现已移除；WAG-IAFGI保留。固定任务集可显式传入init_mode="tcp_gi"：随机任务顺序与original一致，只评价前两个原始贪心插入方案的真实TCP调度，首个可行即接受，都失败按既有POST进度比较，平局保留首选。完整构造后走原repair、初评、VND和遗传进化。
+
+20组shortest=False/True的初始化配对已完成，两组均0/20可行，无共同可行初解，因此保留shortest=False。500条旧original原值保存为results/tcp_event_v1/hga_original_spacing_0p5_500.csv，原500个排样JSONL保留。
+
+本次100组严格配对通过scripts/run_hga_tcp_gi_k2_100.py执行，两组均vnd_tcp_candidate_cap=None；初始化GI的K=2不等于此前VND-K2。旧版一次完整子代TCP结果不能充当当前original对照，需在HPC跑当前original和TCP-GI各100次。20组初始化检查与正式实验在CSV中以phase分开，当前正式0/200。离线HPC运行和恢复命令见DRL_HPC_TRAIN_PACKAGE/README_HPC_CMD.md。

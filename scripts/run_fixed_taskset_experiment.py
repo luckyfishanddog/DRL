@@ -965,12 +965,13 @@ def iafgi_initialization_job(item):
     from numba import set_num_threads
     set_num_threads(1)
     method,name,ts,seed=item
+    if method!="wag_vns":raise ValueError("IAFGI initialization is WAG-only")
     print('IAFGI_INIT_START',method,name,len(ts.tasks),flush=True)
     started=time.perf_counter()
     row=dict(method=method,layout_id=name,seed=seed,init_mode='iafgi',initial_cmax_s='')
     try:
-        settings=AdaptedWAGConfig() if method=='wag_vns' else AdaptedHGAConfig(vnd_objective='ROUTE_CYCLE')
-        run=run_adapted_wag_vns if method=='wag_vns' else run_adapted_hga
+        settings=AdaptedWAGConfig()
+        run=run_adapted_wag_vns
         result=run(ts.parents,TCP_SCIENTIFIC_CONFIG_V1,settings,seed=seed,time_limit=math.inf,
             scope=TCP_SCOPE_V1,checkpoints=(),certify=False,candidate_evaluator=priority_schedule,
             fixed_taskset=ts,init_mode='iafgi',initialization_only=True)
@@ -994,7 +995,7 @@ def iafgi_initialization_job(item):
 def iafgi_ablation_summary(rows,baseline,selection):
     """Read original initialization outcomes, never substitute final-search Cmax."""
     groups=[]
-    for method in ('wag_vns','hga'):
+    for method in ('wag_vns',):
         n=len(selection[method])
         original=[]
         for name in selection[method]:
@@ -1018,8 +1019,8 @@ def iafgi_ablation_summary(rows,baseline,selection):
                 initial_tcp_conflict=sum(row['failure_reason']=='initial_tcp_conflict' for row in items),
                 cmax_n=len(costs),mean_cmax=mean(costs) if costs else None,
                 median_cmax=median(costs) if costs else None))
-    lines=['# IAFGI 初始化消融：WAG 50例 / HGA 10例','',
-        '按用户最终确认，仅新执行IAFGI-WAG 50次、IAFGI-HGA 10次，共60次。原始初始化组读取已有global_init_validation结果，不重跑原算法或后续GA/VNS。','',
+    lines=['# WAG-IAFGI 初始化消融：50例','',
+        '按用户最终确认，仅保留IAFGI-WAG 50次，HGA-IAFGI专属结果已清理。原始初始化组读取已有global_init_validation结果，不重跑原算法或后续GA/VNS。','',
         '统一PAIR_SEED=20261129，TCP_SCIENTIFIC_CONFIG_V1、TCP_SCOPE_V1及既有原生调度器。WAG沿用十层各5例，HGA沿用此前每层1例的10例子集；二者均含train_15。','',
         '## 四组结果','',
         '|算法|初始化模式|样本数|可行数/率|派工死锁数/率|初始TCP冲突数|有记录Cmax数|平均初始Cmax(s)|中位初始Cmax(s)|',
@@ -1031,17 +1032,15 @@ def iafgi_ablation_summary(rows,baseline,selection):
             f"{g['dispatch_deadlock']}/{g['target']} ({g['dispatch_deadlock']/g['target']:.1%})|{g['initial_tcp_conflict']}|{g['cmax_n']}|{avg}|{med}|")
     lines += ['',
         '原始组依据旧CSV的tcp_diagnostics.initialization_feasible与initialization分阶段计数。不能使用全程terminal_failure代替初始终局：它可能来自后续搜索。现有科学配置SETUP>0，初始冲突没有操作；初始化中存在dispatch_deadlock时，其部分操作会在原终局排序中优先于零操作初始冲突，因此按初始化阶段计数可还原失败类型。',
-        '原始WAG有12例可行初解，但旧CSV未保存其初始Cmax，故有效记录数为0，不是可行数为0。原始HGA初始可行数为0，Cmax本来就不存在。未将旧最终Cmax冒充初始Cmax；本轮不能计算原始/IAFGI配对初始Cmax差值，也不能断言初始Cmax改善或恶化。','',
+        '原始WAG有12例可行初解，但旧CSV未保存其初始Cmax，故有效记录数为0，不是可行数为0。未将旧最终Cmax冒充初始Cmax；本轮不能计算原始/IAFGI配对初始Cmax差值，也不能断言初始Cmax改善或恶化。','',
         '## 实现范围','',
         '- original仍为默认；initialization_only默认False。原始构造、GA、VNS、M1-M6及路线目标均保留。仅显式iafgi启用下述逻辑。',
-        '- HGA：动态统计静态资格与合并后的合法插入位置数，按MRV选任务；所有合法插入方向保留有限代价。排序使用路线最大代价、0.25倍代价增量及TCP软风险；风险复用既有连续tcp_conflict的单位时间运动和initial_pair_conflict，不是新硬约束。',
-        '- HGA：只保存最近2个分配决策、每步最多4个回退备选；每次构造最多4次结构回退。完整初解派工失败后最多再试2个回退完整候选，不对部分插入调度，不永久屏蔽失败的任务/机器人组合。保持20个个体，调用原workspace.repair与原VND，每个个体仍只做原有一次VND。',
         '- WAG：保留原分轨、联合负载边界和最多25个合法偏移；只用资格/固定归属作为硬筛选，柔性归属及边界候选以负载加单位时间TCP运动软风险排序。保留Nearest Addition、Farthest Insertion、2-opt、Factorial及原路线组合。',
         '- WAG：仅在整个初始化集合没有可行解且终局为dispatch_deadlock时，根据terminal_failure.next_tasks与对应完整候选，最多尝试4个定向Move/Swap分配。固定X子任务、保留任务及资格均受保护；修复后仍走原路线构造和原生评价。',
         '- 只在显式初始化路径用CommonBaselineEvaluator复用同一完整候选的原生数组，缓存包含切分、实际TCP几何、处理时长、参数和方向。失败轨迹只从已有返回中取证；没有独立认证或结束后第二次调度。',
         '- 初始化单独运行在进入GA/VNS之前返回，iterations=0。原生计数输出到控制台；CSV只保留本次要求的8个字段。初始化耗时包含工作区构造、VND/路线改进及进程内首次Numba编译。','',
         '## 配对可行性变化与判断','']
-    for method in ('wag_vns','hga'):
+    for method in ('wag_vns',):
         old,new=[g for g in groups if g['method']==method]
         original_flags={name:json.loads(baseline[method][name]['diagnostic'])['tcp_diagnostics']['initialization_feasible']
                         for name in selection[method]}
@@ -1068,9 +1067,9 @@ def iafgi_init_ablation(*,workers=3,check_only=False):
     tasksets,_=scale3000_tasksets();names,strata=paired_train_selection(tasksets)
     by_name=dict(tasksets)
     selection={method:global_init_selection(names,strata,5 if method=='wag_vns' else 1)
-               for method in ('wag_vns','hga')}
+               for method in ('wag_vns',)}
     baseline={}
-    for method,filename in (('wag_vns','wag_vns_50'),('hga','hga_10')):
+    for method,filename in (('wag_vns','wag_vns_50'),):
         with (ROOT/f'results/tcp_event_v1/global_init_validation/{filename}.csv').open(encoding='utf-8',newline='') as stream:
             baseline[method]={row['layout_id']:row for row in csv.DictReader(stream)}
         if set(baseline[method])!=set(selection[method]):
@@ -1082,7 +1081,7 @@ def iafgi_init_ablation(*,workers=3,check_only=False):
             rows=list(csv.DictReader(stream))
     done={(row['method'],row['layout_id']) for row in rows if row.get('init_mode')=='iafgi'
           and row.get('status') in ('FEASIBLE','INITIALIZATION_FAILED') and str(row.get('seed'))==str(PAIR_SEED)}
-    for method in ('wag_vns','hga'):
+    for method in ('wag_vns',):
         pending=[(method,name,by_name[name],PAIR_SEED) for name in selection[method] if (method,name) not in done]
         print('IAFGI_INIT_INPUT',json_text(dict(method=method,target=len(selection[method]),pending=len(pending),
             workers=min(workers,3),seed=PAIR_SEED,only_new_mode='iafgi',initialization_only=True)),flush=True)

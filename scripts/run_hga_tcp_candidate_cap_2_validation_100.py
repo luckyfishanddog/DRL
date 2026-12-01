@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter, deque
+from itertools import combinations
 from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
 from contextlib import redirect_stdout
 from dataclasses import asdict, replace
@@ -27,14 +28,20 @@ for _name in ('NUMBA_NUM_THREADS','OMP_NUM_THREADS','MKL_NUM_THREADS',
 
 import numpy as np
 import numba
-import run_hga_iafgi_spacing_500 as base
-import run_hga_neighbor_constraint_validation_100 as selection
-from mrta_baselines.hga import run_adapted_hga
+from mrta_baselines.hga import AdaptedHGAConfig, run_adapted_hga
+from mrta_reference.fixed_taskset import generate_taskset
+from mrta_reference.model import ParentWeld, TCP_SCIENTIFIC_CONFIG_V1 as CONFIG
+from mrta_reference.scope import TCP_SCOPE_V1 as SCOPE
 from mrta_baselines.wag_vns import priority_schedule
-from run_fixed_taskset_experiment import append_row, json_text, peak_working_set_mb, write_text
+from run_fixed_taskset_experiment import append_row, available_memory_mb, json_text, peak_working_set_mb, write_text
 
-CONFIG, SCOPE, SEED = base.CONFIG, base.SCOPE, base.SEED
-K2_SETTINGS = replace(base.SETTINGS, vnd_tcp_candidate_cap=2)
+SEED = 20261129
+SETTINGS = AdaptedHGAConfig(vnd_objective="ROUTE_CYCLE")
+PHASES = ("initialization","search")
+OUTCOMES = ("initial_tcp_conflict","dispatch_deadlock","feasible","numeric_failure")
+SOURCES = {.3:ROOT/"data/weld_layout/scale1000/train.jsonl",
+           .5:ROOT/"results/tcp_event_v1/hga_iafgi_spacing_0p5_500_layouts.jsonl"}
+K2_SETTINGS = replace(SETTINGS, vnd_tcp_candidate_cap=2)
 EXCLUDED = {(.3,'scale_train_0930'),(.5,'hga_iafgi_0p5_0361')}
 RESULTS = ROOT/'results/tcp_event_v1/hga_tcp_candidate_cap_2_validation_100'
 CSV_PATH, SUMMARY_PATH = RESULTS/'results.csv', RESULTS/'summary.md'
@@ -46,6 +53,119 @@ FIELDS = ('layout_id','geometry_seed','spacing_m','atomic_task_count','size_stra
     *(f'search.{key}' for key in COUNTS),
     'final_feasible','final_deadlock','terminal_failure_reason','native_cmax_s',
     'worker_peak_rss_mb','runtime_environment','error')
+
+
+def complete_lines(path):
+    if not path.exists():
+        return ''
+    data = path.read_bytes()
+    if data and not data.endswith(b'\n'):
+        data = data[:data.rfind(b'\n')+1]
+    return data.decode('utf-8')
+
+
+def repair_tail(path):
+    if path.exists():
+        with path.open('r+b') as stream:
+            data = stream.read()
+            if data and not data.endswith(b'\n'):
+                stream.truncate(data.rfind(b'\n')+1)
+
+
+def cpu_limit(requested):
+    if not 1<=requested<=40:
+        raise ValueError('workers must be in 1..40')
+    return min(requested,os.cpu_count() or 1)
+
+
+def memory_workers(requested, budget_mb, peak_mb=None):
+    per_worker = 1024. if peak_mb is None else max(512.,1.25*peak_mb)
+    count = cpu_limit(requested)
+    return count if budget_mb is None else min(count,max(1,int(budget_mb/per_worker)))
+
+
+def matching_parameters(parameters, settings=SETTINGS):
+    saved = json.loads(parameters)
+    # Historical HGA records predate the independent TCP candidate budget.
+    saved.setdefault('vnd_tcp_candidate_cap',None)
+    return saved == asdict(settings)
+
+
+def legacy_complete_row(row, *, spacing=.5):
+    try:
+        if not (row['method']=='HGA-original' and row['init_mode']=='original'
+                and int(row['seed'])==SEED and float(row['spacing_m'])==spacing
+                and int(row['iterations'])==200000 and row['termination_reason']=='ITERATION_LIMIT'
+                and row['status'] in ('FEASIBLE','NO_FEASIBLE_AFTER_FULL_BUDGET') and not row['error']
+                and row['scientific_configuration']==CONFIG.configuration_id
+                and row['evaluation_policy']==SCOPE.reference_scheduler_policy_id
+                and matching_parameters(row['parameters'])):
+            return False
+        feasible = row['status']=='FEASIBLE'
+        if feasible and not (math.isfinite(float(row['native_cmax_s'])) and float(row['native_cmax_s'])>0):
+            return False
+        if int(row['initial_feasible']) not in (0,1):
+            return False
+        if int(row['final_deadlock'])!=int(not feasible and row['terminal_failure_reason']=='dispatch_deadlock'):
+            return False
+        for phase in PHASES:
+            values = [int(row[f'{phase}_'+('feasible_evaluations' if key=='feasible' else key)]) for key in OUTCOMES]
+            if min(values)<0 or sum(values)!=int(row[f'{phase}_native_evaluations']):
+                return False
+        return True
+    except (KeyError,TypeError,ValueError):
+        return False
+
+
+def check_spacing(raw,spacing):
+    if raw['platform_size_xy_m']!=[20.,12.] or raw['spacing_m']!=spacing:
+        raise ValueError(f'{raw["layout_id"]}: wrong platform/spacing')
+    bounds=[part['bounds_xyxy_m'] for part in raw['parts']]
+    for x,y,right,top in bounds:
+        if not (math.isfinite(x+y+right+top) and -1e-8<=x<right<=20.+1e-8 and -1e-8<=y<top<=12.+1e-8):
+            raise ValueError('invalid/outside-platform part rectangle')
+    clearance=min((math.hypot(max(ax-br,bx-ar,0.),max(ay-bt,by-at,0.))
+        for (ax,ay,ar,at),(bx,by,br,bt) in combinations(bounds,2)),default=math.inf)
+    if clearance<spacing-1e-8 or abs(clearance-raw['minimum_clearance_m'])>1e-8:
+        raise ValueError('actual rectangle clearance differs from the saved spacing')
+
+
+def select_existing_layouts(*,excluded=(),preferred=None,sources=None,per_stratum=10):
+    """Keep midpoint strata; optional replacements stay in the same stratum."""
+    selected=[]
+    sources=SOURCES if sources is None else sources
+    if per_stratum<=0:raise ValueError("per_stratum must be positive")
+    excluded=set(excluded)
+    for spacing,path in sources.items():
+        rows=[json.loads(line) for line in path.open(encoding='utf-8')]
+        if len(rows)!=(3000 if spacing==.3 else 500) or len({row['layout_id'] for row in rows})!=len(rows):
+            raise ValueError('existing source count/unique layout IDs differ from 3000/500')
+        ranked=[]
+        for raw in rows:
+            parents=tuple(ParentWeld(p['parent_id'],tuple(p['start']),tuple(p['end'])) for p in raw['parents'])
+            taskset=generate_taskset(parents,CONFIG)
+            ranked.append((len(taskset.tasks),raw['layout_id'],raw,taskset))
+        ranked.sort(key=lambda item:item[:2])
+        for stratum in range(10):
+            group=ranked[stratum*len(ranked)//10:(stratum+1)*len(ranked)//10]
+            used=set()
+            for k in range(per_stratum):
+                start=(2*k+1)*len(group)//(2*per_stratum)
+                available=[entry for entry in group[start:]+group[:start]
+                    if entry[1] not in used and (spacing,entry[1]) not in excluded]
+                if not available:raise ValueError('not enough unused layouts in this size stratum')
+                chosen=available[0]
+                if preferred is not None:
+                    chosen=next((entry for entry in available if preferred(dict(spacing=spacing,
+                        raw=entry[2],taskset=entry[3],stratum=stratum+1,atoms=entry[0]))),chosen)
+                atoms,name,raw,ts=chosen
+                used.add(name)
+                check_spacing(raw,spacing)
+                selected.append(dict(spacing=spacing,raw=raw,taskset=ts,stratum=stratum+1,atoms=atoms))
+    expected=10*per_stratum*len(sources)
+    if len(selected)!=expected or len({(x['spacing'],x['raw']['layout_id']) for x in selected})!=expected:
+        raise ValueError('need distinct spacing/layout combinations')
+    return selected
 
 
 def identity(row):
@@ -62,7 +182,7 @@ def legacy_row(row, spacing):
         if (int(row['seed']) != SEED or int(row['iterations']) != 200000
             or row['termination_reason'] != 'ITERATION_LIMIT'
             or row['status'] not in ('FEASIBLE','NO_FEASIBLE_AFTER_FULL_BUDGET')
-            or row.get('error') or not base.matching_parameters(row['parameters'])):
+            or row.get('error') or not matching_parameters(row['parameters'])):
             return None
         detail = json.loads(row.get('diagnostic') or '{}')
         parameters = json.loads(row['parameters'])
@@ -92,7 +212,7 @@ def legacy_row(row, spacing):
             search_time = detail.get('search_and_precompute_s','')
             geometry_seed = row.get('geometry_seed') or detail.get('geometry_seed')
         else:
-            if row['method'] != 'HGA-original' or not base.complete_row(row):
+            if row['method'] != 'HGA-original' or not legacy_complete_row(row):
                 return None
             # An explicitly new unlimited recipe without candidate accounting
             # is not evidence for the historical once-per-offspring path.
@@ -137,10 +257,10 @@ def history_rows():
     directory = ROOT/'results/tcp_event_v1/scale1000_baselines'
     paths = [(path,.3) for path in ([directory/'hga.csv']+
              sorted(directory.glob('hga_[0-9][0-9][0-9].csv')))]
-    paths.append((ROOT/'results/tcp_event_v1/hga_iafgi_spacing_0p5_500.csv',.5))
+    paths.append((ROOT/'results/tcp_event_v1/hga_original_spacing_0p5_500.csv',.5))
     history = {}
     for path,spacing in paths:
-        for saved in csv.DictReader(base.complete_lines(path).splitlines()):
+        for saved in csv.DictReader(complete_lines(path).splitlines()):
             row = legacy_row(saved,spacing)
             if row is not None:
                 history.setdefault(identity(row),row)
@@ -161,7 +281,7 @@ def matching_history(item, history):
 
 
 def select_layouts(history):
-    return selection.select_layouts(excluded=EXCLUDED,
+    return select_existing_layouts(excluded=EXCLUDED,
         preferred=lambda item: matching_history(item,history) is not None)
 
 
@@ -171,7 +291,7 @@ def resource_info(requested):
         raise ValueError('workers must be in 1..40')
     cpu_count = os.cpu_count() or 1
     affinity, cpu_model = cpu_count, platform.processor()
-    available_mb = base.available_memory_mb()
+    available_mb = available_memory_mb()
     total_mb = None
     if sys.platform == 'win32':
         import ctypes
@@ -233,7 +353,7 @@ def resource_info(requested):
 
 
 def worker_count(environment, peak=None):
-    return base.memory_workers(environment['cpu_workers'],environment['memory_budget_mb'],peak)
+    return memory_workers(environment['cpu_workers'],environment['memory_budget_mb'],peak)
 
 
 def base_row(item):
@@ -277,7 +397,7 @@ def complete_row(row):
 def read_results(selected):
     expected = {item_key(item):item for item in selected}
     completed,latest = {},{}
-    for row in csv.DictReader(base.complete_lines(CSV_PATH).splitlines()):
+    for row in csv.DictReader(complete_lines(CSV_PATH).splitlines()):
         key = identity(row); item = expected.get(key)
         if (item is None or int(row['geometry_seed']) != item['raw']['geometry_seed']
             or int(row['atomic_task_count']) != item['atoms']
@@ -292,7 +412,7 @@ def read_results(selected):
 
 def ensure_csv():
     RESULTS.mkdir(parents=True,exist_ok=True)
-    base.repair_tail(CSV_PATH)
+    repair_tail(CSV_PATH)
     if not CSV_PATH.exists() or not CSV_PATH.stat().st_size:
         with CSV_PATH.open('w',encoding='utf-8',newline='') as stream:
             csv.DictWriter(stream,fieldnames=FIELDS).writeheader()
@@ -329,7 +449,7 @@ def run_job(item, environment):
             row['search.'+key] = diag['search'][key]
         if (result.certifier_calls or result.accounting['vnd_native_candidate_evaluations'] >
             2*result.accounting['vnd_unique_calls'] or result.reference_calls !=
-            sum(diag[phase]['native_evaluations'] for phase in base.PHASES)):
+            sum(diag[phase]['native_evaluations'] for phase in PHASES)):
             raise RuntimeError('unexpected extra evaluation or inconsistent native accounting')
         if full and not complete_row(row):
             raise RuntimeError('inconsistent full-budget result')

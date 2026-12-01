@@ -687,22 +687,6 @@ def test_removed_inner_cut_cannot_reenter_formal_catalog(axis):
         canonicalize((parent,),(pattern,),routes,CONFIG,scope=FORMAL_SCOPE_V2)
 
 
-def test_fixed_route_neighborhood_no_longer_builds_dynamic_split_catalog(monkeypatch):
-    import mrta_reference.geometry as geometry
-    from mrta_reference.model import MoveType
-    from mrta_search.neighborhood import applicable_move_mask, make_raw_candidate
-    from mrta_reference.scope import FORMAL_SCOPE_V2
-    def forbidden(*args, **kwargs):
-        raise AssertionError('fixed route candidates must not generate dynamic split alternatives')
-    monkeypatch.setattr(geometry, 'generate_y_split_patterns', forbidden)
-    monkeypatch.setattr(geometry, 'generate_x_split_patterns', forbidden)
-    w, state = _br_fixed_fixture()
-    solution = w.solution(state)
-    mask = applicable_move_mask(solution, w.config, scope=FORMAL_SCOPE_V2)
-    retired = (MoveType.SPLIT_ACTIVATE,MoveType.SPLIT_DEACTIVATE,MoveType.SPLIT_POINT_SWITCH)
-    assert not set(retired).intersection(mask)
-    for move in retired:
-        assert make_raw_candidate(solution,w.config,move,seed=7,ordinal=0).candidate is None
 
 
 

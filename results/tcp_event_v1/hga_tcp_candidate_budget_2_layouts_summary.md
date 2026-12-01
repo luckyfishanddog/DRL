@@ -15,7 +15,7 @@
 - 0.3m：scale_train_0930，geometry_seed=2026112714；来源data/weld_layout/scale1000/train.jsonl。历史完整预算无解、200000次搜索评价全部失败；缺terminal_failure，无法严格确认终局死锁，按同规模且失败严重的后备规则选择，不把first_failure当作终局原因。
 - 0.5m：hga_iafgi_0p5_0361，geometry_seed=202611290361；来源results/tcp_event_v1/hga_iafgi_spacing_0p5_500_layouts.jsonl。历史完整预算终局明确为dispatch_deadlock。
 
-历史来源分别为results/tcp_event_v1/scale1000_baselines/hga.csv和results/tcp_event_v1/hga_iafgi_spacing_0p5_500.csv。参数缺vnd_tcp_candidate_cap时按None匹配。历史科学配置、算法参数及seed匹配，但采用每个完整子代一次TCP、无当前VND内部候选反馈的旧路径，资源竞争环境也不可核验，不能作为当前HEAD无上限反馈的严格计时对照。0.3m候选次数0取自原accounting；0.5m未保存该字段，不补猜。0.3m历史final_deadlock及terminal_failure_reason留空；0.5m历史search_runtime_s由总时间减初始化时间计算。
+历史来源分别为results/tcp_event_v1/scale1000_baselines/hga.csv和results/tcp_event_v1/hga_original_spacing_0p5_500.csv。参数缺vnd_tcp_candidate_cap时按None匹配。历史科学配置、算法参数及seed匹配，但采用每个完整子代一次TCP、无当前VND内部候选反馈的旧路径，资源竞争环境也不可核验，不能作为当前HEAD无上限反馈的严格计时对照。0.3m候选次数0取自原accounting；0.5m未保存该字段，不补猜。0.3m历史final_deadlock及terminal_failure_reason留空；0.5m历史search_runtime_s由总时间减初始化时间计算。
 
 K=2相对上述历史分别少1534.620秒（80.298%）和650.827秒（67.002%），仅作观察。当前总reference_calls为574239/518343，历史均200040，不能宣称比历史完整TCP调用更少。代码及实际计数确认每个VND至多2次候选TCP、至多1次基准，初始化可复用基准，结束后复用最后接受的native arrays。
 

@@ -47,7 +47,6 @@ from .common import (
     CommonBaselineEvaluator,
     EvaluatedCandidate,
     canonical_config_hash,
-    iafgi_motion_risk, iafgi_start_risk,
     tcp_operation_progress,
 )
 
@@ -55,6 +54,7 @@ from .common import (
 METHOD_ID = "ADAPTED_HGA_V1"
 METHOD_ID_V2 = "ADAPTED_HGA_V2"
 PAPER_CORE_ID = "HGA_PAPER_CORE_V1"
+_FIXED_INITIALIZATION_SHORTEST = False
 
 
 @dataclass(frozen=True)
@@ -1442,14 +1442,15 @@ def _merge_fixed_arrays(routes, directions, starts, stops, lookup):
 
 
 @njit
-def _insert_fixed_oriented(node, routes, directions, eligible, travel, processing,
-                            starts, stops, lookup, shortest, excluded=-1):
+def _fixed_insert_candidates(node, routes, directions, eligible, travel, processing,
+                             starts, stops, lookup, shortest, excluded=-1, limit=2):
     """Original insertion criterion on the actual merged fixed-task jobs.
 
     If a new atom joins existing jobs, remove those jobs virtually and use
     the precomputed union node. Only positions at/before the first joined
     job are distinct after canonicalization; all later raw insertions repeat
-    an already considered merged route. No candidate outcomes are truncated.
+    an already considered merged route. Enumerate every legal greedy choice,
+    retaining only its stable leading prefix.
     """
     costs = np.array([_oriented_route_cost(routes[r],directions[r],travel,processing) for r in range(4)])
     available = np.array([eligible[node,r] and r != excluded for r in range(4)])
@@ -1459,7 +1460,9 @@ def _insert_fixed_oriented(node, routes, directions, eligible, travel, processin
     for r in range(4):
         if available[r]:
             minimum = min(minimum,costs[r])
-    best,best_delta,robot,position,direction = np.inf,np.inf,-1,0,0
+    choices = np.empty((limit,3),np.int64)
+    ranks = np.full((limit,2),np.inf)
+    count = 0
     for r in range(4):
         if not available[r] or (shortest and costs[r] > minimum+1.e-12):
             continue
@@ -1493,153 +1496,70 @@ def _insert_fixed_oriented(node, routes, directions, eligible, travel, processin
                 new_cost = base+delta
                 increase = new_cost-costs[r]
                 primary = increase if shortest else max(new_cost,other_peak)
-                if primary < best or (primary == best and increase < best_delta):
-                    best,best_delta,robot,position,direction = primary,increase,r,k,bit
-    return robot,position,direction
+                # Preserve the original (inf, inf) sentinel: an undefined or
+                # wholly infinite proxy never became an insertion proposal.
+                if not (primary < np.inf or (primary == np.inf and increase < np.inf)):
+                    continue
+                slot = count
+                for index in range(count):
+                    if primary < ranks[index,0] or (primary == ranks[index,0] and increase < ranks[index,1]):
+                        slot = index
+                        break
+                if slot < limit:
+                    for index in range(min(count,limit-1),slot,-1):
+                        choices[index] = choices[index-1]
+                        ranks[index] = ranks[index-1]
+                    choices[slot,0],choices[slot,1],choices[slot,2] = r,k,bit
+                    ranks[slot,0],ranks[slot,1] = primary,increase
+                    count = min(count+1,limit)
+    return choices[:count]
 
 
 @njit
-def _iafgi_fixed_slot(node,r,route,bits,starts,stops,lookup):
-    partner=np.zeros(len(route),np.bool_)
-    lo,hi,first=starts[node],stops[node],len(route)
-    for k in range(len(route)):
-        old=route[k]
-        a,b=min(starts[node],starts[old]),max(stops[node],stops[old])
-        if (stops[old]==starts[node] or starts[old]==stops[node]) and lookup[a,b]>=0:
-            partner[k]=True
-            lo,hi,first=min(lo,starts[old]),max(hi,stops[old]),min(first,k)
-    keep=np.where(~partner)[0]
-    return lookup[lo,hi],route[keep],bits[keep],min(first,len(keep))
+def _insert_fixed_oriented(node, routes, directions, eligible, travel, processing,
+                            starts, stops, lookup, shortest, excluded=-1):
+    choices = _fixed_insert_candidates(node,routes,directions,eligible,travel,processing,
+                                       starts,stops,lookup,shortest,excluded,1)
+    if not len(choices):
+        return -1,0,0
+    return choices[0,0],choices[0,1],choices[0,2]
 
 
 @njit
-def _iafgi_mrv(pending,routes,directions,eligible,starts,stops,lookup):
-    selected,best=-1,2**60
-    for node in pending:
-        count=0
-        for r in range(4):
-            if eligible[node,r]:
-                union,_,_,last=_iafgi_fixed_slot(node,r,routes[r],directions[r],starts,stops,lookup)
-                if union>=0 and eligible[union,r]:
-                    count+=2*(last+1)
-        if count<best:
-            selected,best=node,count
-    return selected
+def _tcp_gi_fixed_insertion(node,routes,directions,eligible,travel,processing,points,parameters,
+                             starts,stops,lookup,shortest):
+    """At most two real TCP calls, in the unchanged greedy priority order."""
+    choices = _fixed_insert_candidates(node,routes,directions,eligible,travel,processing,
+                                       starts,stops,lookup,shortest,-1,2)
+    if not len(choices):
+        return -1,0,0,0
+    chosen,calls = 0,0
+    best_progress = (-1,-1.,-1.)
+    for index in range(len(choices)):
+        r,k,bit = choices[index]
+        candidate = [route.copy() for route in routes]
+        bits = [values.copy() for values in directions]
+        _put_oriented(candidate,bits,node,bit,r,k)
+        candidate,bits = _merge_fixed_arrays(candidate,bits,starts,stops,lookup)
+        value,operations,_ = tcp_fixed_arrays(candidate,bits,points,processing,parameters)
+        calls += 1
+        if math.isfinite(value):
+            return r,k,bit,calls
+        total = 0
+        for route in candidate:
+            total += len(route)
+        progress = tcp_operation_progress(operations,total)
+        if progress > best_progress:
+            chosen,best_progress = index,progress
+    return choices[chosen,0],choices[chosen,1],choices[chosen,2],calls
 
 
-@njit
-def _iafgi_fixed_options(node,routes,directions,eligible,travel,processing,points,parameters,starts,stops,lookup):
-    capacity=0
-    for route in routes:
-        capacity+=2*(len(route)+1)
-    options=np.empty((capacity,4))
-    count=0
-    costs=np.array([_oriented_route_cost(routes[r],directions[r],travel,processing) for r in range(4)])
-    for r in range(4):
-        if not eligible[node,r]:
-            continue
-        union,route,bits,last=_iafgi_fixed_slot(node,r,routes[r],directions[r],starts,stops,lookup)
-        # Only a proven static qualification violation is a hard mask. Nominal
-        # TCP conflicts below are finite soft costs; later insertions can fix them.
-        if union<0 or not eligible[union,r]:
-            continue
-        base=_oriented_route_cost(route,bits,travel,processing)
-        other_peak=0.
-        for s in range(4):
-            if s!=r:
-                other_peak=max(other_peak,costs[s])
-        for bit in range(2):
-            path_risk,others=0.,0
-            a=points[union] if bit==0 else points[union,::-1]
-            for s in range(4):
-                if s!=r:
-                    for j in range(len(routes[s])):
-                        old=routes[s][j]
-                        b=points[old] if directions[s][j]==0 else points[old,::-1]
-                        path_risk+=iafgi_motion_risk(a,b,r,s,parameters)
-                        others+=1
-            path_risk/=max(1,others)
-            for k in range(last+1):
-                delta=processing[union]
-                if k:
-                    delta+=travel[route[k-1],union,bits[k-1],bit]
-                if k<len(route):
-                    delta+=travel[union,route[k],bit,bits[k]]
-                if k and k<len(route):
-                    delta-=travel[route[k-1],route[k],bits[k-1],bits[k]]
-                peak=max(base+delta,other_peak)
-                first,first_bit=(union,bit) if k==0 else (route[0],bits[0])
-                initial_risk=0.
-                for s in range(4):
-                    if s!=r and len(routes[s]):
-                        initial_risk+=iafgi_start_risk(points[first,first_bit],
-                            points[routes[s][0],directions[s][0]],r,s,parameters)
-                scale=max(processing[union],peak/4.)
-                score=peak+.25*(base+delta-costs[r])+scale*(4.*initial_risk+path_risk)
-                options[count,0]=r
-                options[count,1]=k
-                options[count,2]=bit
-                options[count,3]=score
-                count+=1
-    return options[:count]
 
 
-def _iafgi_fixed_initial(workspace,pending,rng,frames=None):
-    """MRV construction; retain only two recent decisions and four alternatives.
 
-    At most four structural rewinds per construction. A caller can request at
-    most two additional complete trials after native DEADLOCK; no partial
-    candidate is scheduled and no failed robot/task pair is blacklisted.
-    """
-    def apply(frame):
-        rs=[a.copy() for a in frame['routes']];ds=[a.copy() for a in frame['bits']]
-        remaining=list(frame['pending'])
-        r,k,bit=frame['options'][frame['choice']]
-        _put_oriented(rs,ds,frame['node'],bit,r,k)
-        rs,ds=_merge_fixed_arrays(rs,ds,workspace.fixed_starts,workspace.fixed_stops,workspace.fixed_lookup)
-        remaining.remove(frame['node'])
-        return rs,ds,remaining
-    def rewind(stack):
-        while stack:
-            frame=stack[-1]
-            if frame['choice']+1<len(frame['options']):
-                frame['choice']+=1
-                return apply(frame)
-            stack.pop()
-        return None
-    if frames is None:
-        frames=[]
-        routes=[np.empty(0,np.int64) for _ in range(4)]
-        directions=[np.empty(0,np.int64) for _ in range(4)]
-        pending=list(pending)
-    else:
-        restored=rewind(frames)
-        if restored is None:
-            return None
-        routes,directions,pending=restored
-    backtracks=0
-    while pending:
-        node=int(_iafgi_mrv(np.array(pending,np.int64),routes,directions,workspace.eligible,
-                           workspace.fixed_starts,workspace.fixed_stops,workspace.fixed_lookup))
-        raw=_iafgi_fixed_options(node,routes,directions,workspace.eligible,workspace.travel,
-            workspace.processing,workspace.points,workspace.parameters,workspace.fixed_starts,
-            workspace.fixed_stops,workspace.fixed_lookup)
-        options=[tuple(int(x) for x in row[:3])+(float(row[3]),) for row in raw]
-        rng.shuffle(options);options.sort(key=lambda row:row[3])
-        if not options:
-            backtracks+=1
-            restored=rewind(frames) if backtracks<=4 else None
-            if restored is None:
-                raise ValueError('IAFGI exhausted four rewinds of the last two decisions')
-            routes,directions,pending=restored
-            continue
-        frame=dict(routes=[a.copy() for a in routes],bits=[a.copy() for a in directions],
-            pending=list(pending),node=node,options=[row[:3] for row in options[:4]],choice=0)
-        frames.append(frame)
-        if len(frames)>2:
-            frames.pop(0)
-        routes,directions,pending=apply(frame)
-    return routes,directions,frames
+
+
+
 
 
 @njit
@@ -3315,12 +3235,7 @@ def _run_hga_oriented_native(parents, config, settings, *, seed, scope, checkpoi
         if evaluator.expired:
             break
         selected = workspace.initial_selected.copy()
-        frames=None
-        if init_mode=='iafgi':
-            pending=[int(n) for p in selected for n in workspace.pattern_nodes[p] if n>=0]
-            rng.shuffle(pending)
-            routes,directions,frames=_iafgi_fixed_initial(workspace,pending,rng)
-        elif index == 0 and not workspace.fixed:
+        if index == 0 and not workspace.fixed:
             solution = initialize_hga_region_seed(parents, config, scope=scope,
                 patterns=workspace.patterns if workspace.fixed else None)
             routes = workspace.encode(solution)
@@ -3331,10 +3246,16 @@ def _run_hga_oriented_native(parents, config, settings, *, seed, scope, checkpoi
             routes = [np.empty(0, np.int64) for _ in range(4)]
             directions = [np.empty(0, np.int64) for _ in range(4)]
             for node in pending:
-                if workspace.fixed:
+                if workspace.fixed and init_mode=='tcp_gi':
+                    robot,position,bit,calls = _tcp_gi_fixed_insertion(
+                        node,routes,directions,workspace.eligible,workspace.travel,workspace.processing,
+                        workspace.points,workspace.parameters,workspace.fixed_starts,workspace.fixed_stops,
+                        workspace.fixed_lookup,_FIXED_INITIALIZATION_SHORTEST)
+                    accounting.tcp_gi_candidate_evaluations += calls
+                elif workspace.fixed:
                     robot,position,bit = _insert_fixed_oriented(node,routes,directions,workspace.eligible,
                         workspace.travel,workspace.processing,workspace.fixed_starts,workspace.fixed_stops,
-                        workspace.fixed_lookup,False)
+                        workspace.fixed_lookup,_FIXED_INITIALIZATION_SHORTEST)
                 else:
                     robot, position, bit = _insert_oriented(node, routes, directions, workspace.eligible,
                         workspace.travel, workspace.processing, workspace.parent_index, True)
@@ -3360,27 +3281,6 @@ def _run_hga_oriented_native(parents, config, settings, *, seed, scope, checkpoi
                     evaluator.observe_tcp_native(native,routes,workspace.ids)
             record(routes, directions, selected, native[0], f'HGA_ORIENTED_INITIAL_{index}',
                    native=native if route_objective or reuse_native else None)
-            if init_mode=='iafgi' and not math.isfinite(native[0]):
-                def progress(result,rs):
-                    if math.isfinite(result[0]):
-                        return (-1,float(result[0]),0.,0.)
-                    done=sum(int((ops[:,8]==3).sum()) for ops in result[2] if len(ops))
-                    return (0,-done,-done/max(1,sum(len(row) for row in rs)),
-                            -max(result[3]))
-                best_trial=(progress(native,routes),routes,directions)
-                for attempt in range(2):
-                    alternative=_iafgi_fixed_initial(workspace,(),rng,frames=frames)
-                    if alternative is None:
-                        break
-                    rs,ds,frames=alternative
-                    rs,ds=workspace.repair(rs,selected,directions=ds)
-                    trial=initial_native(rs,ds)
-                    record(rs,ds,selected,trial[0],f'HGA_IAFGI_REWIND_{index}_{attempt}',native=trial)
-                    if progress(trial,rs)<best_trial[0]:
-                        best_trial=(progress(trial,rs),rs,ds)
-                    if math.isfinite(trial[0]):
-                        break
-                _,routes,directions=best_trial
         population.append(local(routes, directions, selected))
         now = time.perf_counter()
         if now - last_progress >= 60.:
@@ -3495,11 +3395,11 @@ def run_adapted_hga(
     init_mode: str = 'original',
     initialization_only: bool = False,
 ) -> BaselineResult:
-    if init_mode not in ('original','iafgi'):
-        raise ValueError('init_mode must be original or iafgi')
-    if init_mode=='iafgi' and (fixed_taskset is None or not scientific_config.tcp_constraints
+    if init_mode not in ('original','tcp_gi'):
+        raise ValueError('init_mode must be original or tcp_gi')
+    if init_mode=='tcp_gi' and (fixed_taskset is None or not scientific_config.tcp_constraints
                                or hga_config.vnd_objective!='ROUTE_CYCLE'):
-        raise ValueError('IAFGI requires the fixed TCP taskset and existing ROUTE_CYCLE HGA')
+        raise ValueError('TCP-GI requires the fixed TCP taskset and existing ROUTE_CYCLE HGA')
     if initialization_only and hga_config.direction_encoding!='EXPLICIT':
         raise ValueError('initialization_only uses the actual explicit-direction HGA path')
     if fixed_taskset is not None:

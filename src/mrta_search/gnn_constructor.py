@@ -8,8 +8,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from functools import cached_property
+import itertools
 from itertools import product
 import math
+import random
 import time
 from typing import Mapping, NamedTuple, Sequence
 
@@ -17,8 +19,8 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from mrta_ranker.model import SparseGATLayer
 from mrta_reference.geometry import (
+    _axis_band_interval,
     blocks_for_pattern,
     build_legal_pattern_catalog,
     oriented_endpoints,
@@ -27,8 +29,10 @@ from mrta_reference.geometry import (
 )
 from mrta_reference.model import (
     CanonicalSolution,
+    Operation,
     ParentWeld,
     Rail,
+    RobotRoute,
     Route,
     ScientificConfig,
     SplitKind,
@@ -36,7 +40,10 @@ from mrta_reference.model import (
     WeldingBlock,
 )
 from mrta_reference.scope import FORMAL_SCOPE_V2
+from mrta_reference.scheduler import build_operation_templates
 from mrta_reference.solution import canonicalize, block_map
+
+from .direction import _initial_error
 
 
 NODE_DIM = 20
@@ -55,6 +62,35 @@ CHILD_JOINT_FEATURE_DIM = 80
 # their parameters remain separate and are not loaded or retrained for it.
 VND_NODE_DIM = 32
 VND_ACTION_DIM = 35
+
+
+class SparseGATLayer(nn.Module):
+    """Shared sparse attention primitive retained by the fixed constructors."""
+    def __init__(self,input_dim,hidden_dim,heads=4):
+        super().__init__()
+        if hidden_dim%heads: raise ValueError('hidden dimension must divide heads')
+        self.heads=heads;self.width=hidden_dim//heads
+        self.linear=nn.Linear(input_dim,hidden_dim,bias=False)
+        self.src=nn.Parameter(torch.empty(heads,self.width));self.dst=nn.Parameter(torch.empty(heads,self.width))
+        self.relation=nn.Embedding(4,heads);self.bias=nn.Parameter(torch.zeros(hidden_dim));self.reset_parameters()
+    def reset_parameters(self):
+        nn.init.xavier_uniform_(self.linear.weight);nn.init.xavier_uniform_(self.src);nn.init.xavier_uniform_(self.dst);nn.init.zeros_(self.relation.weight)
+    def forward(self,x,edge_index,edge_type,*,incoming_edges=None):
+        h=self.linear(x).view(x.shape[0],self.heads,self.width);source,destination=edge_index
+        logits=(h[source]*self.src).sum(-1)+(h[destination]*self.dst).sum(-1)+self.relation(edge_type)
+        logits=nn.functional.leaky_relu(logits,.2);out=torch.zeros_like(h)
+        if incoming_edges is None:
+            for node in range(x.shape[0]):
+                mask=destination==node
+                if bool(mask.any()):
+                    alpha=torch.softmax(logits[mask],dim=0)
+                    out[node]=(alpha.unsqueeze(-1)*h[source[mask]]).sum(0)
+        else:
+            for node,indices in enumerate(incoming_edges):
+                if indices.numel():
+                    alpha=torch.softmax(logits[indices],dim=0)
+                    out[node]=(alpha.unsqueeze(-1)*h[source[indices]]).sum(0)
+        return out.reshape(x.shape[0],-1)+self.bias
 
 
 def _vnd_attention(layer, x, edge_index, edge_type, edge_features=None):
@@ -887,7 +923,6 @@ def joint_graph(reference, config):
 
 
 def joint_start_state(reference, routes, directions, pending, blocks, config):
-    from .lns import oriented_route_state
     pending = set(pending)
     if not pending <= {p.parent_id for p in reference.parents}:
         raise ValueError('unknown pending parent')
@@ -916,7 +951,6 @@ def remaining_robot_work(state,blocks,patterns,config,*,insertion_limit=8,check_
     A flexible child's processing time is counted for every eligible robot.
     Zero current options does not prune a future parent or force a fallback.
     """
-    from .lns import has_joint_block_candidate
     placed={b for route in state.routes for b in route}
     eligible=[0.]*4;exclusive=[0.]*4
     for child in blocks.values():
@@ -946,7 +980,6 @@ def joint_opportunity_deltas(state,variants,blocks,patterns,config,*,insertion_l
     reuse=False is the direct full calculation for small numerical comparisons.
     Nothing is cached across decision states or inference calls.
     """
-    from .lns import has_joint_block_candidate
     from mrta_reference.geometry import oriented_endpoints
     before_placed={b for route in state.routes for b in route}
     cache={};queries=hits=0
@@ -995,7 +1028,6 @@ def joint_opportunity_deltas(state,variants,blocks,patterns,config,*,insertion_l
 
 def joint_parent_inputs(state, pending, blocks, patterns, config, *, insertion_limit=8,check_initial_feasibility=True,
                         include_opportunities=False,filter_legal_parents=True):
-    from .lns import has_joint_block_candidate
     scale = max(1.0,sum(config.process_time(b.length) for b in blocks.values()))
     travel = [sum(arcs) for arcs in state.arc_costs]
     grouped = {}
@@ -1095,7 +1127,6 @@ def joint_candidate_inputs(graph, state, variants, blocks, config, *, include_op
 
 def prepare_joint_teacher_steps(reference, routes, directions, pending, actions, config, *, insertion_limit=8,include_opportunities=False):
     """Validate every teacher label against the inference action set; never skip."""
-    from .lns import joint_block_candidates,joint_action_key,OrientedInsertionAction
     graph,blocks,patterns = joint_graph(reference,config)
     state = joint_start_state(reference,routes,directions,pending,blocks,config)
     pending = set(pending)
@@ -1150,7 +1181,6 @@ def mrv_parent(state, parent_ids, blocks, patterns, config, *, insertion_limit=8
     Counts use current route lengths for every child, without enumerating joint
     combinations or changing any direction/start/sibling candidate pruning.
     """
-    from .initialization import bounded_insertion_positions
     def priority(parent):
         children=sorted((b for b in blocks.values() if b.parent_id==parent),key=lambda b:b.block_id)
         choices=1
@@ -1207,7 +1237,6 @@ def rule_anchored_action_logits(logits,variants,preferred_owners):
 def diverse_parent_indices(state,parent_ids,parent_logits,blocks,patterns,config,*,parent_limit=4,insertion_limit=8,
                            check_initial_feasibility=True):
     """Keep learned top-K and at most two legal qualification/load representatives."""
-    from .lns import has_joint_block_candidate
     order=sorted(range(len(parent_ids)),key=lambda i:(-float(parent_logits[i]),i))
     chosen=order[:parent_limit];available=order[parent_limit:]
     information={}
@@ -1277,7 +1306,6 @@ def joint_parent_action_candidates(graph,state,parent_ids,parent_logits,embeddin
     Branches retain immutable insertion states; only complete parents return.
     At most two children from the existing catalog, two branches per child.
     """
-    from .lns import joint_block_candidates
     if not 1<=parent_limit<=8 or not 1<=child_limit<=2:
         raise ValueError('parent_limit must be 1..8 and child_limit must be 1..2')
     if not torch.isfinite(parent_logits).all():raise ValueError('NONFINITE_PARENT_LOGITS')
@@ -1348,7 +1376,6 @@ def _decode_joint(reference, routes, directions, pending_parent_ids, model, conf
                   forced_action=None,parent_observer=None,joint_greedy=False,parent_joint=False,
                   parent_candidate_limit=4,parent_action_observer=None,parent_cmax=False,diverse_candidates=False):
     """Shared state transitions and action space for inference and training."""
-    from .lns import joint_block_candidates
     from .direction import _initial_error
     from mrta_reference.geometry import oriented_endpoints
     if parent_selection_mode not in ('learned','mrv'):
@@ -1481,7 +1508,6 @@ def _decode_joint(reference, routes, directions, pending_parent_ids, model, conf
                 elif preferred_owners is not None:
                     logits=rule_guided_action_logits(logits,variants,preferred_owners)
                 if forcing and child_index==0:
-                    from .lns import joint_action_key
                     matching=[i for i,(_,a) in enumerate(variants) if joint_action_key(a)==joint_action_key(forced_action)]
                     if len(matching)!=1:raise ValueError('forced first-child action is not in the unchanged legal pool')
                     selected=matching[0]
@@ -1654,7 +1680,6 @@ def decode_parent_assignments(
     *, coordination_aware: bool = False, decision_observer=None, insertion_observer=None,
 ) -> JointCompletionResult:
     """Insert fixed assignments in LPT order with optional nominal coordination scoring."""
-    from .lns import NominalRouteCoordination, joint_block_candidates, joint_block_robots, oriented_route_state
 
     started = time.perf_counter()
     pending = {parent.parent_id for parent in parents}
@@ -1816,7 +1841,6 @@ class ParentAssignmentSpace:
 
 def parent_assignment_space(parents: Sequence[ParentWeld], config: ScientificConfig) -> ParentAssignmentSpace:
     """Prepare compact rows for all legal mode/owner tuples once per geometry."""
-    from .lns import joint_block_robots
 
     space = complete_parent_space(parents, config, compact=True)
     parent_ids = tuple(p.parent_id for p in space['parents'])
@@ -2162,7 +2186,6 @@ class AssignmentInsertion(NamedTuple):
 
 def assignment_insertions(space, index, state, blocks, config):
     """Expand just one fixed-owner assignment and return only atomic parent actions."""
-    from .lns import joint_block_candidates
 
     assignment = space.actions[index]
     children = space.children[assignment.pattern]
@@ -2244,7 +2267,6 @@ def legal_assignment_starts(plans, blocks, space, config):
 def construct_coarse_to_fine_gnn(parents, model, config, *, space=None, embeddings=None,
                                 state=None, selected=None, use_coordination=True, owner_alternatives=False, observer=None):
     """Construct one solution, or resume a frozen rollout after a forced parent action."""
-    from .lns import NominalRouteCoordination, oriented_route_state
 
     started = time.perf_counter()
     space = parent_assignment_space(parents, config) if space is None else space
@@ -2928,7 +2950,6 @@ class BottleneckActionScorer:
         return reference.new_tensor(values)
 
     def __call__(self, current, schedule, candidates):
-        from .lns import OrientedInsertionAction
         descriptions = []
         for owner,candidate in enumerate(candidates):
             blocks = self.workspace.blocks(candidate.solution.patterns)
@@ -3117,7 +3138,6 @@ def vnext_joint_actions(space, embeddings, model, state, blocks, nodes, pending,
                         assignment_indices=None, preserve_prefix=False, feedback=None, prefer_start_recovery=True,
                         fixed_directions=None, conflict_core=False, assignment_targets=None):
     """Rank directed insertions of eight assignments, or twelve with feedback."""
-    from .lns import joint_block_candidates, prefer_joint_legal_starts
 
     dynamic_graph = None
     cmax_driven = getattr(model, 'conflict_graph', False)
@@ -3352,7 +3372,6 @@ class _VNextPartialState:
 def _construct_vnext_joint_beam(parents, model, config, *, space, embeddings, state, selected,
                                deadline, step_observer, decision_observer, beam_width=2):
     """Keep a small diverse global beam, using only the existing GNN scores."""
-    from .lns import oriented_route_state
 
     started = time.perf_counter()
     fixed_directions = ({b:d for route,bits in zip(state.routes,state.directions) for b,d in zip(route,bits)}
@@ -3462,7 +3481,6 @@ def _construct_vnext_joint_beam(parents, model, config, *, space, embeddings, st
 def _construct_vnext_joint(parents, model, config, *, space, embeddings, state, selected, rng,
                           deadline, step_observer, decision_observer, beam_width=1,
                           feedback=None, policy_observer=None):
-    from .lns import oriented_route_state
 
     if beam_width in (2,4):
         if rng is not None:
@@ -3541,7 +3559,6 @@ def construct_vnext_gnn(parents, model, config, *, decision_observer=None, space
                         state=None, selected=None, rng=None, deadline=None, step_observer=None, beam_width=1,
                         feedback=None, policy_observer=None):
     """Construct greedily or return a diverse beam; ChildJoint also permits four."""
-    from .lns import joint_block_candidates, oriented_route_state
 
     if getattr(model,'load_first_lambda',None) is not None or getattr(model,'route_aware',False):
         space=parent_assignment_space(parents,config) if space is None else space
@@ -3717,7 +3734,6 @@ def complete_parent_candidates(space,state,pending,selected,config,*,first_limit
     WHOLE exposes its bounded insertion pool. Split branches retain at most
     first_limit*second_limit actions, never the full child Cartesian product.
     """
-    from .lns import joint_block_candidates
     plans=[]
     parents=(tuple(candidate_parent_ids) if candidate_parent_ids is not None else sorted(pending)
              if parent_limit is None else compact_parent_ids(space,pending,parent_limit=parent_limit))
@@ -3805,8 +3821,6 @@ def reflected_start_parent_orders(space, state, pending, selected, model, config
 def route_distance_parent_orders(space, state, selected, gnn_order, config, *, gaps):
     """Rank pending parents by distance from the current directed route for each robot."""
     from mrta_reference.geometry import oriented_endpoints
-    from mrta_search.initialization import bounded_insertion_positions
-    from mrta_search.lns import has_joint_block_candidate
 
     _, blocks, patterns = complete_parent_view(space, selected)
     routes = tuple(tuple(oriented_endpoints(blocks[b], d) for b, d in zip(route, directions))
@@ -3899,7 +3913,6 @@ def construct_complete_parent_gnn(parents,model,config,*,seed=None,space=None,st
                                   parent_strategy=None,proposal_graph_mode='native',remaining_after_parent=False,
                                   first_limit=None,second_limit=None):
     """Empty routes -> joint actions -> complete solution, with no other solver."""
-    from .lns import oriented_route_state
     started=time.perf_counter();actions=[]
     stored_parent_limit = getattr(model, 'compact_parent_limit', None)
     if parent_limit is None:
@@ -3941,7 +3954,6 @@ def construct_complete_parent_gnn(parents,model,config,*,seed=None,space=None,st
             index=int(scores.argmax()) if generator is None else int(torch.multinomial(torch.softmax(scores,0),1,generator=generator))
             best=plans[index] if forced_plan is None else forced_plan
             if forced_plan is not None:
-                from .lns import joint_action_key
                 match=[p for p in plans if p['pattern']==best['pattern'] and tuple(map(joint_action_key,p['actions']))==tuple(map(joint_action_key,best['actions']))]
                 if len(match)!=1:raise ValueError('forced complete action is outside inference pool')
                 best=match[0];forced_plan=None
@@ -4350,3 +4362,409 @@ def assignment_targets(solution: CanonicalSolution) -> dict[str, int]:
         for block_id in route.block_ids
     }
 
+
+# Shared fixed-constructor neighborhood operations. These are the only parts
+# retained from the retired SA/LNS stack: directed insertion variants and their
+# bounded position helpers, used by the fixed and joint construction policies.
+def bounded_insertion_positions(length: int, limit: int) -> tuple[int, ...]:
+    if limit < 2:
+        raise ValueError("I_init must be at least 2")
+    if length + 1 <= limit:
+        return tuple(range(length + 1))
+    return tuple(sorted({math.floor(index * length / (limit - 1)) for index in range(limit)}))
+
+@dataclass(frozen=True)
+class OrientedInsertionAction:
+    block_id: str
+    robot: int
+    position: int
+    direction: int
+    neighbour_changes: tuple[tuple[str, int, int], ...] = ()
+
+
+@dataclass(frozen=True)
+class OrientedRouteState:
+    routes: tuple[tuple[str, ...], ...]
+    directions: tuple[tuple[int, ...], ...]
+    loads: tuple[float, ...]
+    arc_costs: tuple[tuple[float, ...], ...]
+
+    @property
+    def travel(self) -> float:
+        return sum(sum(arcs) for arcs in self.arc_costs)
+
+
+def _loads(
+    routes: Sequence[Sequence[str]],
+    blocks: Mapping[str, WeldingBlock],
+    config: ScientificConfig,
+) -> tuple[float, float, float, float]:
+    return tuple(
+        sum(config.process_time(blocks[item].length) for item in route)
+        for route in routes
+    )  # type: ignore[return-value]
+
+
+def _route_arc_costs(
+    route: Sequence[str],
+    hints: Sequence[int],
+    blocks: Mapping[str, WeldingBlock],
+    config: ScientificConfig,
+) -> tuple[float, ...]:
+    """Cache the directed costs of one route without changing proxy semantics."""
+    costs = []
+    for index in range(len(route) - 1):
+        _, end = oriented_endpoints(blocks[route[index]], hints[index])
+        start, _ = oriented_endpoints(blocks[route[index + 1]], hints[index + 1])
+        costs.append(math.dist(end, start) / config.empty_speed)
+    return tuple(costs)
+
+
+def _insert_route_arc_costs(
+    route: Sequence[str],
+    hints: Sequence[int],
+    costs: Sequence[float],
+    block: WeldingBlock,
+    position: int,
+    hint: int,
+    blocks: Mapping[str, WeldingBlock],
+    config: ScientificConfig,
+) -> tuple[float, ...]:
+    """Update only the one or two arcs touched by an insertion."""
+    if not route:
+        return ()
+    before = tuple(costs[: max(0, position - 1)])
+    after = tuple(costs[position:])
+    inserted: list[float] = []
+    if position:
+        _, end = oriented_endpoints(blocks[route[position - 1]], hints[position - 1])
+        start, _ = oriented_endpoints(block, hint)
+        inserted.append(math.dist(end, start) / config.empty_speed)
+    if position < len(route):
+        _, end = oriented_endpoints(block, hint)
+        start, _ = oriented_endpoints(blocks[route[position]], hints[position])
+        inserted.append(math.dist(end, start) / config.empty_speed)
+    return before + tuple(inserted) + after
+
+
+_NOMINAL_ROBOT_PAIRS = tuple(itertools.combinations(range(4), 2))
+
+
+_Intervals = tuple[tuple[float, float], ...]
+
+
+def _nominal_route_templates(state, robot, blocks, config):
+    route = RobotRoute(robot, tuple(blocks[b] for b in state.routes[robot]), state.directions[robot])
+    return build_operation_templates(route, config)
+
+
+def _nominal_pair_intervals(first_ops, second_ops, config, *, same_rail):
+    proximity, order = [], []
+    eps = config.numeric_epsilon
+    i = j = 0
+    # Each route is contiguous and ordered: sweep overlapping phases.
+    while i < len(first_ops) and j < len(second_ops):
+        a, b = first_ops[i], second_ops[j]
+        lo, hi = max(a.start_time, b.start_time), min(a.end_time, b.end_time)
+        if hi > lo + eps:
+            pa, pb = a.point_at(lo), b.point_at(lo)
+            va = tuple((y - x) / a.duration for x, y in zip(a.start, a.end))
+            vb = tuple((y - x) / b.duration for x, y in zip(b.start, b.end))
+            near = (0.0, hi - lo)
+            for axis, limit in ((0, config.interference_dx), (1, config.interference_dy)):
+                near = _axis_band_interval(va[axis] - vb[axis], pa[axis] - pb[axis], limit + eps, *near)
+                if near is None or near[1] <= near[0]:
+                    near = None
+                    break
+            if near is not None:
+                proximity.append((lo + near[0], lo + near[1]))
+            if same_rail:
+                # The first robot is the left robot (0 or 2).
+                d0 = pa[0] + config.interference_dx - pb[0] - eps
+                velocity = va[0] - vb[0]
+                d1 = d0 + velocity * (hi - lo)
+                if max(d0, d1) > 0.0:
+                    start, end = lo, hi
+                    if d0 <= 0.0:
+                        start = lo - d0 / velocity
+                    elif d1 <= 0.0:
+                        end = lo - d0 / velocity
+                    order.append((start, end))
+        if a.end_time <= b.end_time:
+            i += 1
+        else:
+            j += 1
+    return tuple(proximity), tuple(order)
+
+
+def _nominal_union_seconds(intervals):
+    total = 0.0
+    end = -math.inf
+    for start, stop in sorted(intervals):
+        total += max(0.0, stop - max(start, end))
+        end = max(end, stop)
+    return total
+
+
+@dataclass(frozen=True)
+class NominalRouteCoordination:
+    """Operation templates and pair exposures for a partial directed route set."""
+
+    templates: tuple[tuple[Operation, ...], ...]
+    pair_intervals: tuple[tuple[_Intervals, _Intervals], ...]
+
+    @classmethod
+    def from_state(cls, state: OrientedRouteState, blocks, config):
+        templates = tuple(_nominal_route_templates(state, robot, blocks, config) for robot in range(4))
+        intervals = tuple(_nominal_pair_intervals(templates[a], templates[b], config, same_rail=a // 2 == b // 2)
+                          for a, b in _NOMINAL_ROBOT_PAIRS)
+        return cls(templates, intervals)
+
+    def with_changed_route(self, state: OrientedRouteState, robot: int, blocks, config):
+        """Update the one route changed by an insertion, including neighbor flips."""
+        route = _nominal_route_templates(state, robot, blocks, config)
+        templates = self.templates[:robot] + (route,) + self.templates[robot + 1:]
+        return self._with_templates(templates, (robot,), config)
+
+    def with_changed_routes(self, state: OrientedRouteState, robots: tuple[int, ...], blocks, config):
+        """For a split action, sweep each affected pair once on the final prefix."""
+        if len(robots) == 1:
+            return self.with_changed_route(state, robots[0], blocks, config)
+        templates = tuple(_nominal_route_templates(state, robot, blocks, config) if robot in robots else previous
+                          for robot, previous in enumerate(self.templates))
+        return self._with_templates(templates, robots, config)
+
+    def _with_templates(self, templates, robots, config):
+        intervals = tuple(
+            _nominal_pair_intervals(templates[a], templates[b], config, same_rail=a // 2 == b // 2)
+            if a in robots or b in robots else previous
+            for (a, b), previous in zip(_NOMINAL_ROBOT_PAIRS, self.pair_intervals)
+        )
+        return NominalRouteCoordination(templates, intervals)
+
+    def features(self):
+        """Union exposures per robot on simultaneous, no-wait timelines."""
+        completion = tuple(ops[-1].end_time if ops else 0.0 for ops in self.templates)
+        proximity = [[] for _ in range(4)]
+        order = [[] for _ in range(4)]
+        for (a, b), (near, crossing) in zip(_NOMINAL_ROBOT_PAIRS, self.pair_intervals):
+            proximity[a].extend(near)
+            proximity[b].extend(near)
+            order[a].extend(crossing)
+            order[b].extend(crossing)
+        exposure = tuple(_nominal_union_seconds(near + crossing) for near, crossing in zip(proximity, order))
+        return dict(nominal_completion=completion, nominal_cmax=max(completion),
+                    total_nominal_time=sum(completion), exposure_seconds=exposure,
+                    proximity_seconds=tuple(_nominal_union_seconds(v) for v in proximity),
+                    same_rail_order_seconds=tuple(_nominal_union_seconds(v) for v in order),
+                    exposure_score=max(t + e for t, e in zip(completion, exposure)))
+
+
+def oriented_route_state(routes, directions, blocks, config) -> OrientedRouteState:
+    if len(routes) != 4 or len(directions) != 4:
+        raise ValueError("four explicit routes and direction vectors are required")
+    if any(len(route) != len(bits) or any(bit not in (0, 1) for bit in bits)
+           for route, bits in zip(routes, directions)):
+        raise ValueError("direction length/value mismatch")
+    routes = tuple(tuple(route) for route in routes)
+    directions = tuple(tuple(bits) for bits in directions)
+    return OrientedRouteState(routes, directions, _loads(routes, blocks, config),
+                              tuple(_route_arc_costs(route, directions[r], blocks, config)
+                                    for r, route in enumerate(routes)))
+
+
+def oriented_insert_variants(
+    state: OrientedRouteState, block: WeldingBlock, robot: int, position: int,
+    blocks: Mapping[str, WeldingBlock], config: ScientificConfig, *,
+    fixed_direction: int | None = None, locked_directions: Mapping[str, int] | None = None,
+    max_evaluations: int = 8, keep: int = 2, seed: int = 0,
+    check_initial_feasibility: bool = True,
+) -> tuple[tuple[tuple[OrientedRouteState, OrientedInsertionAction], ...], int]:
+    """One (block, robot, position, direction) decision with adjacent flips.
+
+    Only arcs incident to the inserted block or its immediate neighbours are
+    recomputed. Other routes and non-adjacent directions are retained verbatim.
+    No route DP, scheduler or certifier is called here.
+    Disabling the start check is only for a non-executed partial repair state;
+    its caller must validate the completed start before returning a solution.
+    """
+    locked = locked_directions or {}
+    route = state.routes[robot]
+    if not 0 <= position <= len(route) or not robot_is_eligible(block, robot, config):
+        raise ValueError("ineligible robot or invalid insertion position")
+    new_route = route[:position] + (block.block_id,) + route[position:]
+    original = dict(zip(route, state.directions[robot]))
+    local = tuple(i for i in (position - 1, position, position + 1) if 0 <= i < len(new_route))
+    choices = []
+    for i in local:
+        item = new_route[i]
+        if item in locked:
+            choices.append((locked[item],))
+        elif fixed_direction is not None:
+            choices.append((fixed_direction if i == position else original[item],))
+        else:
+            choices.append((0, 1))
+    combinations = list(itertools.product(*choices))
+    random.Random(seed).shuffle(combinations)
+    # A local direction combination changes only this robot's vector. Keep
+    # immutable route data once, and reuse identical geometry calculations.
+    routes = state.routes[:robot] + (new_route,) + state.routes[robot + 1:]
+    base_vector = list(state.directions[robot])
+    base_vector.insert(position, 0)
+    insertion_index = local.index(position)
+    duration = config.process_time(block.length)
+    loads = tuple(value + (duration if r == robot else 0.0)
+                  for r, value in enumerate(state.loads))
+    base_costs = _insert_route_arc_costs(route, state.directions[robot], state.arc_costs[robot],
+                                         block, position, 0, blocks, config)
+    refreshed_arcs = tuple(range(max(0, position - 2), min(len(new_route) - 1, position + 2)))
+    arc_cache = {}
+    other_points = ({r: oriented_endpoints(blocks[items[0]], state.directions[r][0])[0]
+                     for r, items in enumerate(state.routes) if r != robot and items}
+                    if check_initial_feasibility else {})
+    first_block = blocks[new_route[0]]
+    legal_first = {}
+    route_totals = tuple(sum(arcs) for arcs in state.arc_costs)
+    rows = []
+    used = 0
+    for bits in combinations[:max(0, max_evaluations)]:
+        used += 1
+        hint = bits[insertion_index]
+        vector = base_vector.copy()
+        for i, bit in zip(local, bits):
+            vector[i] = bit
+        if check_initial_feasibility:
+            first = vector[0]
+            if first not in legal_first:
+                points = dict(other_points)
+                points[robot] = oriented_endpoints(first_block, first)[0]
+                legal_first[first] = _initial_error(points, config) is None
+            if not legal_first[first]:
+                continue
+        directions = state.directions[:robot] + (tuple(vector),) + state.directions[robot + 1:]
+        # Reuse old arcs, splice the insertion, then refresh only up to four
+        # arcs touched by the predecessor/new block/successor direction tuple.
+        costs = list(base_costs)
+        for i in refreshed_arcs:
+            key = (i, vector[i], vector[i + 1])
+            if key not in arc_cache:
+                _, end = oriented_endpoints(blocks[new_route[i]], vector[i])
+                start, _ = oriented_endpoints(blocks[new_route[i + 1]], vector[i + 1])
+                arc_cache[key] = math.dist(end, start) / config.empty_speed
+            costs[i] = arc_cache[key]
+        arcs = state.arc_costs[:robot] + (tuple(costs),) + state.arc_costs[robot + 1:]
+        changes = tuple((new_route[i], original[new_route[i]], vector[i]) for i in local
+                        if i != position and original[new_route[i]] != vector[i])
+        action = OrientedInsertionAction(block.block_id, robot, position, hint, changes)
+        candidate = OrientedRouteState(routes, directions, loads, arcs)
+        rows.append((candidate, action))
+    # Retain the original within-route and then robot-order summations exactly.
+    rows.sort(key=lambda row: (sum(route_totals[:robot] + (sum(row[0].arc_costs[robot]),)
+                                   + route_totals[robot + 1:]), row[0].directions))
+    return tuple(rows[:keep]), used
+
+
+def joint_action_key(action: OrientedInsertionAction) -> tuple:
+    return (action.block_id, action.robot, action.position, action.direction,
+            tuple(tuple(change) for change in action.neighbour_changes))
+
+
+def joint_block_robots(block, pattern, config):
+    """Eligible owners for a block, with spatial ownership for formal X splits."""
+    if pattern.kind is SplitKind.X_SPLIT:
+        return ((0 if pattern.rail.value == "UPPER" else 2) + int(block.block_id.endswith("::1")),)
+    return tuple(r for r in range(4) if robot_is_eligible(block, r, config))
+
+
+def _joint_insertion_locations(state, block, pattern, blocks, config, insertion_limit, robot_id=None):
+    """Common robot/position pool, including direction-independent sibling pruning."""
+    for robot in joint_block_robots(block, pattern, config):
+        if robot_id is not None and robot != robot_id:
+            continue
+        route = state.routes[robot]
+        for position in bounded_insertion_positions(len(route), insertion_limit):
+            if any(blocks[route[i]].parent_id == block.parent_id and route[i] != block.block_id
+                   for i in (position - 1, position) if 0 <= i < len(route)):
+                continue
+            yield robot, position
+
+
+def has_joint_block_candidate(state, block, pattern, blocks, config, *,
+                              insertion_limit=8, check_initial_feasibility=True, robot_id=None):
+    """Exact membership of the joint action pool, without building route costs.
+
+    The public generator evaluates every local direction tuple (at most eight)
+    and retains all eight. At position 0 the new head has both directions; at
+    position 1 the previous head may flip; later positions leave it unchanged.
+    Other robots' heads stay fixed. Arc costs and sorting cannot remove the
+    last legal tuple, so the same initial-head check decides existence.
+    """
+    points = None
+    unchanged_legal = None
+    legal_heads = {}
+    for robot, position in _joint_insertion_locations(state, block, pattern, blocks, config, insertion_limit, robot_id):
+        # Match oriented_insert_variants' validation for malformed forced X
+        # assignments, after the same position/sibling filtering.
+        if not robot_is_eligible(block, robot, config):
+            raise ValueError("ineligible robot or invalid insertion position")
+        if not check_initial_feasibility:
+            return True
+        if points is None:
+            points = {r: oriented_endpoints(blocks[route[0]], state.directions[r][0])[0]
+                      for r, route in enumerate(state.routes) if route}
+        if position >= 2:
+            if unchanged_legal is None:
+                unchanged_legal = _initial_error(points, config) is None
+            if unchanged_legal:
+                return True
+            continue
+        head = block if position == 0 else blocks[state.routes[robot][0]]
+        key = robot, head.block_id
+        if key not in legal_heads:
+            legal_heads[key] = False
+            for direction in (0, 1):
+                candidate_points = dict(points)
+                candidate_points[robot] = oriented_endpoints(head, direction)[0]
+                if _initial_error(candidate_points, config) is None:
+                    legal_heads[key] = True
+                    break
+        if legal_heads[key]:
+            return True
+    return False
+
+
+def joint_block_candidates(
+    state: OrientedRouteState, block: WeldingBlock, pattern: SplitPattern,
+    blocks: Mapping[str, WeldingBlock], config: ScientificConfig, *,
+    insertion_limit: int = 8, first_only: bool = False, check_initial_feasibility: bool = True,
+    prefer_legal_start_recovery: bool = True, robot_id: int | None = None,
+):
+    """Shared student/teacher-replay action set, including neighbour flips.
+
+    All at-most-eight local direction configurations are exposed. The existing
+    bounded position rule is identical at training and inference. No teacher
+    label or future schedule is accepted by this function.
+    """
+    rows = []
+    for robot, position in _joint_insertion_locations(state, block, pattern, blocks, config, insertion_limit, robot_id):
+        variants, _ = oriented_insert_variants(state, block, robot, position, blocks, config,
+                                               max_evaluations=8, keep=8,
+                                               check_initial_feasibility=check_initial_feasibility)
+        for inserted, action in variants:
+            rows.append((inserted, action))
+            if first_only:
+                return tuple(rows)
+    if not check_initial_feasibility and prefer_legal_start_recovery:
+        rows=prefer_joint_legal_starts(rows,blocks,config)
+    return tuple(rows)
+
+
+def prefer_joint_legal_starts(variants, blocks, config):
+    """Existing initial-head preference, also applied after fixed-bit filtering."""
+    restored=[]
+    for inserted,action in variants:
+        points={r:oriented_endpoints(blocks[route[0]],inserted.directions[r][0])[0]
+                for r,route in enumerate(inserted.routes) if route}
+        if _initial_error(points,config) is None:
+            restored.append((inserted,action))
+    return tuple(restored or variants)

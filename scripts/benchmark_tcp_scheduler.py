@@ -6,8 +6,7 @@ REPORT_JSON line so the caller can save only the approved report artifact.
 from __future__ import annotations
 
 import argparse
-import csv
-from dataclasses import asdict, replace
+from dataclasses import replace
 import json
 import math
 import os
@@ -28,10 +27,10 @@ import numpy as np
 from numba import set_num_threads
 from mrta_reference.model import (ScientificConfig, TCP_SCIENTIFIC_CONFIG_V1, ParentWeld,
                                   Operation, OperationKind, ScheduleStatus)
-from mrta_reference.scope import TCP_SCOPE_V1, TCP_EVENT_POLICY_ID, FORMAL_SCOPE_V2
+from mrta_reference.scope import TCP_SCOPE_V1, TCP_EVENT_POLICY_ID
 from mrta_reference.fixed_taskset import generate_taskset
 from mrta_reference.scheduler import reference_schedule_from_templates_optimized
-from mrta_reference.tcp_scheduler import numeric_parameters, tcp_event_arrays, tcp_dispatch_templates
+from mrta_reference.tcp_scheduler import numeric_parameters, tcp_event_arrays
 from mrta_baselines.wag_vns import _legacy_priority_arrays, _numeric_templates, _schedule_from_arrays
 
 CONFIG = TCP_SCIENTIFIC_CONFIG_V1
@@ -174,69 +173,6 @@ def benchmark(count):
                 science_A=ScientificConfig().scientific_mapping(),science_B_C=CONFIG.scientific_mapping())
 
 
-def history():
-    """Reconstruct only the eleven recorded cases, disclose metric agreement."""
-    import torch
-    from mrta_search import gnn_constructor as gnn
-    import run_gnn_weld_layout as old_entry
-    from mrta_reference.scheduler import native_schedule, reference_schedule_optimized
-    torch.set_num_threads(1)
-    csv.field_size_limit(100_000_000)
-    path=ROOT/'results/gnn_weld_layout_comparison.csv'
-    with path.open(encoding='utf-8-sig',newline='') as stream:
-        recorded=[row for row in csv.DictReader(stream) if row['status']=='DEADLOCK']
-    source=dict(layouts('test'))
-    checkpoint=torch.load(ROOT/'models/gnn_weld_layout.pt',map_location='cpu',weights_only=False)
-    models={}
-    for name in ('GNN_VNEXT','GNN_VNEXT_WORKLOAD'):
-        model=gnn.VNextGNN(workload_lookahead=name.endswith('WORKLOAD'))
-        model.load_state_dict(checkpoint['models'][name]['state_dict'])
-        models[name]=model.eval()
-    cases=[]
-    for row in recorded:
-        name,method=row['layout_id'],row['method'];parents=source[name]
-        started=time.perf_counter()
-        result=(old_entry.rule_beam(parents) if method=='RULE/BEAM' else
-                gnn.construct_vnext_gnn(parents,models[method],ScientificConfig()))
-        case=dict(layout_id=name,method=method,recorded_status=row['status'],
-                  original_full_routes_saved=False)
-        if result.solution is None:
-            case.update(reconstruction='FAILED',reason=result.rejection_reason)
-        else:
-            from mrta_reference.scheduler import build_robot_routes,build_operation_templates
-            routes=build_robot_routes(result.solution,ScientificConfig(),dict(enumerate(result.directions)))
-            templates={r.robot_id:build_operation_templates(r,ScientificConfig()) for r in routes}
-            processing=[sum(op.duration for op in templates[r] if op.kind in (OperationKind.SETUP,OperationKind.WELD,OperationKind.POST)) for r in range(4)]
-            movement=[sum(op.duration for op in templates[r] if op.kind is OperationKind.MOVE) for r in range(4)]
-            agreement=all(math.isclose(processing[r],float(row[f'processing_r{r}_s']),abs_tol=1.e-6,rel_tol=1.e-9)
-                          and math.isclose(movement[r],float(row[f'move_r{r}_s']),abs_tol=1.e-6,rel_tol=1.e-9) for r in range(4))
-            directions=dict(enumerate(result.directions))
-            legacy=native_schedule(result.solution,ScientificConfig(),scope=FORMAL_SCOPE_V2,orientations=directions)
-            # Scheduler-only replay retains historical weld jobs. A separate
-            # call records compatibility with the new mandatory Y task domain.
-            oracle=reference_schedule_from_templates_optimized(templates,CONFIG)
-            raw=[np.array([(op.duration,*op.start,*op.end,op.start_time,op.end_time,k,KINDS.index(op.kind))
-                  for k,op in enumerate(templates[r])],float).reshape((-1,9)) for r in range(4)]
-            value,operations,completion,code=tcp_dispatch_templates(raw,numeric_parameters(CONFIG))
-            new_status=ScheduleStatus.FEASIBLE if code==0 else ScheduleStatus.INFEASIBLE if code==1 else ScheduleStatus.DEADLOCK
-            new_domain=native_schedule(result.solution,CONFIG,scope=TCP_SCOPE_V1,orientations=directions)
-            if new_status is not oracle.status or not np.allclose(completion,oracle.robot_completion,atol=1.e-7,rtol=1.e-9):
-                raise AssertionError('historical replay disagrees with independent oracle')
-            case.update(reconstruction='AGGREGATE_METRICS_MATCH' if agreement else 'METRICS_MISMATCH',
-                        aggregate_metrics_match=agreement,legacy_native_status=legacy.status.value,
-                        new_status=new_status.value,new_cmax_s=value if code==0 else None,oracle_status=oracle.status.value,
-                        reason=list(oracle.diagnostics),new_task_domain_status=new_domain.status.value,
-                        task_domain_reason=list(new_domain.diagnostics),processing_s=processing,move_s=movement,
-                        caveat='Historical B32 dispatch is no longer present; metric equality is necessary but does not prove route identity.')
-        case['elapsed_s']=time.perf_counter()-started;cases.append(case)
-        print('HISTORY',name,method,case.get('reconstruction'),case.get('new_status'),flush=True)
-    return dict(source=str(path.relative_to(ROOT)),recorded_count=len(recorded),cases=cases,
-                reconstructed_metrics_match=sum(c.get('aggregate_metrics_match',False) for c in cases),
-                reconstructed_new_feasible=sum(c.get('new_status')=='FEASIBLE' for c in cases),
-                verified_exact_route_recovery_count=None,
-                limitation='Original CSV lacks routes/directions and original B32 was removed before this upgrade. Exact historical recovery cannot be certified from aggregate metrics.')
-
-
 def experiments(budget):
     import torch
     from mrta_search.gnn_vns_br import BRConfig,run_gnn_vns_br
@@ -302,12 +238,12 @@ def experiments(budget):
 
 def main():
     parser=argparse.ArgumentParser()
-    parser.add_argument('--phase',choices=('benchmark','history','experiments'),required=True)
+    parser.add_argument('--phase',choices=('benchmark','experiments'),required=True)
     parser.add_argument('--count',type=int,default=3000)
     parser.add_argument('--budget',type=float,default=60.)
     args=parser.parse_args();set_num_threads(1)
     started=time.perf_counter()
-    result=(benchmark(args.count) if args.phase=='benchmark' else history() if args.phase=='history' else experiments(args.budget))
+    result=benchmark(args.count) if args.phase=='benchmark' else experiments(args.budget)
     print('REPORT_JSON '+json.dumps(dict(phase=args.phase,elapsed_s=time.perf_counter()-started,
           interpreter=sys.executable,configuration_id=CONFIG.configuration_id,scope_id=TCP_SCOPE_V1.scope_id,
           scheduler_policy=TCP_EVENT_POLICY_ID,result=result),allow_nan=False),flush=True)

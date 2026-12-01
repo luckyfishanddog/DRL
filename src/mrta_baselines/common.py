@@ -126,6 +126,7 @@ class BaselineAccounting:
     vnd_priority_bound_rejections: int = 0
     vnd_schedule_bound_prunes: int = 0
     vnd_native_candidate_evaluations: int = 0
+    tcp_gi_candidate_evaluations: int = 0
     initialization_reference_limit_hits: int = 0
     population_survival_events: int = 0
     optional_y_mutations_attempted: int = 0
