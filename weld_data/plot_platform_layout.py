@@ -452,115 +452,201 @@ def export_dataset(parts: list[LayoutPart], split: str, seeds: list[int] | None,
 
 
 
-def _scale_worker_init(parts, workbook):
-    global _scale_parts, _scale_welds, _scale_workbook
+def _scale_worker_init(parts, workbook, spacing=SPACING):
+    global _scale_parts, _scale_welds, _scale_workbook, _scale_spacing
     _scale_parts = parts
     _scale_welds = {p.ident: dataset_weld_paths(p) for p in parts}
     _scale_workbook = workbook
+    _scale_spacing = spacing
 
 
 def _scale_record(job):
     split, seed = job
     library = [p for p in _scale_parts if held_out(p.ident) == (split == 'test')]
-    placements = pack_platform(library, seed, SPACING)
-    return dataset_record(placements, _scale_welds, '', seed, SPACING, _scale_workbook)
+    placements = pack_platform(library, seed, _scale_spacing)
+    return dataset_record(placements, _scale_welds, '', seed, _scale_spacing, _scale_workbook)
 
 
-def check_scale_dataset(output_dir, parts):
-    """Read the actual JSONL and check original geometry, isolation and duplicates."""
+def _scale_rows(path, *, recover_tail=False):
+    """Only an interrupted, invalid last line of an output may be discarded."""
+    rows, offset = [], 0
+    lines = path.read_bytes().splitlines(keepends=True)
+    for index, line in enumerate(lines):
+        try:
+            rows.append(json.loads(line))
+        except (ValueError, UnicodeDecodeError):
+            if not recover_tail or index != len(lines)-1 or line.endswith(b'\n'):
+                raise ValueError(f'{path}: invalid JSON at line {index+1}')
+            with path.open('r+b') as stream:
+                stream.truncate(offset)
+            print('SCALE_DATA_RECOVERED_TAIL', path, 'retained', len(rows), flush=True)
+        offset += len(line)
+    return rows
+
+
+def _scale_sources(output_dir, spacing, datasets=None):
     source = PROJECT_DIR.parent/'data/weld_layout'
     history = {}
     for name in ('train', 'validation', 'test'):
-        for line in (source/f'{name}.jsonl').read_text(encoding='utf-8').splitlines():
-            row = json.loads(line)
+        for row in _scale_rows(source/f'{name}.jsonl'):
             if row['layout_id'] in history and history[row['layout_id']] != row:
                 raise ValueError('inconsistent historical layout primary key')
             history[row['layout_id']] = row
-    geometries = [layout_geometry(r) for r in history.values()]
+    prefix = {name:[] for name in ('train', 'validation', 'test')}
+    external = []
+    if spacing == SPACING:
+        for name in ('train', 'validation'):
+            prefix[name] = _scale_rows(source/f'{name}.jsonl')
+    else:
+        reusable = PROJECT_DIR.parent/'results/tcp_event_v1/hga_iafgi_spacing_0p5_500_layouts.jsonl'
+        if spacing == .5 and reusable.exists():
+            candidates = _scale_rows(reusable)
+            path = output_dir/'train.jsonl'
+            saved = (datasets.get('train') if datasets is not None
+                     else _scale_rows(path) if path.exists() else None)
+            # Preserve other valid checkpoints; an unused experiment stays external.
+            if saved is None or saved[:len(candidates)] == candidates[:len(saved)]:
+                prefix['train'] = candidates
+        paths = [source/'train_expanded.jsonl', source/'validation_fresh.jsonl']
+        paths += [source/'scale1000'/f'{name}.jsonl' for name in prefix]
+        paths += [reusable, PROJECT_DIR.parent/'results/tcp_event_v1/spacing_deadlock_0p5_layouts.jsonl']
+        for path in paths:
+            if (path.exists() and path.resolve().parent != output_dir.resolve()
+                    and not (path == reusable and prefix['train'])):
+                external.extend(_scale_rows(path))
+    return history, prefix, external
+
+
+def check_scale_dataset(output_dir, parts, spacing=SPACING, targets=None, workbook=None, *, datasets=None):
+    """Read the actual JSONL and check original geometry, isolation and duplicates."""
+    output_dir = Path(output_dir)
+    workbook = workbook or PROJECT_DIR/'C_layout_geometry.xlsx'
+    history, prefix, external = _scale_sources(output_dir, spacing, datasets)
+    geometries = [layout_geometry(r) for r in (*history.values(), *external)]
     library = {p.ident:p for p in parts}
     welds = {p.ident:dataset_weld_paths(p) for p in parts}
     current, intentional = [], 0
-    for split in ('train', 'validation', 'test'):
-        rows = [json.loads(line) for line in (output_dir/f'{split}.jsonl').read_text(encoding='utf-8').splitlines()]
+    for index, split in enumerate(('train', 'validation', 'test')):
+        path = output_dir/f'{split}.jsonl'
+        if datasets is None and path.stat().st_size >= MAX_DATASET_BYTES:
+            raise ValueError(f'{path}: dataset exceeds the 100MB file limit')
+        rows = _scale_rows(path) if datasets is None else datasets[split]
+        if targets is not None and len(rows) != targets[index]:
+            raise ValueError(f'{split}: expected {targets[index]} layouts, found {len(rows)}')
+        if spacing != SPACING and rows[:len(prefix[split])] != prefix[split]:
+            raise ValueError(f'{split}: approved 0.5m prefix differs from its source')
         counts, utilization, lengths, models = [], [], [], Counter()
         for row in rows:
-            if row['platform_size_xy_m'] != [20.,12.] or row['spacing_m'] != SPACING:
+            if row['platform_size_xy_m'] != [PLATFORM_WIDTH,PLATFORM_HEIGHT] or row['spacing_m'] != spacing:
                 raise ValueError('platform or clearance changed')
+            if not row['parts'] or not row['parents']:
+                raise ValueError('empty part or weld geometry')
             placements = []
             for part in row['parts']:
                 if held_out(part['model_id']) != (split == 'test'):
                     raise ValueError('held-out model leaked across splits')
                 x,y,right,top = part['bounds_xyxy_m']
+                if (not all(isfinite(v) for v in (x,y,right,top))
+                        or part['rotation_deg'] not in (0,90,180,270)):
+                    raise ValueError('invalid original part coordinates/rotation')
                 placement = Placement(library[part['model_id']],x,y,part['rotation_deg']//90)
                 if (not np.allclose(placement.bounds,(x,y,right,top),atol=1e-8,rtol=0)
                         or min(x,y) < -1e-8 or right > 20.+1e-8 or top > 12.+1e-8):
                     raise ValueError('invalid original part bounding box')
                 placements.append(placement)
                 models[part['model_id']] += 1
-            if minimum_clearance(placements) < SPACING-1e-8:
-                raise ValueError('part clearance below 0.3m')
-            rebuilt = dataset_record(placements,welds,row['layout_id'],row['geometry_seed'],SPACING,
-                                     PROJECT_DIR/'C_layout_geometry.xlsx')
+            clearance = minimum_clearance(placements)
+            if clearance < spacing-1e-8:
+                raise ValueError(f'part clearance below {spacing:g}m')
+            if (row['minimum_clearance_m'] is None or not isfinite(row['minimum_clearance_m'])
+                    or abs(clearance-row['minimum_clearance_m']) > 1e-8):
+                raise ValueError('stored minimum clearance differs from actual geometry')
+            rebuilt = dataset_record(placements,welds,row['layout_id'],row['geometry_seed'],spacing,workbook)
             if rebuilt['parents'] != row['parents']:
                 raise ValueError('stored welds differ from original extraction/rotation')
+            if rebuilt['source_workbook'] != row['source_workbook']:
+                raise ValueError('stored source workbook differs from original geometry')
             if any(hypot(p['end'][0]-p['start'][0],p['end'][1]-p['start'][1]) < .05-1e-10 for p in row['parents']):
                 raise ValueError('parent weld below the existing 50mm filter')
             geometry = layout_geometry(row)
             if any(same_layout(geometry,other) for other in current):
                 raise ValueError('duplicate geometry within the scale dataset')
             current.append(geometry)
-            if row['layout_id'] in history and row == history[row['layout_id']]:
+            if spacing == SPACING and row['layout_id'] in history and row == history[row['layout_id']]:
                 if split == 'test':raise ValueError('historical TEST reused as new TEST')
                 intentional += 1
             elif any(same_layout(geometry,other) for other in geometries):
                 raise ValueError('newly generated geometry duplicates historical data')
+            if spacing != SPACING and row in prefix[split]:
+                intentional += 1
             counts.append(len(row['parents'])); utilization.append(row['rectangle_utilization'])
             lengths.append(row['total_weld_length_xy_m'])
-        summary = dict(split=split,layouts=len(rows),parents=sum(counts),parent_range=[min(counts),max(counts)],
-            part_range=[min(len(r['parts']) for r in rows),max(len(r['parts']) for r in rows)],
-            weld_length_m_range=[min(lengths),max(lengths)],
-            rectangle_utilization_quantiles=np.quantile(utilization,[0,.25,.5,.75,1]).tolist(),
+        summary = dict(split=split,layouts=len(rows),parents=sum(counts),parent_range=[min(counts),max(counts)] if rows else [],
+            part_range=[min(len(r['parts']) for r in rows),max(len(r['parts']) for r in rows)] if rows else [],
+            weld_length_m_range=[min(lengths),max(lengths)] if rows else [],
+            rectangle_utilization_quantiles=np.quantile(utilization,[0,.25,.5,.75,1]).tolist() if rows else [],
             model_usage=dict(sorted(models.items())),duplicate_layouts=0)
         print('SCALE_DATA_CHECK',json.dumps(summary,ensure_ascii=False),flush=True)
-    print('SCALE_DATA_UNION',json.dumps(dict(historical_layouts=len(history),new_layouts=len(current),
+    print('SCALE_DATA_UNION',json.dumps(dict(historical_layouts=len(history),external_layouts=len(external),new_layouts=len(current),
         intentionally_reused_train_validation_prefix=intentional,new_geometry_duplicates=0)),flush=True)
 
 
-def export_scale_dataset(parts, workbook, output_dir, targets=(1000,100,100), workers=4):
+def export_scale_dataset(parts, workbook, output_dir, targets=(1000,100,100), workers=4, spacing=SPACING):
     """Extend the original generator; keep its 1024 trials and geometric equality."""
-    source = PROJECT_DIR.parent/'data/weld_layout'
-    history = {}
+    output_dir = Path(output_dir)
+    if not isfinite(spacing) or spacing <= 0 or workers < 1 or len(targets) != 3 or min(targets) < 1:
+        raise ValueError('invalid spacing, worker count or dataset targets')
+    if spacing != SPACING and output_dir.resolve() == (PROJECT_DIR.parent/'data/weld_layout/scale1000').resolve():
+        raise ValueError('a different spacing must not overwrite the existing 0.3m scale1000 dataset')
+    existing = {}
     for name in ('train','validation','test'):
-        for line in (source/f'{name}.jsonl').read_text(encoding='utf-8').splitlines():
-            row=json.loads(line);history[row['layout_id']]=row
-    prefix = {name:[json.loads(s) for s in (source/f'{filename}.jsonl').read_text(encoding='utf-8').splitlines()]
-              for name,filename in (('train','train'),('validation','validation'))}
-    prefix['test']=[]
-    output_dir.mkdir(parents=True,exist_ok=True)
-    geometries=[layout_geometry(r) for r in history.values()]
-    used_seeds={r['geometry_seed'] for r in history.values()}
-    datasets={}
-    for name,target in zip(('train','validation','test'),targets):
-        if target < len(prefix[name]):raise ValueError('target smaller than the permitted historical prefix')
-        path=output_dir/f'{name}.jsonl'
+        path = output_dir/f'{name}.jsonl'
         if path.exists():
             if path.stat().st_size >= MAX_DATASET_BYTES:
                 raise ValueError(f'{path}: dataset exceeds the 100MB file limit')
-            rows=[json.loads(s) for s in path.read_text(encoding='utf-8').splitlines()]
-        else:
-            rows=list(prefix[name])
-            with path.open('x',encoding='utf-8',newline='\n') as stream:
-                stream.write(''.join(json.dumps(r,ensure_ascii=False,allow_nan=False)+'\n' for r in rows))
+            existing[name] = _scale_rows(path,recover_tail=True)
+    history, prefix, external = _scale_sources(output_dir, spacing, existing)
+    geometries=[layout_geometry(r) for r in (*history.values(), *external)]
+    used_seeds={r['geometry_seed'] for r in (*history.values(), *external, *prefix['train'], *prefix['validation'])}
+    datasets, missing_prefix = {}, {}
+    for name,target in zip(('train','validation','test'),targets):
+        if target < len(prefix[name]):raise ValueError('target smaller than the permitted historical prefix')
+        rows=list(existing.get(name,prefix[name]))
+        if spacing != SPACING and len(rows) < len(prefix[name]) and rows == prefix[name][:len(rows)]:
+            missing_prefix[name] = prefix[name][len(rows):]
+            rows.extend(missing_prefix[name])
         if rows[:len(prefix[name])] != prefix[name] or len(rows)>target:
             raise ValueError('scale output prefix/count differs from the requested dataset')
-        for row in rows[len(prefix[name]):]:
+        for row in rows if spacing != SPACING else rows[len(prefix[name]):]:
             geometry=layout_geometry(row)
             if any(same_layout(geometry,g) for g in geometries):raise ValueError('duplicate existing scale layout')
             geometries.append(geometry);used_seeds.add(row['geometry_seed'])
         datasets[name]=rows
+    # Validate the complete reused/resumed geometry before appending any new layouts.
+    check_scale_dataset(output_dir,parts,spacing,workbook=workbook,datasets=datasets)
+    output_dir.mkdir(parents=True,exist_ok=True)
+    for name,rows in datasets.items():
+        path=output_dir/f'{name}.jsonl'
+        if not path.exists():
+            text=''.join(json.dumps(r,ensure_ascii=False,allow_nan=False)+'\n' for r in rows)
+            if len(text.encode('utf-8')) >= MAX_DATASET_BYTES:
+                raise ValueError(f'{path}: prefix exceeds the 100MB file limit')
+            with path.open('x',encoding='utf-8',newline='\n') as stream:
+                stream.write(text)
+        elif path.stat().st_size:
+            with path.open('r+b') as stream:
+                stream.seek(-1,2)
+                if stream.read(1) != b'\n':
+                    stream.seek(0,2);stream.write(b'\n')
+        if name in missing_prefix:
+            text=''.join(json.dumps(r,ensure_ascii=False,allow_nan=False)+'\n' for r in missing_prefix[name])
+            if path.stat().st_size + len(text.encode('utf-8')) >= MAX_DATASET_BYTES:
+                raise ValueError(f'{path}: prefix append would exceed the 100MB file limit')
+            with path.open('a',encoding='utf-8',newline='\n') as stream:
+                stream.write(text)
     seed=max(*used_seeds,2026111900)+1
     duplicates=0
-    with ProcessPoolExecutor(max_workers=workers,initializer=_scale_worker_init,initargs=(parts,workbook)) as pool:
+    with ProcessPoolExecutor(max_workers=workers,initializer=_scale_worker_init,initargs=(parts,workbook,spacing)) as pool:
         for name,target in zip(('train','validation','test'),targets):
             rows=datasets[name]
             path = output_dir/f'{name}.jsonl'
@@ -588,7 +674,7 @@ def export_scale_dataset(parts, workbook, output_dir, targets=(1000,100,100), wo
                         stream.write(line);stream.flush();size += increment
                     if len(rows)%20<workers*2 or len(rows)==target:
                         print('SCALE_DATA_PROGRESS',name,len(rows),'/',target,'duplicates',duplicates,flush=True)
-    check_scale_dataset(output_dir,parts)
+    check_scale_dataset(output_dir,parts,spacing,targets,workbook)
     print('SCALE_DATA_SKIPPED_DUPLICATES',duplicates,flush=True)
 
 
@@ -682,7 +768,7 @@ def main() -> None:
     parser.add_argument("--seed", type=int, action="append", help="随机种子，可重复指定")
     parser.add_argument("--spacing", type=float, action="append", help=f"件间净距（m），可重复指定，默认 {SPACING:g}")
     parser.add_argument("--split", choices=("all", "scale1000", *DATASET_SEEDS), help="导出 JSONL")
-    parser.add_argument('--scale-counts',type=int,nargs=3,default=(1000,100,100),metavar=('TRAIN','VALIDATION','TEST'))
+    parser.add_argument('--scale-counts',type=int,nargs=3,metavar=('TRAIN','VALIDATION','TEST'))
     parser.add_argument('--workers',type=int,default=4)
     parser.add_argument('--check-only',action='store_true')
     parser.add_argument("--output-dir", type=Path, help="指定 PNG 或 JSONL 的输出目录")
@@ -699,10 +785,14 @@ def main() -> None:
         if args.split:
             output_dir = args.output_dir or PROJECT_DIR.parent / "data" / "weld_layout"
             if args.split == 'scale1000':
-                if args.seed or args.spacing:parser.error('scale1000 retains fixed 0.3m clearance and separate seeds')
-                output_dir=args.output_dir or output_dir/'scale1000'
-                if args.check_only:check_scale_dataset(output_dir,parts)
-                else:export_scale_dataset(parts,args.workbook,output_dir,tuple(args.scale_counts),args.workers)
+                if args.seed or len(args.spacing or []) > 1:
+                    parser.error('scale1000 uses separate seeds and accepts a single --spacing')
+                spacing = gaps[0]
+                suffix = 'scale1000' if spacing == SPACING else f'scale1000_{spacing:g}m'.replace('.', 'p')
+                output_dir=args.output_dir or output_dir/suffix
+                targets = tuple(args.scale_counts) if args.scale_counts else ((3000,500,500) if spacing == .5 else None)
+                if args.check_only:check_scale_dataset(output_dir,parts,spacing,targets,args.workbook)
+                else:export_scale_dataset(parts,args.workbook,output_dir,targets or (1000,100,100),args.workers,spacing)
                 return
             seeds = list(dict.fromkeys(args.seed)) if args.seed else None
             export_dataset(parts, args.split, seeds, gaps, args.workbook, output_dir)

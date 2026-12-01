@@ -3,6 +3,262 @@ from __future__ import annotations
 import pytest
 
 
+@pytest.fixture(scope="module")
+def spacing500_runner():
+    import importlib.util
+    from pathlib import Path
+    path=Path(__file__).resolve().parents[1]/"scripts/run_hga_tcp_candidate_cap_2_spacing_0p3_500.py"
+    spec=importlib.util.spec_from_file_location("spacing500_runner_test",path)
+    module=importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _spacing500_item():
+    from types import SimpleNamespace
+    return dict(raw=dict(layout_id="sample",geometry_seed=123,spacing_m=.3),
+                atoms=150,stratum=1,spacing=.3,taskset=SimpleNamespace(parents=()))
+
+
+def _spacing500_row(runner,item=None,feasible=True,cmax=100.):
+    item=_spacing500_item() if item is None else item
+    row=runner.common_row(item,"HGA-K2")
+    row.update(result_source="reused_k2_100",status="FEASIBLE" if feasible else "NO_FEASIBLE_AFTER_FULL_BUDGET",
+        iterations=200000,termination_reason="ITERATION_LIMIT",runtime_s=100.,
+        initialization_runtime_s=2.,search_runtime_s=98.,reference_calls=300010,
+        vnd_native_candidate_evaluations=100000,final_feasible=int(feasible),
+        final_deadlock=0,terminal_failure_reason="" if feasible else "unknown",
+        native_cmax_s=cmax if feasible else "",initialization_diagnostics_source="pending")
+    runner.put_phase(row,"search",dict(native_evaluations=300000,initial_tcp_conflict=200000,
+        dispatch_deadlock=99000,feasible=1000,numeric_failure=0))
+    return row
+
+
+def test_spacing500_actual_selection_keeps_all_completed_k2_and_fifty_per_layer(spacing500_runner):
+    from collections import Counter
+    runner=spacing500_runner
+    items=runner.prepare()
+    assert len(items)==len({item["raw"]["layout_id"] for item in items})==500
+    assert Counter(item["stratum"] for item in items)=={layer:50 for layer in range(1,11)}
+    reused=runner.existing_k2()
+    retained=[item for item in items if item["raw"]["layout_id"] in reused]
+    assert len(retained)==100 and Counter(item["stratum"] for item in retained)=={layer:10 for layer in range(1,11)}
+    assert runner.EXCLUDED not in {item["raw"]["layout_id"] for item in items}
+    completed,_=runner.load_results(items)
+    assert sum(key[0]=="HGA-original" for key in completed)==500
+    assert all(runner.full_complete(row) for row in completed.values())
+    assert all(row["geometry_seed_source"]=="original_input_layout_id"
+               for key,row in completed.items() if key[0]=="HGA-original")
+
+
+def test_spacing500_selection_is_independent_of_outcome_and_input_order(monkeypatch,spacing500_runner):
+    runner=spacing500_runner
+    records={f"x{i:04}":dict(layout_id=f"x{i:04}",geometry_seed=i,spacing_m=.3,atoms=i//20+1) for i in range(3000)}
+    history={}
+    reused={}
+    for i,(name,raw) in enumerate(records.items()):
+        old=dict(layout_id=name,geometry_seed=i,atomic_task_count=raw["atoms"])
+        history[(.3,name,runner.SEED)]=(old,None,None,None)
+        if i%30==0:
+            reused[name]=dict(geometry_seed=i,atomic_task_count=raw["atoms"],size_stratum=i//300+1)
+    monkeypatch.setattr(runner,"make_item",lambda raw:dict(raw=raw,atoms=raw["atoms"],spacing=.3))
+    monkeypatch.setattr(runner.base,"check_spacing",lambda *args:None)
+    first=runner.select_500(records,history,reused)
+    for entry in history.values():
+        entry[0].update(final_feasible=0,native_cmax_s=9999999.,terminal_failure_reason="dispatch_deadlock")
+    second=runner.select_500(dict(reversed(list(records.items()))),history,reused)
+    assert [item["raw"]["layout_id"] for item in first]==[item["raw"]["layout_id"] for item in second]
+
+
+@pytest.mark.parametrize("remaining,numeric,expected",[(0,None,(0,0)),(2,None,("",2)),(2,1,(1,1))])
+def test_spacing500_missing_numeric_category_remains_unclassified(spacing500_runner,remaining,numeric,expected):
+    detail=dict(native_evaluations=10+remaining,initial_tcp_conflict=4,dispatch_deadlock=5,feasible=1)
+    if numeric is not None:detail["numeric_failure"]=numeric
+    result=spacing500_runner.phase_counts(detail)
+    assert (result["numeric_failure"],result["unclassified"])==expected
+
+
+def test_spacing500_rejects_negative_phase_residual(spacing500_runner):
+    with pytest.raises(ValueError):
+        spacing500_runner.phase_counts(dict(native_evaluations=5,initial_tcp_conflict=4,dispatch_deadlock=5,feasible=1))
+
+
+def test_spacing500_history_rejects_unlimited_tcp_vnd_even_with_none_parameter(monkeypatch,spacing500_runner):
+    import copy,json
+    runner=spacing500_runner
+    entry=next(iter(runner.history_records().values()))
+    saved=copy.deepcopy(entry[1]);detail=json.loads(saved["diagnostic"])
+    detail["search_accounting"]["vnd_native_candidate_evaluations"]=1
+    saved["diagnostic"]=json.dumps(detail)
+    monkeypatch.setattr(runner,"read_csv",lambda path:[saved] if path.name=="hga.csv" else [])
+    assert runner.history_records()=={}
+
+
+def test_spacing500_old_first_failure_is_not_a_terminal_reason(spacing500_runner):
+    import copy
+    runner=spacing500_runner
+    history=runner.history_records()
+    item=next(item for item in runner.prepare() if not history[(.3,item["raw"]["layout_id"],runner.SEED)][0]["final_feasible"])
+    entry=copy.deepcopy(history[(.3,item["raw"]["layout_id"],runner.SEED)])
+    entry[2]["tcp_diagnostics"].pop("terminal_failure",None)
+    entry[2]["tcp_diagnostics"]["first_failure"]={"reason":"dispatch_deadlock"}
+    row=runner.import_history(item,entry)
+    assert row["terminal_failure_reason"]=="unknown" and row["final_deadlock"] is None
+
+
+@pytest.mark.parametrize("init_only",[False,True])
+def test_spacing500_worker_exact_parameters_and_initialization_preserves_full_result(monkeypatch,spacing500_runner,init_only):
+    import math
+    from types import SimpleNamespace
+    runner=spacing500_runner
+    item=_spacing500_item()
+    saved=_spacing500_row(runner,item)
+    before=dict(saved)
+    init=dict(native_evaluations=10,initial_tcp_conflict=4,dispatch_deadlock=6,feasible=0,numeric_failure=0)
+    search=dict(native_evaluations=0 if init_only else 300000,initial_tcp_conflict=0 if init_only else 200000,
+                dispatch_deadlock=0 if init_only else 99000,feasible=0 if init_only else 1000,numeric_failure=0)
+    calls=[]
+    result=SimpleNamespace(certifier_calls=0,reference_calls=10 if init_only else 300010,
+        accounting=dict(tcp_gi_candidate_evaluations=0,vnd_native_candidate_evaluations=20,vnd_unique_calls=20),
+        iterations=0 if init_only else 200000,termination_reason="INITIALIZATION_ONLY" if init_only else "ITERATION_LIMIT",
+        tcp_diagnostics=dict(initialization=init,search=search,initialization_feasible=False,
+            first_failure={"reason":"dispatch_deadlock"},terminal_failure={"reason":"initial_tcp_conflict"}),
+        actual_runtime=3.,initialization_time=2.,search_time=1.,schedule=None)
+    def call(parents,config,settings,**kwargs):
+        calls.append(kwargs)
+        assert config is runner.CONFIG and settings is runner.SETTINGS
+        assert settings.vnd_tcp_candidate_cap==2 and settings.max_iterations==200000
+        assert settings.vnd_candidate_cap is None and settings.vnd_max_passes is None
+        assert (settings.mu,settings.lambda_size,settings.alpha,settings.initialization_reference_limit)==(20,10,20,20)
+        assert settings.direction_encoding=="EXPLICIT" and settings.vnd_objective=="ROUTE_CYCLE"
+        return result
+    monkeypatch.setattr(runner.base,"run_adapted_hga",call)
+    monkeypatch.setattr(runner.base,"peak_working_set_mb",lambda:500.)
+    row=runner.run_job(dict(item=item,initialization_only=init_only,saved=saved if init_only else None),{})
+    assert len(calls)==1 and calls[0]["init_mode"]=="original"
+    assert calls[0]["initialization_only"] is init_only
+    assert calls[0]["seed"]==20261129 and math.isinf(calls[0]["time_limit"])
+    assert calls[0]["checkpoints"]==() and calls[0]["certify"] is False
+    assert calls[0]["candidate_evaluator"] is runner.base.priority_schedule
+    assert runner.full_complete(row) and runner.initial_complete(row)
+    if init_only:
+        for key in ("runtime_s","initialization_runtime_s","search_runtime_s","iterations","status",
+                    "reference_calls","vnd_native_candidate_evaluations","final_feasible","terminal_failure_reason","native_cmax_s"):
+            assert row[key]==before[key]
+        assert row["initialization_diagnostic_runtime_s"]==3.
+        assert row["search.native_evaluations"]==before["search.native_evaluations"]
+    else:
+        assert row["terminal_failure_reason"]=="initial_tcp_conflict" and row["final_deadlock"]==0
+
+
+def test_spacing500_initialization_replay_count_mismatch_is_not_silently_used(monkeypatch,spacing500_runner):
+    from types import SimpleNamespace
+    runner=spacing500_runner;item=_spacing500_item();saved=_spacing500_row(runner,item)
+    result=SimpleNamespace(certifier_calls=0,reference_calls=11,iterations=0,termination_reason="INITIALIZATION_ONLY",
+        accounting=dict(tcp_gi_candidate_evaluations=0,vnd_native_candidate_evaluations=20,vnd_unique_calls=20),
+        tcp_diagnostics=dict(initialization=dict(native_evaluations=11),search=dict(native_evaluations=0)))
+    monkeypatch.setattr(runner.base,"run_adapted_hga",lambda *args,**kwargs:result)
+    monkeypatch.setattr(runner.base,"peak_working_set_mb",lambda:500.)
+    row=runner.run_job(dict(item=item,initialization_only=True,saved=saved),{})
+    assert "differs from the saved full run" in row["initialization_diagnostic_error"]
+    assert runner.full_complete(row) and not runner.initial_complete(row)
+
+
+def test_spacing500_resume_updates_diagnostics_without_rescheduling_full_k2(monkeypatch,spacing500_runner):
+    runner=spacing500_runner;item=_spacing500_item()
+    saved=_spacing500_row(runner,item)
+    enriched=dict(saved,initialization_feasible="0",initialization_diagnostics_source="initialization_only_rerun")
+    runner.put_phase(enriched,"initialization",dict(native_evaluations=10,initial_tcp_conflict=4,dispatch_deadlock=6,feasible=0,numeric_failure=0))
+    failed=dict(saved,initialization_diagnostic_error="interrupted")
+    monkeypatch.setattr(runner,"read_csv",lambda path:[saved,failed,enriched])
+    completed,_=runner.load_results([item])
+    assert len(completed)==1 and runner.pending_jobs([item],completed)==[]
+    assert len(runner.pending_jobs([item],{runner.row_key(saved):saved}))==1
+    assert runner.pending_jobs([item],{runner.row_key(saved):saved})[0]["initialization_only"] is True
+    assert runner.pending_jobs([item],{},only_initialization=True)==[]
+
+
+def test_spacing500_cmax_uses_per_pair_changes_and_common_feasible_only(spacing500_runner):
+    runner=spacing500_runner
+    pairs=[({"final_feasible":1,"native_cmax_s":100.},{"final_feasible":1,"native_cmax_s":90.}),
+           ({"final_feasible":1,"native_cmax_s":1000.},{"final_feasible":1,"native_cmax_s":1200.}),
+           ({"final_feasible":0,"native_cmax_s":""},{"final_feasible":1,"native_cmax_s":100.}),
+           ({"final_feasible":1,"native_cmax_s":100.},{"final_feasible":0,"native_cmax_s":""})]
+    stats=runner.pair_statistics(pairs)
+    assert stats["better"]==stats["worse"]==1 and stats["equal"]==0
+    assert sum(stats["changes"])/len(stats["changes"])==pytest.approx(5.)
+    assert stats["outcomes"]=={"both":2,"old_only":1,"k2_only":1}
+
+
+
+
+def test_spacing500_parent_saves_inflight_after_interrupt_and_resume_skips_it(monkeypatch,spacing500_runner):
+    from concurrent.futures import Future,wait as real_wait
+    runner=spacing500_runner
+    items=[]
+    for number in range(3):
+        item=_spacing500_item();item["raw"]=dict(item["raw"],layout_id=f"resume_{number}")
+        items.append(item)
+    completed={};submitted=[]
+    class Pool:
+        def __init__(self,**kwargs):assert kwargs["max_workers"]==1
+        def submit(self,function,job,environment):
+            item=job["item"];submitted.append(item["raw"]["layout_id"])
+            row=_spacing500_row(runner,item)
+            row.update(initialization_feasible=0,initialization_diagnostics_source="full_run")
+            runner.put_phase(row,"initialization",dict(native_evaluations=10,
+                initial_tcp_conflict=4,dispatch_deadlock=6,feasible=0,numeric_failure=0))
+            future=Future();future.set_result(row);return future
+        def shutdown(self,**kwargs):pass
+    interrupted=[False]
+    def wait_once(*args,**kwargs):
+        if not interrupted[0]:
+            interrupted[0]=True;raise KeyboardInterrupt
+        return real_wait(*args,**kwargs)
+    def save(name,row,**kwargs):
+        assert name=="results" and kwargs["fieldnames"]==runner.FIELDS
+        completed[runner.row_key(row)]=row
+    monkeypatch.setattr(runner,"summarize",lambda items:completed)
+    monkeypatch.setattr(runner,"ProcessPoolExecutor",Pool)
+    monkeypatch.setattr(runner,"wait",wait_once)
+    monkeypatch.setattr(runner.base,"append_row",save)
+    monkeypatch.setattr(runner.base,"repair_tail",lambda path:None)
+    monkeypatch.setattr(runner.base,"resource_info",lambda workers:dict(cpu_workers=1,memory_budget_mb=2048.))
+    runner.run_jobs(items,1)
+    assert len(completed)==1 and submitted==["resume_0"]
+    runner.run_jobs(items,1)
+    assert len(completed)==3 and submitted==["resume_0","resume_1","resume_2"]
+
+
+
+def test_spacing500_report_compares_paired_rows_and_keeps_unknown_terminal_unknown(monkeypatch,spacing500_runner):
+    runner=spacing500_runner
+    items=[];completed={}
+    for i in range(3):
+        item=_spacing500_item();item["raw"]=dict(item["raw"],layout_id=f"report_{i}");items.append(item)
+        old=_spacing500_row(runner,item,feasible=i==0)
+        old["method"]="HGA-original"
+        old["initialization_feasible"]=0;old["initialization_diagnostics_source"]="historical_tcp_diagnostics"
+        runner.put_phase(old,"initialization",dict(native_evaluations=10,initial_tcp_conflict=4,dispatch_deadlock=6,feasible=0,numeric_failure=0))
+        completed[runner.row_key(old)]=old
+        if i<2:
+            new=dict(old,method="HGA-K2")
+            completed[runner.row_key(new)]=new
+    runner.put_phase(completed[("HGA-original","report_0",runner.SEED)],"search",
+        dict(native_evaluations=10,initial_tcp_conflict=4,dispatch_deadlock=1,feasible=5,numeric_failure=0))
+    runner.put_phase(completed[("HGA-original","report_1",runner.SEED)],"search",
+        dict(native_evaluations=100,initial_tcp_conflict=10,dispatch_deadlock=90,feasible=0,numeric_failure=0))
+    captured=[]
+    monkeypatch.setattr(runner,"load_results",lambda items:(completed,completed))
+    monkeypatch.setattr(runner.base,"write_text",lambda path,text:captured.append(text))
+    runner.summarize(items)
+    text=captured[0]
+    assert "旧版完整历史 3/500；K2完整结果 2/500" in text
+    assert "91/110 (82.727%)" in text
+    assert "原因未知，比例不确定" in text
+    assert all(name in text for name in ("表1","表2","表3","表4","表5","跨环境","500组尚未完成"))
+
+
 def _fixed_tcp_hga_fixture():
     import mrta_baselines.hga as h
     from mrta_reference.fixed_taskset import generate_taskset

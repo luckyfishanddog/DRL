@@ -1,0 +1,66 @@
+{
+  "layout_id": "scale_train_1103",
+  "source": "data\\weld_layout\\scale1000\\train.jsonl",
+  "parent_welds": 101,
+  "atomic_tasks": 107,
+  "shared_y_band": [
+    5,
+    7
+  ],
+  "csv": "D:\\pybullet_test\\MRTA_GA\\DRL\\results\\tcp_event_v1\\exact_milp\\scale_train_1103.csv",
+  "json": "D:\\pybullet_test\\MRTA_GA\\DRL\\results\\tcp_event_v1\\exact_milp\\scale_train_1103.json",
+  "scientific_config": {
+    "delta_x": 0.5,
+    "delta_y": 1,
+    "empty_speed": 0.2,
+    "interference_dx": 0.5,
+    "interference_dy": 0.5,
+    "min_child_length": 0.5,
+    "numeric_epsilon": 1e-10,
+    "t_post": 30,
+    "t_pre": 20,
+    "weld_speed": 0.0108,
+    "workspace_x": [
+      0,
+      20
+    ],
+    "workspace_y": [
+      0,
+      12
+    ],
+    "configuration_id": "TCP_SCIENTIFIC_CONFIG_V1",
+    "interference_model": "TCP_SD_DD_V1",
+    "same_rail_sd": 3.5,
+    "opposing_rail_dd": 3,
+    "y_split_policy": "WHOLE_FIRST_MAX_MIN_V1"
+  },
+  "solver_parameters": {
+    "time_limit_s": 600,
+    "threads": 4,
+    "mip_gap": 0
+  },
+  "wall_runtime_s": 5.631325599970296,
+  "status": "GUROBI_ERROR",
+  "optimal": false,
+  "cmax": null,
+  "best_bound": null,
+  "mip_gap": null,
+  "runtime": 0,
+  "build_runtime": 5.289476800011471,
+  "diagnostics": [
+    "Gurobi error 10010: Model too large for size-limited license; visit https://gurobi.com/unrestricted for more information"
+  ],
+  "model_size": {
+    "variables": 135973,
+    "binaries": 67468,
+    "linear_constraints": 72283,
+    "indicator_constraints": 198752,
+    "directed_jobs": 520,
+    "route_arcs": 65904,
+    "safety_pairs": 0
+  },
+  "refinement_rounds": 0,
+  "temporal_clearance": 3.549812747687676e-05,
+  "coordination_policy": "GUROBI_GLOBAL_CONTINUOUS_TCP_MILP",
+  "optimality_scope": "MILP_WITH_REPORTED_TEMPORAL_CLEARANCE"
+}

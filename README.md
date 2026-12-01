@@ -7,8 +7,35 @@
 | Adapted-WAG+VNS | 独立文献对照组，保留既有210次旧口径正式结果 |
 | Adapted-HGA | 独立文献对照组，保留既有210次旧口径正式结果 |
 | GNN-VNS-BR | 本项目方法：监督学习的GNN候选排序与变邻域瓶颈重构 |
+| MILP + Gurobi | 固定任务域内联合分配、合并、排序、方向与全局连续时间 TCP 协调的精确对照 |
 
 主方法使用GNN监督学习排序，结合固定任务域上的瓶颈重构与原生调度评价。
+
+## Gurobi 连续时间 MILP
+
+可选依赖安装：`python -m pip install -e ".[exact]"`。在 DRL 中运行
+`D:\pybullet_test\.venv\Scripts\python.exe -B scripts/run_exact_milp.py --time-limit 600 --threads 4 --mip-gap 0`。
+`--dry-run` 只从既有 TRAIN 原父几何选择实例、按当前 `[5,7]` 共享带重新调用 `generate_taskset()`，不创建数据。
+默认优先选择8–20个原子任务的完整排样，否则选择最小完整排样；不会运行其他排样或启发式算法。
+
+模型以连续原子区间和方向为节点，用精确覆盖及相邻同归属区间互斥强制最大连续合并；有向弧决定四条开放路线。
+SETUP、WELD、POST、MOVE 开始时间共同优化，正焊接时长排除子回路。
+同一个 Gurobi 模型通过约束生成加入 `tcp_forbidden()` 的完整禁区析取，所有决策始终保持可变，未枚举分配或排列。
+起点占用 `[到达,WELD开始]` 和终点占用 `[WELD结束,离开]` 覆盖 SETUP、POST 和全部 WAIT；首任务从0部署、末 POST 后释放、空路线不占用。
+未通过连续安全分离的松弛 incumbent 不作为可行解返回；中间 BestBound 是带所报告数值时间分离量的 MILP 下界。
+连续冲突由 `tcp_conflict()` 判定，禁区投影两端加微小时间分离量（输出 `temporal_clearance`），防止求解器可行性容差和端点舍入留下碰撞；空间阈值及其 epsilon 使用原配置。
+`OPTIMAL` 和 BestBound 对应该数值分离模型；原始严格开边界可能只有下确界，不能把带正时间分离量的界无条件作为原始严格集合的数学下界。
+结果策略标记为 `GUROBI_GLOBAL_CONTINUOUS_TCP_MILP`，不冒充原生贪心调度，不调用原生评价器覆盖时间表。
+
+只写 `results/tcp_event_v1/exact_milp/<layout_id>.csv` 和 `.json`，每份小于100MB、拒绝覆盖；需要再次运行时显式选择 `--output-stem`。
+JSON 包括求解状态、证明最优标记、Cmax、BestBound、MIPGap、Gurobi运行时间，以及有解时的原子归属、合并作业、路线、方向和含WAIT的操作表。
+缺少 Gurobi、许可证错误和模型规模限制会如实记录，不切换其他求解器。
+
+2026-12-01 首轮真实排样使用当前 TRAIN 中最小完整实例 `scale_train_1103`（101条父焊缝、107个当前原子任务；不存在8–20原子任务的实例）。
+指定虚拟环境已安装 `gurobipy 14.0.0`，微型联合求解与针对性测试实际运行通过。
+真实模型含135973个变量、72283条线性约束、198752条Indicator约束，调用Gurobi时遇到 `10010: Model too large for size-limited license`。
+因此未产生真实实例的可行解、Cmax、BestBound或MIPGap，也未证明最优或不可行；卡在许可证规模检查，尚未进入MIP搜索。
+本次建模耗时5.289秒，建模至错误返回墙钟5.631秒，Gurobi优化时间0秒。需要支持该模型规模的有效许可证才能继续这一个实例。
 
 ## 全局初始化修正验证
 
