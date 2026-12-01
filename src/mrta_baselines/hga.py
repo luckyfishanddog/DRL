@@ -1648,7 +1648,7 @@ def _fbr_fixed_initialization(pending,eligible,travel,processing,points,paramete
     # structures, extra structures, rollbacks, exhausted, compatible complete,
     # same/cross-rail rejected structures, deepest rollback, head checks.
     counts = np.zeros(9,np.int64)
-    depth,best_depth,retreat_floor = 0,0,-1
+    depth,best_depth,retreat_floor,retreat_origin = 0,0,-1,-1
     best = [np.empty(0,np.int64) for _ in range(4)]
     best_bits = [np.empty(0,np.int64) for _ in range(4)]
     while depth < size:
@@ -1695,7 +1695,12 @@ def _fbr_fixed_initialization(pending,eligible,travel,processing,points,paramete
                         best,best_bits = candidate,directions
                     if retreat_floor >= 0 and depth > retreat_floor+backtrack_depth:
                         retreat_floor = -1
+                        retreat_origin = -1
                     accepted = True
+                    break
+                if k == 0:
+                    # The head mask search already included both directions
+                    # of this inserted/merged head; do not repeat its masks.
                     break
             if accepted:
                 break
@@ -1705,11 +1710,12 @@ def _fbr_fixed_initialization(pending,eligible,travel,processing,points,paramete
             continue
         if retreat_floor < 0:
             retreat_floor = max(0,depth-backtrack_depth)
+            retreat_origin = depth
         if depth <= retreat_floor or counts[1] >= backtrack_budget:
             break
         depth -= 1
         counts[2] += 1
-        counts[7] = max(counts[7],retreat_floor+backtrack_depth-depth)
+        counts[7] = max(counts[7],retreat_origin-depth)
     if depth == size:
         counts[4] = 1
         return saved[depth % slots],saved_bits[depth % slots],counts
@@ -1774,7 +1780,11 @@ def _fbr_retry_candidate(routes,bits,operations,eligible,travel,processing,point
     complete plan once, and must retain the real failure when it fails.
     """
     risks,done = _fbr_stalled_risks(routes,bits,operations,points,processing,parameters)
-    order = sorted(range(4),key=lambda r: (-risks[r],r))
+    order = np.arange(4)
+    for i in range(4):
+        for j in range(i+1,4):
+            if risks[order[j]] > risks[order[i]] or (risks[order[j]] == risks[order[i]] and order[j] < order[i]):
+                order[i],order[j] = order[j],order[i]
     best_routes,best_bits = routes,bits
     best_rank = (1000000,np.inf,np.inf)
     seen,attempts = 0,0
@@ -1797,8 +1807,16 @@ def _fbr_retry_candidate(routes,bits,operations,eligible,travel,processing,point
         proposals = np.empty((len(choices)+1,3),np.int64)
         proposals[:len(choices)] = choices
         proposals[-1,0],proposals[-1,1],proposals[-1,2] = source,len(reduced[source]),old_bit
-        for choice in proposals:
+        for proposal_index in range(len(proposals)):
+            choice = proposals[proposal_index]
             target,k,first_bit = choice
+            duplicate = False
+            for earlier in range(proposal_index):
+                if target == proposals[earlier,0] and k == proposals[earlier,1]:
+                    duplicate = True
+                    break
+            if duplicate:
+                continue
             attempts += 1
             for flip in range(2):
                 candidate = [route.copy() for route in reduced]
@@ -1829,7 +1847,7 @@ def _fbr_retry_candidate(routes,bits,operations,eligible,travel,processing,point
     return best_rank[0] < 1000000,best_routes,best_bits,attempts
 
 
-def _initial_native_observation(native,routes,ids):
+def _initial_native_observation(native,routes,ids,points=None,parameters=None):
     """Describe this return directly; never consult a previous failure."""
     value,_,operations,_ = native
     outcome = ('numeric_failure' if math.isnan(value) else 'feasible' if math.isfinite(value) else
@@ -1837,9 +1855,15 @@ def _initial_native_observation(native,routes,ids):
     if outcome == 'feasible':
         return outcome,None
     completed = [int(np.sum(rows[:,8] == 3.)) if len(rows) else 0 for rows in operations]
-    return outcome,dict(reason=outcome,completed_post_blocks=completed,
+    witness = dict(reason=outcome,completed_post_blocks=completed,
         next_tasks=[ids[route[n]] if n < len(route) else None for route,n in zip(routes,completed)],
         executed_end_times=[float(rows[-1,6]) if len(rows) else 0. for rows in operations])
+    if outcome=='initial_tcp_conflict' and points is not None:
+        witness['initial_conflicting_pairs'] = [[r,s,'same_rail' if r//2==s//2 else 'cross_rail']
+            for r in range(4) for s in range(r+1,4) if len(routes[r]) and len(routes[s]) and
+            initial_pair_conflict(points[routes[r][0],native[1][r][0]],
+                points[routes[s][0],native[1][s][0]],r,s,parameters)]
+    return outcome,witness
 
 
 
@@ -3519,6 +3543,7 @@ def _run_hga_oriented_native(parents, config, settings, *, seed, scope, checkpoi
         return previous
 
     init_started = time.perf_counter()
+    initial_details = []
     for index in range(settings.mu):
         if evaluator.expired:
             break
@@ -3533,17 +3558,19 @@ def _run_hga_oriented_native(parents, config, settings, *, seed, scope, checkpoi
             rng.shuffle(pending)
             routes = [np.empty(0, np.int64) for _ in range(4)]
             directions = [np.empty(0, np.int64) for _ in range(4)]
-            if workspace.fixed and init_mode=='tcp_bounded':
-                routes,directions,counts = _bounded_fixed_initialization(
+            if workspace.fixed and init_mode=='fbr':
+                routes,directions,counts = _fbr_fixed_initialization(
                     np.array(pending,np.int64),workspace.eligible,workspace.travel,workspace.processing,
                     workspace.points,workspace.parameters,workspace.fixed_starts,workspace.fixed_stops,
                     workspace.fixed_lookup,_FIXED_INITIALIZATION_SHORTEST)
                 for name,value in zip((
-                    'candidate_evaluations','rollbacks','successes','fallbacks','budget_hits',
-                    'same_rail_head_rejections','cross_rail_head_rejections'),counts):
-                    field = 'tcp_bounded_'+name
-                    setattr(accounting,field,getattr(accounting,field)+int(value))
-            for node in (() if init_mode=='tcp_bounded' else pending):
+                    'structure_attempts','extra_structure_attempts','rollbacks','exhaustions',
+                    'head_compatible_individuals','same_rail_rejections','cross_rail_rejections',
+                    'max_rollback_depth','head_checks'),counts):
+                    field = 'init_fbr_'+name
+                    setattr(accounting,field,max(getattr(accounting,field),int(value)) if
+                        name=='max_rollback_depth' else getattr(accounting,field)+int(value))
+            for node in (() if init_mode=='fbr' else pending):
                 if workspace.fixed and init_mode=='tcp_gi':
                     robot,position,bit,calls = _tcp_gi_fixed_insertion(
                         node,routes,directions,workspace.eligible,workspace.travel,workspace.processing,
@@ -3564,6 +3591,10 @@ def _run_hga_oriented_native(parents, config, settings, *, seed, scope, checkpoi
                     routes,directions = _merge_fixed_arrays(routes,directions,workspace.fixed_starts,
                         workspace.fixed_stops,workspace.fixed_lookup)
         routes, directions = workspace.repair(routes, selected, directions=directions)
+        detail = dict(index=index,raw_outcome=None,pre_vnd_outcome=None,retry_outcome=None,
+            raw_failure=None,retry_failure=None)
+        if init_mode=='fbr':
+            detail['fbr_filter_counts'] = [int(value) for value in counts]
         if index < settings.initialization_reference_limit:
             # Keep the existing unmodified initialization proposals as native
             # incumbents as well. These precede VND and are not offspring.
@@ -3577,9 +3608,36 @@ def _run_hga_oriented_native(parents, config, settings, *, seed, scope, checkpoi
                     accounting.scheduler_time += time.perf_counter() - started
                     accounting.reference_calls += 1
                     evaluator.observe_tcp_native(native,routes,workspace.ids)
+            if reuse_native and (initialization_only or init_mode=='fbr'):
+                detail['raw_outcome'],detail['raw_failure'] = _initial_native_observation(
+                    native,routes,workspace.ids,workspace.points,workspace.parameters)
+            if init_mode=='fbr' and detail['raw_outcome'] in ('initial_tcp_conflict','dispatch_deadlock'):
+                proposed,candidate,bits,attempts = _fbr_retry_candidate(routes,directions,native[2],
+                    workspace.eligible,workspace.travel,workspace.processing,workspace.points,workspace.parameters,
+                    workspace.fixed_starts,workspace.fixed_stops,workspace.fixed_lookup)
+                accounting.init_fbr_retry_structure_attempts += int(attempts)
+                if proposed and _oriented_identity(candidate,bits) != _oriented_identity(routes,directions):
+                    before_retry_calls = accounting.reference_calls
+                    retry = initial_native(candidate,bits)
+                    accounting.init_fbr_tcp_retry_attempts += 1
+                    accounting.init_fbr_tcp_retries += accounting.reference_calls-before_retry_calls
+                    detail['retry_outcome'],detail['retry_failure'] = _initial_native_observation(
+                        retry,candidate,workspace.ids,workspace.points,workspace.parameters)
+                    if math.isfinite(retry[0]) or (not math.isnan(retry[0]) and
+                        tcp_operation_progress(retry[2],sum(map(len,candidate))) >
+                        tcp_operation_progress(native[2],sum(map(len,routes)))):
+                        routes,directions,native = candidate,bits,retry
+                    accounting.init_fbr_retry_successes += int(math.isfinite(retry[0]))
+            if reuse_native and (initialization_only or init_mode=='fbr'):
+                detail['pre_vnd_outcome'],_ = _initial_native_observation(native,routes,workspace.ids)
             record(routes, directions, selected, native[0], f'HGA_ORIENTED_INITIAL_{index}',
                    native=native if route_objective or reuse_native else None)
-        population.append(local(routes, directions, selected))
+        individual = local(routes, directions, selected)
+        population.append(individual)
+        if initialization_only and reuse_native and workspace.fixed and tcp_vnd:
+            detail['post_vnd_outcome'],detail['post_vnd_failure'] = _initial_native_observation(
+                individual.native,individual.routes,workspace.ids,workspace.points,workspace.parameters)
+            initial_details.append(detail)
         now = time.perf_counter()
         if now - last_progress >= 60.:
             print('HGA_ORIENTED_INITIALIZATION', len(parents), seed, index + 1, round(evaluator.elapsed, 3),
@@ -3589,6 +3647,7 @@ def _run_hga_oriented_native(parents, config, settings, *, seed, scope, checkpoi
     initialization_time = time.perf_counter() - init_started
     initial_candidate, initial_calls = evaluator.best, accounting.reference_calls
     if initialization_only:
+        evaluator.tcp_diagnostics['initialization_individuals'] = initial_details
         return evaluator.finish(method_id=method_id,method_config_hash=canonical_config_hash(settings),
             iterations=0,initialization_time=initialization_time,termination_reason='INITIALIZATION_ONLY',
             initial_candidate=initial_candidate,initial_reference_calls=initial_calls,
@@ -3693,11 +3752,11 @@ def run_adapted_hga(
     init_mode: str = 'original',
     initialization_only: bool = False,
 ) -> BaselineResult:
-    if init_mode not in ('original','tcp_gi','tcp_bounded'):
-        raise ValueError('init_mode must be original or tcp_gi or tcp_bounded')
-    if init_mode in ('tcp_gi','tcp_bounded') and (fixed_taskset is None or not scientific_config.tcp_constraints
+    if init_mode not in ('original','tcp_gi','fbr'):
+        raise ValueError('init_mode must be original or tcp_gi or fbr')
+    if init_mode in ('tcp_gi','fbr') and (fixed_taskset is None or not scientific_config.tcp_constraints
                                or hga_config.vnd_objective!='ROUTE_CYCLE'):
-        name = 'TCP-GI' if init_mode=='tcp_gi' else 'TCP-bounded initialization'
+        name = 'TCP-GI' if init_mode=='tcp_gi' else 'HGA-FBR'
         raise ValueError(name+' requires the fixed TCP taskset and existing ROUTE_CYCLE HGA')
     if initialization_only and hga_config.direction_encoding!='EXPLICIT':
         raise ValueError('initialization_only uses the actual explicit-direction HGA path')

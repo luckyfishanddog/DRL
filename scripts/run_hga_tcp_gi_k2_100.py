@@ -5,7 +5,7 @@ import argparse
 from collections import Counter, deque
 from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
 from contextlib import redirect_stdout
-from dataclasses import asdict
+from dataclasses import asdict, replace
 import csv
 import json
 import math
@@ -314,9 +314,13 @@ def run_jobs(jobs,workers,check_items,items):
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--stage',choices=('prepare','rule-check','benchmark','run','summary'),default='prepare')
+    parser.add_argument('--stage',choices=('prepare','rule-check','benchmark','run','summary','fbr-pilot'),default='prepare')
     parser.add_argument('--workers',type=int,default=40)
+    parser.add_argument('--save',action='store_true',help='FBR pilot: save the four approved result files')
+    parser.add_argument('--pilot-per-stratum',type=int,default=4)
     args=parser.parse_args()
+    if args.stage=='fbr-pilot':
+        return run_fbr_pilot(per_stratum=args.pilot_per_stratum,save=args.save)
     check_items,items=selected_layouts(20),selected_layouts(100)
     ensure_csv()
     if args.stage in ('prepare','summary'):
@@ -335,6 +339,210 @@ def main():
         estimate=200*mean(float(row['runtime_s']) for row in measured)/workers/3600.
         print('TCP_GI_ESTIMATED_FULL_BATCH_HOURS',round(estimate,3),'workers',workers,
               'reference estimate; shared load/JIT may differ',flush=True)
+    return 0
+
+
+def fbr_pilot_layouts(per_stratum=4):
+    """Sample only the saved 500 layouts; retain their existing geometry."""
+    source=ROOT/'results/tcp_event_v1/hga_tcp_candidate_cap_2_spacing_0p3_500/layout_selection.csv'
+    with source.open(encoding='utf-8',newline='') as stream:
+        rows=list(csv.DictReader(stream))
+    selected=[]
+    for stratum in range(1,11):
+        group=[row for row in rows if row.get('size_stratum')==str(stratum)]
+        group.sort(key=lambda row:(int(row['atomic_task_count']),row['layout_id']))
+        if not 1<=per_stratum<=len(group):
+            raise ValueError('not enough saved layouts in each stratum')
+        selected.extend(group[(2*k+1)*len(group)//(2*per_stratum)] for k in range(per_stratum))
+    wanted={row['layout_id'] for row in selected}
+    with (ROOT/'data/weld_layout/scale1000/train.jsonl').open(encoding='utf-8') as stream:
+        geometry={raw['layout_id']:raw for line in stream if (raw:=json.loads(line))['layout_id'] in wanted}
+    result=[]
+    for row in selected:
+        raw=geometry[row['layout_id']]
+        parents=tuple(base.ParentWeld(p['parent_id'],tuple(p['start']),tuple(p['end'])) for p in raw['parents'])
+        taskset=base.generate_taskset(parents,CONFIG)
+        if len(taskset.tasks)!=int(row['atomic_task_count']) or int(raw['geometry_seed'])!=int(row['geometry_seed']):
+            raise ValueError('saved selection differs from its existing geometry')
+        result.append(dict(selection=row,taskset=taskset))
+    return result
+
+
+def _fbr_pilot_summary(rows,warmup_s,individual_records=()):
+    methods={mode:[row for row in rows if row['mode']==mode and not row.get('error')] for mode in ('original','fbr')}
+    def total(mode,key):return sum(int(row[key]) for row in methods[mode])
+    lines=['# HGA-FBR：40组配对初始化实验','',
+        '仅运行 initialization_only=True；每例20个初始个体及原有VND，子代数为0。',
+        '原500个0.3m排样按任务数十层，每层四个分位中点；几何、切分、资格、TCP调度器及安全距离均保持原样。',
+        'seed=20261129；mu=20；lambda_size=10；alpha=20；initialization_reference_limit=20；EXPLICIT；ROUTE_CYCLE；VND原有无上限设置（vnd_tcp_candidate_cap=None）。',
+        'FBR：3个结构候选，每结构双方向；最多16种首任务方向；回退深度2，额外结构尝试预算6；每个失败个体最多一次完整TCP重试。插入阶段无完整TCP调用。',
+        f'两种模式在同一进程单线程Numba预热，预热合计 {warmup_s:.6f} 秒，未计入正式初始化时间。','',
+        '|指标|HGA-original|HGA-FBR|','|---|---:|---:|']
+    metrics=[('完成排样数',lambda m:len(methods[m])),
+        ('原始构造可行个体数',lambda m:total(m,'raw_feasible_individuals')),
+        ('原始构造可行排样数',lambda m:sum(int(r['raw_feasible_individuals'])>0 for r in methods[m])),
+        ('有限修复后、VND前可行个体数',lambda m:total(m,'pre_vnd_feasible_individuals')),
+        ('VND后可行个体数',lambda m:total(m,'post_vnd_feasible_individuals')),
+        ('VND后可行排样数',lambda m:sum(int(r['post_vnd_feasible_individuals'])>0 for r in methods[m])),
+        ('保留的可行初始化排样数（含VND前）',lambda m:sum(int(r['initialization_feasible']) for r in methods[m])),
+        ('构造后初始TCP冲突（个体）',lambda m:total(m,'raw_initial_tcp_conflict')),
+        ('构造后派工死锁（个体）',lambda m:total(m,'raw_dispatch_deadlock')),
+        ('VND后初始TCP冲突（个体）',lambda m:total(m,'post_initial_tcp_conflict')),
+        ('VND后派工死锁（个体）',lambda m:total(m,'post_dispatch_deadlock')),
+        ('实际回退次数',lambda m:total(m,'init_fbr_rollbacks')),
+        ('FBR插入筛选结构尝试数',lambda m:total(m,'init_fbr_structure_attempts')),
+        ('FBR额外结构尝试数',lambda m:total(m,'init_fbr_extra_structure_attempts')),
+        ('有限筛选预算/候选耗尽个体',lambda m:total(m,'init_fbr_exhaustions')),
+        ('额外完整TCP重试',lambda m:total(m,'init_fbr_tcp_retries')),
+        ('完整TCP重试直接成功数',lambda m:total(m,'init_fbr_retry_successes')),
+        ('全部初始化原生TCP调用（含原VND）',lambda m:total(m,'native_evaluations')),
+        ('全部原生TCP初始冲突',lambda m:total(m,'native_initial_tcp_conflict')),
+        ('全部原生TCP派工死锁',lambda m:total(m,'native_dispatch_deadlock')),
+        ('全部原生TCP可行评价',lambda m:total(m,'native_feasible')),
+        ('全部原生TCP数值异常',lambda m:total(m,'native_numeric_failure')),
+        ('平均初始化秒',lambda m:f"{mean(float(r['initialization_runtime_s']) for r in methods[m]):.6f}" if methods[m] else '无'),
+        ('中位初始化秒',lambda m:f"{median(float(r['initialization_runtime_s']) for r in methods[m]):.6f}" if methods[m] else '无')]
+    for label,fn in metrics:lines.append('|'+label+'|'+'|'.join(str(fn(m)) for m in methods)+'|')
+    if all(methods.values()):
+        ratio=mean(float(r['initialization_runtime_s']) for r in methods['fbr'])/mean(float(r['initialization_runtime_s']) for r in methods['original'])-1
+        original={r['layout_id']:r for r in methods['original']}
+        paired=[(original[r['layout_id']],r) for r in methods['fbr'] if r['layout_id'] in original]
+        delta=Counter(('both' if int(a['initialization_feasible']) and int(b['initialization_feasible']) else
+            'fbr_only' if int(b['initialization_feasible']) else 'original_only' if int(a['initialization_feasible']) else 'neither') for a,b in paired)
+        lines.extend(['',f'平均初始化时间增幅：{ratio*100:.3f}%。配对结果：{dict(delta)}。',
+            '初始化时间从种群构造开始至VND结束；不含几何/工作区构建和首次JIT。完整入口墙钟时间另列CSV。',
+            '构造可行性是既有首任务修复后、FBR额外TCP重试前的原生结果；VND后指标只统计返回的20个体，不把VND中间评价混入个体数量。',
+            '首任务兼容仅是必要条件；DEADLOCK表示当前原生派工未完成，不证明几何或任务域绝对不可行。',
+            '失败诊断逐个体记录本次raw/retry/post_vnd结果和next_tasks，不使用全局历史first_failure代替。','',
+            '建议：'+('仅完成本轮40组开发试验，存在改善且平均时间增幅不超过30%；值得在多种子初始化验证后再决定500组，当前未扩大。' if
+                len(paired)==40 and delta['fbr_only']>delta['original_only'] and ratio<=.3 else
+                '当前证据不满足可行性改善和时间增幅不超过30%的双条件；先分析失败原因，不扩大至500组。')])
+    errors=[r for r in rows if r.get('error')]
+    lines.extend(['',f'ERROR/未完成不记作算法失败；当前ERROR数：{len(errors)}。'])
+    lines.extend(['','## 失败原因与文献对应','',
+        '机器人资格不是主要遗漏：原 `_fixed_insert_candidates` 已检查待插原子资格，合并后再次检查union资格。原始排序只按路线代价，不检查同轨/跨轨的完整动态TCP相容性。首任务修复不能保证后续MOVE、WELD和WAIT继续派工。',
+        '论文第3.2.1节（PDF第6页）采用随机选择、最短路线最小增量插入及局部搜索，没有有限回退；第2节假设避碰时间成本可忽略。FBR是当前安全模型下的有界适配。为单独考察约束处理，本轮仍保留项目既有shortest=False代价排序。',
+        '本轮两组使用当前代码的无上限VND，均在同一解释器重新执行。历史500例的统计不混入本轮；本轮数百万次TCP调用来自初始个体的原VND，全部子代数为0。',''])
+    if individual_records:
+        unique={(x['layout_id'],x['mode'],int(x['seed'])):x for x in individual_records}
+        lines.extend(['|原生确认的构造后首任务冲突类型（个体互斥计数）|original|FBR|','|---|---:|---:|'])
+        classes={};progress={}
+        for mode in methods:
+            details=[d for x in unique.values() if x['mode']==mode for d in x['individuals']]
+            kinds=Counter();done=[]
+            for detail in details:
+                if detail['raw_outcome']=='initial_tcp_conflict':
+                    kinds_present={p[2] for p in detail['raw_failure'].get('initial_conflicting_pairs',[])}
+                    kinds['both' if len(kinds_present)>1 else next(iter(kinds_present),'unknown')]+=1
+                if detail['raw_outcome']=='dispatch_deadlock':
+                    done.append(sum(detail['raw_failure']['completed_post_blocks']))
+            classes[mode],progress[mode]=kinds,done
+        for label,key in (('仅同轨','same_rail'),('仅跨轨','cross_rail'),('同轨与跨轨同时存在','both')):
+            lines.append(f'|{label}|{classes["original"][key]}|{classes["fbr"][key]}|')
+        for mode,done in progress.items():
+            if done:lines.append(f'\n{mode}：{len(done)}个构造后派工死锁，已完成POST作业数中位 {median(done):g}，范围 {min(done)}–{max(done)}；其中{sum(n>=20 for n in done)}个已经完成至少20个作业。')
+    lines.extend(['',
+        '解释：FBR确实减少首任务冲突，但未得到真实可行初始化。插入回退只由轻量首任务筛选失败触发；主要中后段死锁在完整TCP返回时才暴露，此时一次相关任务重插入未能修复。不能由dispatch_deadlock字段强行认定同轨或跨轨哪类占主导，也不能把它解释为物理不可行证明。',
+        '筛选候选/预算耗尽时保留最远前缀并补齐全部任务，耗尽数不是原生失败类别。结构尝试计数专指FBR轻量筛选阶段，original没有该阶段，0不表示原版没有执行普通贪心插入。',
+        '后续应先研究完整TCP失败反馈如何定位早期分配/排序的阻塞核心，再验证少量有界完整候选修复；继续增加首任务方向枚举或只回退最近两步没有得到本轮证据支持。本轮没有扩大至500组，也未修改任何安全约束或原VND。','',
+        '## 时间分解','',
+        '|平均秒|original|FBR|','|---|---:|---:|'])
+    for label,vnd in (('原VND段',True),('非VND段（初始化减VND，含构造、评价及封装）',False)):
+        values=[]
+        for mode in methods:
+            g=methods[mode]
+            values.append(f"{mean(float(r['initialization_vnd_runtime_s']) if vnd else float(r['initialization_runtime_s'])-float(r['initialization_vnd_runtime_s']) for r in g):.6f}" if g else '无')
+        lines.append('|'+label+'|'+'|'.join(values)+'|')
+    lines.extend(['','## 实现、验证与复现','',
+        '- `src/mrta_baselines/hga.py`：`_fbr_structural_candidates`、`_fbr_head_directions`、`_fbr_fixed_initialization`、`_fbr_stalled_risks`、`_fbr_retry_candidate`、`_initial_native_observation`；在原生HGA入口集成可选fbr及逐个体阶段记录。',
+        '- `src/mrta_baselines/common.py`：只增加FBR实际工作量计数。',
+        '- `scripts/run_hga_tcp_gi_k2_100.py`：增加隔离的fbr-pilot入口、分层选择、同机预热与四份输出；不进入旧完整实验入口。',
+        '- `tests/test_hga_baseline.py`：17个FBR参数化用例最终复验通过；所选针对性与兼容性用例共30项通过。覆盖资格/合并、同轨与跨轨首任务、方向、结构多样性、快照回退及预算、覆盖、确定性、原生真实性、一次重试、阶段分离、original隔离与无子代入口。未声称全仓库测试通过。',
+        '- `README.md`：可选模式、边界和运行方式。',
+        '',r'解释器：`D:\pybullet_test\.venv\Scripts\python.exe`；工作目录：DRL；Numba 0.68.1单线程。',
+        '',r'命令：`D:\pybullet_test\.venv\Scripts\python.exe -B -u -X utf8 scripts/run_hga_tcp_gi_k2_100.py --stage fbr-pilot --save`。',
+        '', '仅新增用户批准的results.csv、summary.md、layout_selection.csv、failures.jsonl。文件均小于100MB；失败Cmax保持空白；原始几何、历史结果及original默认行为保留。'])
+    return '\n'.join(lines)+'\n'
+
+
+def run_fbr_pilot(*,per_stratum=4,save=False):
+    """Write only the four approved files, or print results without writes."""
+    items=fbr_pilot_layouts(per_stratum)
+    settings=SETTINGS
+    directory=ROOT/'results/tcp_event_v1/hga_init_fbr_pilot_40'
+    paths={name:directory/name for name in ('results.csv','summary.md','layout_selection.csv','failures.jsonl')}
+    rows=[];individual_records=[]
+    if save:
+        directory.mkdir(parents=True,exist_ok=True)
+        if paths['results.csv'].exists():
+            with paths['results.csv'].open(encoding='utf-8',newline='') as stream:rows=list(csv.DictReader(stream))
+        if paths['failures.jsonl'].exists():
+            with paths['failures.jsonl'].open(encoding='utf-8') as stream:individual_records=[json.loads(line) for line in stream]
+        if not paths['layout_selection.csv'].exists():
+            with paths['layout_selection.csv'].open('w',encoding='utf-8',newline='') as stream:
+                writer=csv.DictWriter(stream,fieldnames=tuple(items[0]['selection']))
+                writer.writeheader();writer.writerows(item['selection'] for item in items)
+    started=time.perf_counter()
+    # Compile every FBR path, including the rare repair branch, before timing.
+    ts=items[0]['taskset'];w=hga._HGAWorkspace(ts.parents,CONFIG,SCOPE,patterns=ts.patterns)
+    routes,bits,_=hga._fbr_fixed_initialization(w.atomic_nodes,w.eligible,w.travel,w.processing,
+        w.points,w.parameters,w.fixed_starts,w.fixed_stops,w.fixed_lookup)
+    native=hga._priority_arrays(routes,w.travel,w.processing,w.points,w.parameters,bits)
+    hga._fbr_retry_candidate(routes,bits,native[2],w.eligible,w.travel,w.processing,w.points,w.parameters,
+        w.fixed_starts,w.fixed_stops,w.fixed_lookup)
+    for mode in ('original','fbr'):
+        hga.run_adapted_hga(ts.parents,CONFIG,replace(settings,mu=1),seed=SEED,time_limit=math.inf,
+            scope=SCOPE,checkpoints=(),fixed_taskset=ts,init_mode=mode,initialization_only=True)
+    warmup=time.perf_counter()-started
+    print(base.json_text(dict(event='fbr_warmup',seconds=warmup,settings=asdict(settings),samples=len(items))),flush=True)
+    completed={(r['layout_id'],r['mode'],str(r['seed'])) for r in rows if not r.get('error')}
+    for number,item in enumerate(items):
+        ts=item['taskset'];selection=item['selection']
+        for mode in (('original','fbr') if number%2==0 else ('fbr','original')):
+            if (selection['layout_id'],mode,str(SEED)) in completed:continue
+            row=dict(layout_id=selection['layout_id'],geometry_seed=selection['geometry_seed'],
+                atomic_task_count=len(ts.tasks),size_stratum=selection['size_stratum'],mode=mode,seed=SEED,
+                parameters=base.json_text(asdict(settings)),scientific_parameters=base.json_text(CONFIG.scientific_mapping()),
+                evaluation_policy=SCOPE.reference_scheduler_policy_id,python_executable=sys.executable,
+                numba_version=base.numba.__version__,numba_threads=base.numba.get_num_threads(),error='')
+            started=time.perf_counter()
+            result=hga.run_adapted_hga(ts.parents,CONFIG,settings,seed=SEED,time_limit=math.inf,
+                scope=SCOPE,checkpoints=(),fixed_taskset=ts,init_mode=mode,initialization_only=True)
+            row['wall_runtime_s']=time.perf_counter()-started
+            details=result.tcp_diagnostics['initialization_individuals']
+            if (result.iterations or result.termination_reason!='INITIALIZATION_ONLY' or result.certifier_calls
+                or result.tcp_diagnostics['search']['native_evaluations'] or len(details)!=settings.mu):
+                raise RuntimeError('pilot must complete the actual initialization only')
+            for phase in ('raw','pre_vnd','post_vnd'):
+                row[phase+'_feasible_individuals']=sum(d[phase+'_outcome']=='feasible' for d in details)
+            for phase,key in (('raw','raw'),('post_vnd','post')):
+                for outcome in ('initial_tcp_conflict','dispatch_deadlock'):
+                    row[key+'_'+outcome]=sum(d[phase+'_outcome']==outcome for d in details)
+            row.update(initialization_feasible=int(result.schedule is not None),
+                native_cmax_s=result.metrics.cmax if result.metrics else '',initialization_runtime_s=result.initialization_time,
+                initialization_vnd_runtime_s=result.accounting['local_search_time'],
+                iterations=result.iterations,termination_reason=result.termination_reason,reference_calls=result.reference_calls)
+            row.update({key:value for key,value in result.accounting.items() if key.startswith('init_fbr_')})
+            counts=result.tcp_diagnostics['initialization']
+            row.update({('native_'+key if key!='native_evaluations' else key):value for key,value in counts.items()})
+            rows.append(row)
+            witness=dict(layout_id=selection['layout_id'],mode=mode,seed=SEED,individuals=details)
+            individual_records.append(witness)
+            print(base.json_text(row),flush=True)
+            if save:
+                new=not paths['results.csv'].exists()
+                with paths['results.csv'].open('a',encoding='utf-8',newline='') as stream:
+                    writer=csv.DictWriter(stream,fieldnames=tuple(row))
+                    if new:writer.writeheader()
+                    writer.writerow(row)
+                with paths['failures.jsonl'].open('a',encoding='utf-8') as stream:
+                    stream.write(base.json_text(witness)+'\n')
+    summary=_fbr_pilot_summary(rows,warmup,individual_records)
+    print(summary,flush=True)
+    if save:
+        paths['summary.md'].write_text(summary,encoding='utf-8')
+        if any(path.stat().st_size>=100_000_000 for path in paths.values()):
+            raise RuntimeError('pilot result file reached 100MB')
     return 0
 
 

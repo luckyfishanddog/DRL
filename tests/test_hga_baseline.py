@@ -3,6 +3,249 @@ from __future__ import annotations
 import pytest
 
 
+def _fbr_numeric_fixture():
+    import numpy as np
+    # Nodes 0/1 are adjacent atoms; node 2 is their merged job. Node 3
+    # belongs to another parent. Only the native lookup defines unions.
+    starts=np.array([0,1,0,2],np.int64);stops=np.array([1,2,2,3],np.int64)
+    lookup=np.full((3,4),-1,np.int64)
+    for node,(lo,hi) in enumerate(zip(starts,stops)):lookup[lo,hi]=node
+    return (np.ones((4,4),np.bool_),np.zeros((4,4,2,2)),np.ones(4),
+        np.zeros((4,2,2)),np.array([1.,0.,0.,3.5,3.,1.e-10,1.]),starts,stops,lookup)
+
+
+def test_fbr_structural_width_does_not_count_two_directions_twice():
+    import numpy as np
+    import mrta_baselines.hga as h
+    e,t,p,pts,params,a,b,lookup=_fbr_numeric_fixture()
+    routes=[np.empty(0,np.int64) for _ in range(4)]
+    choices=h._fbr_structural_candidates(0,routes,routes,e,t,p,a,b,lookup)
+    assert len(choices)==3
+    assert len({(int(r),int(k)) for r,k,bit in choices})==3
+    assert list(choices[:,0])==[0,1,2]
+
+
+def test_fbr_merged_job_qualification_is_checked():
+    import numpy as np
+    import mrta_baselines.hga as h
+    e,t,p,pts,params,a,b,lookup=_fbr_numeric_fixture()
+    e[2,0]=False
+    routes=[np.array([0]),np.empty(0,np.int64),np.empty(0,np.int64),np.empty(0,np.int64)]
+    bits=[np.zeros(len(r),np.int64) for r in routes]
+    choices=h._fbr_structural_candidates(1,routes,bits,e,t,p,a,b,lookup)
+    assert len(choices) and all(r!=0 for r,k,bit in choices)
+    for r,k,bit in choices:
+        candidate=[x.copy() for x in routes];ds=[x.copy() for x in bits]
+        h._put_oriented(candidate,ds,1,bit,r,k)
+        candidate,ds=h._merge_fixed_arrays(candidate,ds,a,b,lookup)
+        assert all(e[n,robot] for robot,route in enumerate(candidate) for n in route)
+
+
+@pytest.mark.parametrize('robots,points,reason',[
+    ((0,1),(((0.,8.),(1.,8.)),((2.,8.),(3.,8.))),1),
+    ((0,2),(((5.,6.),(5.5,6.)),((5.,6.2),(5.5,6.2))),2),
+])
+def test_fbr_rejects_unavoidable_same_and_cross_rail_heads(robots,points,reason):
+    import numpy as np
+    import mrta_baselines.hga as h
+    routes=[np.empty(0,np.int64) for _ in range(4)]
+    for node,r in enumerate(robots):routes[r]=np.array([node])
+    bits=[np.zeros(len(r),np.int64) for r in routes]
+    params=np.array([1.,0.,0.,3.5,3.,1.e-10,1.])
+    valid,_,reasons=h._fbr_head_directions(routes,bits,np.array(points),np.zeros((2,2,2,2)),params)
+    assert not valid and reasons&reason
+
+
+def test_fbr_head_direction_flip_resolves_avoidable_conflict():
+    import numpy as np
+    import mrta_baselines.hga as h
+    from mrta_reference.tcp_scheduler import initial_pair_conflict
+    routes=[np.array([0]),np.array([1]),np.empty(0,np.int64),np.empty(0,np.int64)]
+    bits=[np.zeros(len(r),np.int64) for r in routes]
+    points=np.array([((4.,8.),(5.,8.)),((5.,8.),(9.,8.))])
+    params=np.array([1.,0.,0.,3.5,3.,1.e-10,1.])
+    assert initial_pair_conflict(points[0,0],points[1,0],0,1,params)
+    valid,ds,_=h._fbr_head_directions(routes,bits,points,np.zeros((2,2,2,2)),params)
+    assert valid and ds[1][0]==1
+    assert not initial_pair_conflict(points[0,ds[0][0]],points[1,ds[1][0]],0,1,params)
+    assert bits[1][0]==0
+
+
+def test_fbr_unchanged_heads_skip_repeated_checks_and_never_dispatch(monkeypatch):
+    import numpy as np
+    import mrta_baselines.hga as h
+    e,t,p,pts,params,a,b,lookup=_fbr_numeric_fixture();calls=[]
+    monkeypatch.setattr(h,'_fbr_structural_candidates',lambda node,routes,*args:np.array([[0,len(routes[0]),0]]))
+    def heads(routes,bits,*args):calls.append(1);return True,bits,0
+    monkeypatch.setattr(h,'_fbr_head_directions',heads)
+    monkeypatch.setattr(h,'tcp_fixed_arrays',lambda *args:pytest.fail('dispatch inside insertion'))
+    r,d,c=h._fbr_fixed_initialization.py_func(np.array([0,3]),e,t,p,pts,params,a,b,lookup)
+    assert len(calls)==1 and c[8]==1 and c[4]==1
+    assert list(r[0])==[0,3]
+
+
+def test_fbr_rollback_restores_atom_and_merge_snapshots(monkeypatch):
+    import numpy as np
+    import mrta_baselines.hga as h
+    e,t,p,pts,params,a,b,lookup=_fbr_numeric_fixture()
+    def choices(node,routes,*args):
+        return np.array([[0,0,0],[1,0,0]]) if node==1 else np.array([[0,0,0]])
+    def heads(routes,bits,*args):
+        bad=3 in routes[0] and 2 in routes[0]
+        return not bad,bits,1 if bad else 0
+    monkeypatch.setattr(h,'_fbr_structural_candidates',choices)
+    monkeypatch.setattr(h,'_fbr_head_directions',heads)
+    r,d,c=h._fbr_fixed_initialization.py_func(np.array([0,1,3]),e,t,p,pts,params,a,b,lookup)
+    assert c[2]==1 and c[1]==1 and c[4]==1
+    assert 0 in r[0] and 1 in r[1] and all(2 not in route for route in r)
+    atoms=[atom for route in r for node in route for atom in range(a[node],b[node])]
+    assert sorted(atoms)==[0,1,2]
+
+
+@pytest.mark.parametrize('budget',[0,1,6])
+def test_fbr_budget_exhaustion_retains_complete_unique_coverage(monkeypatch,budget):
+    import numpy as np
+    import mrta_baselines.hga as h
+    e,t,p,pts,params,a,b,lookup=_fbr_numeric_fixture()
+    monkeypatch.setattr(h,'_fbr_head_directions',lambda routes,bits,*args:(False,bits,3))
+    r,d,c=h._fbr_fixed_initialization.py_func(np.array([0,1,3]),e,t,p,pts,params,a,b,lookup,
+        backtrack_budget=budget)
+    assert c[1]<=budget and c[7]<=2 and c[3]==1 and c[4]==0
+    assert c[0]<=3+budget
+    atoms=[atom for robot,route in enumerate(r) for node in route for atom in range(a[node],b[node])]
+    assert sorted(atoms)==[0,1,2]
+    assert all(e[node,robot] for robot,route in enumerate(r) for node in route)
+
+
+def test_fbr_native_failure_observation_uses_this_individual():
+    import numpy as np
+    import mrta_baselines.hga as h
+    rows=np.zeros((1,9));rows[0,8]=3;rows[0,6]=9.
+    operations=[rows,*[np.empty((0,9)) for _ in range(3)]]
+    native=(float('inf'),None,operations,None)
+    outcome,witness=h._initial_native_observation(native,[[0,1],[2],[],[]],('a','b','c'))
+    assert outcome=='dispatch_deadlock' and witness['next_tasks']==['b','c',None,None]
+    assert witness['completed_post_blocks']==[1,0,0,0]
+
+
+def test_fbr_initialization_determinism_qualification_native_truth_and_original_isolation():
+    import math
+    import mrta_baselines.hga as h
+    from mrta_reference.model import TCP_SCIENTIFIC_CONFIG_V1 as C
+    from mrta_reference.scope import TCP_SCOPE_V1 as S
+    from mrta_reference.fixed_taskset import expand_routes
+    ts,w=_fixed_tcp_hga_fixture()
+    settings=h.AdaptedHGAConfig(mu=2,alpha=2,max_iterations=1,vnd_objective='ROUTE_CYCLE',vnd_tcp_candidate_cap=2)
+    def run(mode=None):
+        kw={} if mode is None else dict(init_mode=mode)
+        return h.run_adapted_hga(ts.parents,C,settings,seed=20261129,time_limit=math.inf,
+            scope=S,checkpoints=(),fixed_taskset=ts,initialization_only=True,**kw)
+    before=run();fbr=run('fbr');again=run('fbr');after=run('original')
+    assert before.solution==after.solution and before.directions==after.directions
+    assert before.tcp_diagnostics['initialization']==after.tcp_diagnostics['initialization']
+    assert fbr.solution==again.solution and fbr.directions==again.directions
+    assert fbr.tcp_diagnostics['initialization_individuals']==again.tcp_diagnostics['initialization_individuals']
+    assert fbr.iterations==0 and fbr.termination_reason=='INITIALIZATION_ONLY'
+    assert fbr.certifier_calls==0 and fbr.tcp_diagnostics['search']['native_evaluations']==0
+    assert fbr.accounting['init_fbr_tcp_retries']<=2
+    assert fbr.accounting['init_fbr_extra_structure_attempts']<=12
+    if fbr.solution is not None:
+        atoms=expand_routes(fbr.solution.routes)
+        owners={atom:r for r,route in enumerate(atoms) for atom in route}
+        assert len(owners)==sum(map(len,atoms))==len(ts.tasks)
+        assert all(owners[t.task_id] in t.eligible_robots for t in ts.tasks)
+        assert fbr.schedule.feasible and h.priority_schedule(fbr.solution,C,fbr.directions).feasible
+
+
+def test_fbr_head_filter_does_not_claim_native_feasibility(monkeypatch):
+    import math
+    import numpy as np
+    import mrta_baselines.hga as h
+    from mrta_reference.model import TCP_SCIENTIFIC_CONFIG_V1 as C
+    from mrta_reference.scope import TCP_SCOPE_V1 as S
+    ts,_=_fixed_tcp_hga_fixture()
+    empty=[np.empty((0,9)) for _ in range(4)]
+    def reject(routes,*args):return np.inf,[np.zeros(len(r),np.int64) for r in routes],empty,np.zeros(4)
+    monkeypatch.setattr(h,'_priority_arrays',reject)
+    import mrta_baselines.wag_vns as wag
+    monkeypatch.setattr(wag,'_priority_arrays',reject)
+    monkeypatch.setattr(h,'_fbr_retry_candidate',lambda routes,bits,*args:(False,routes,bits,0))
+    monkeypatch.setattr(h,'_vnd_oriented_arrays',lambda routes,bits,*args,**kw:(routes,bits,0.,0,0,False,False,0))
+    settings=h.AdaptedHGAConfig(mu=1,alpha=2,max_iterations=1,vnd_objective='ROUTE_CYCLE')
+    result=h.run_adapted_hga(ts.parents,C,settings,seed=4,time_limit=math.inf,scope=S,
+        checkpoints=(),fixed_taskset=ts,init_mode='fbr',initialization_only=True)
+    assert result.accounting['init_fbr_head_compatible_individuals']==1
+    assert result.schedule is None and not result.tcp_diagnostics['initialization_feasible']
+    detail=result.tcp_diagnostics['initialization_individuals'][0]
+    assert detail['raw_outcome']==detail['post_vnd_outcome']=='initial_tcp_conflict'
+
+
+def test_fbr_failed_complete_individual_has_at_most_one_tcp_retry(monkeypatch):
+    import math
+    import numpy as np
+    import mrta_baselines.hga as h
+    from mrta_reference.model import TCP_SCIENTIFIC_CONFIG_V1 as C
+    from mrta_reference.scope import TCP_SCOPE_V1 as S
+    ts,_=_fixed_tcp_hga_fixture();calls=[]
+    empty=[np.empty((0,9)) for _ in range(4)]
+    def native(routes,*args):
+        calls.append(1)
+        return np.inf,[np.zeros(len(r),np.int64) for r in routes],empty,np.zeros(4)
+    def retry(routes,bits,*args):
+        ds=[d.copy() for d in bits]
+        r=next(r for r in range(4) if len(ds[r]));ds[r][0]=1-ds[r][0]
+        return True,routes,ds,1
+    monkeypatch.setattr(h,'_priority_arrays',native)
+    import mrta_baselines.wag_vns as wag
+    monkeypatch.setattr(wag,'_priority_arrays',native)
+    monkeypatch.setattr(h,'_fbr_retry_candidate',retry)
+    monkeypatch.setattr(h,'_vnd_oriented_arrays',lambda routes,bits,*args,**kw:(routes,bits,0.,0,0,False,False,0))
+    settings=h.AdaptedHGAConfig(mu=1,alpha=2,max_iterations=1,vnd_objective='ROUTE_CYCLE')
+    result=h.run_adapted_hga(ts.parents,C,settings,seed=4,time_limit=math.inf,scope=S,
+        checkpoints=(),fixed_taskset=ts,init_mode='fbr',initialization_only=True)
+    assert result.accounting['init_fbr_tcp_retries']==1 and len(calls)==2
+    assert result.schedule is None
+    detail=result.tcp_diagnostics['initialization_individuals'][0]
+    assert detail['raw_outcome']==detail['retry_outcome']=='initial_tcp_conflict'
+
+
+def test_fbr_raw_and_post_vnd_counts_describe_different_stages(monkeypatch):
+    import math
+    import numpy as np
+    import mrta_baselines.hga as h
+    from mrta_reference.model import TCP_SCIENTIFIC_CONFIG_V1 as C
+    from mrta_reference.scope import TCP_SCOPE_V1 as S
+    ts,_=_fixed_tcp_hga_fixture()
+    def vnd(routes,bits,*args,**kw):
+        kw['native_state'][0][0]=np.inf
+        return routes,bits,0.,0,0,False,False,0
+    monkeypatch.setattr(h,'_vnd_oriented_arrays',vnd)
+    settings=h.AdaptedHGAConfig(mu=1,alpha=2,max_iterations=1,vnd_objective='ROUTE_CYCLE')
+    result=h.run_adapted_hga(ts.parents,C,settings,seed=4,time_limit=math.inf,scope=S,
+        checkpoints=(),fixed_taskset=ts,init_mode='fbr',initialization_only=True)
+    detail=result.tcp_diagnostics['initialization_individuals'][0]
+    assert detail['raw_outcome']=='feasible' and detail['post_vnd_outcome']!='feasible'
+    assert result.schedule.feasible  # The earlier real native incumbent is retained.
+
+
+def test_fbr_pilot_selects_existing_forty_layouts_in_ten_strata(tcp_gi_runner):
+    from collections import Counter
+    items=tcp_gi_runner.fbr_pilot_layouts()
+    assert len(items)==40 and len({i['selection']['layout_id'] for i in items})==40
+    assert Counter(i['selection']['size_stratum'] for i in items)=={str(k):4 for k in range(1,11)}
+    assert all(len(i['taskset'].tasks)==int(i['selection']['atomic_task_count']) for i in items)
+
+
+def test_fbr_pilot_cli_cannot_enter_full_experiment_or_write_old_results(monkeypatch,tcp_gi_runner):
+    import sys
+    runner=tcp_gi_runner;seen=[]
+    monkeypatch.setattr(sys,'argv',['runner','--stage','fbr-pilot'])
+    monkeypatch.setattr(runner,'run_fbr_pilot',lambda **kw:seen.append(kw) or 0)
+    monkeypatch.setattr(runner,'ensure_csv',lambda:pytest.fail('old result writer entered'))
+    monkeypatch.setattr(runner,'selected_layouts',lambda *args:pytest.fail('old full-run selection entered'))
+    assert runner.main()==0 and seen==[dict(per_stratum=4,save=False)]
+
+
 @pytest.fixture(scope="module")
 def spacing250_runner():
     import importlib.util

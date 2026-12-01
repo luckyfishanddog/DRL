@@ -137,6 +137,7 @@ class BaselineAccounting:
     init_fbr_max_rollback_depth: int = 0
     init_fbr_head_checks: int = 0
     init_fbr_tcp_retries: int = 0
+    init_fbr_tcp_retry_attempts: int = 0
     init_fbr_retry_structure_attempts: int = 0
     init_fbr_retry_successes: int = 0
     initialization_reference_limit_hits: int = 0

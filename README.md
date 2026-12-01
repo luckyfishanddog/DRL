@@ -39,6 +39,32 @@ JSON 包括求解状态、证明最优标记、Cmax、BestBound、MIPGap、Gurob
 
 ## 全局初始化修正验证
 
+### 可选 HGA-FBR 初始化（2026-12-02）
+
+`run_adapted_hga(..., fixed_taskset=ts, init_mode='fbr', initialization_only=True)`
+保留原随机任务顺序、现有 HGA 路线代价、固定原子合并及原 VND。
+`init_mode='original'` 仍为默认值，`tcp_gi` 保持原有语义。
+FBR 每步最多保留3个不同机器人/位置/合并作业结构，双方向不重复占结构名额；
+仅当实际首任务改变时，用原 `initial_pair_conflict()` 检查最多16个首任务方向组合。
+最近两步的路线及方向使用三个循环快照保存，单个体最多6次额外结构尝试。
+筛选失败时保留最远进展并补齐所有任务，明确记录筛选耗尽，完整可行性仍以原生TCP为准。
+插入阶段不调用完整TCP；完整构造失败时，仅依据本个体返回的操作及 `next_tasks`，
+对最多两条阻塞任务提出一次重插入候选，最多增加一次完整原生TCP调用。
+修复候选的局部连续碰撞投影只用于排序，不作为可行性证明；不改调度器、M1–M6或方向优化器。
+
+论文第3.2.1节采用随机选择、最短路线的最小增量插入，然后局部搜索；没有有限回退，
+其模型假设避碰耗时可忽略。FBR是当前TCP安全约束下的有界适配。
+为单独检验约束处理，FBR保留本项目固定任务初始化既有 `shortest=False` 代价排序，
+没有同时改回文献的最短路线排序。
+
+使用指定解释器，在DRL目录运行：
+`D:\pybullet_test\.venv\Scripts\python.exe -B -u -X utf8 scripts/run_hga_tcp_gi_k2_100.py --stage fbr-pilot --save`。
+此入口只从已保存500例中按十个规模层各取4例，在同机、同种子20261129下对照original和FBR，
+每例20个体及其原有无上限VND，不进入子代；JIT单独预热，分开记录构造后、有限修复后和VND后结果。
+仅保存已获用户同意的 `results/tcp_event_v1/hga_init_fbr_pilot_40/` 下
+`results.csv`、`summary.md`、`layout_selection.csv`、`failures.jsonl` 四个小文件。
+去掉 `--save` 仅输出到终端。实际结果及是否值得扩大实验见该目录的 `summary.md`。
+
 WAG 对柔性任务分别试放上下轨，每次联合枚举两条轨道的合法 X 边界，以四机器人最大处理负载为主目标、负载平方和为次目标；固定 X 子任务和 LNS 保留任务计入固定负载。最优边界周围仍按原顺序生成最多25个偏移方案，LNS 使用同一分配器。HGA 固定任务集的实际初始化插入改用 `shortest=False`，保持 `ROUTE_CYCLE`、显式方向及原遗传/局部搜索机制。共享 TCP 调度器保持原样。
 
 `CommonBaselineEvaluator` 保留 `first_failure`，另从已返回的操作中选择 `terminal_failure`：按 POST 完成数、完成比例、最大已执行结束时间依次比较，完全相同时保留首次记录，不增加调度调用。
