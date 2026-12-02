@@ -17,6 +17,240 @@ from mrta_search import gnn_vns_br as search
 CONFIG = TCP_SCIENTIFIC_CONFIG_V1
 
 
+@pytest.mark.parametrize("source", ["restricted_first", "load_travel", "spatial", "randomized_insertion"])
+def test_complete_constructors_preserve_atoms_merge_directions_and_real_eligibility(source):
+    parents = (ParentWeld("p", (1., 9.), (7., 9.)),
+               ParentWeld("q", (12., 9.), (14., 9.)),
+               ParentWeld("r", (1., 2.), (3., 2.)))
+    taskset = generate_taskset(parents, CONFIG)
+    # An asymmetric fixed qualification fixture exposes the spatial bug:
+    # p is right-robot-only, q left-robot-only, r lower-right-only.
+    allowed = {"p": (1,), "q": (0,), "r": (3,)}
+    taskset = replace(taskset, tasks=tuple(replace(task, eligible_robots=allowed[task.source_parent_id])
+                                          for task in taskset.tasks))
+    workspace = search.FixedWorkspace(taskset, CONFIG)
+    routes, bits = workspace._construct_initial(source, random.Random(7))
+    assert workspace.validate(routes, bits)
+    assert sum(map(len, routes)) == 3  # Five p atoms must become one owned job.
+    assert not len(routes[2])
+    for robot, route in enumerate(routes):
+        for node in route:
+            assert workspace.numeric.eligible[node, robot]
+            assert all(robot in taskset.tasks[index].eligible_robots for index in workspace.job_atoms[node])
+    assert workspace.evaluations == 0
+
+
+def test_first_complete_feasible_start_returns_before_other_constructors_or_gnn(workspace, monkeypatch):
+    complete = complete_deadlock(workspace)
+    sources = []
+    calls = fake_native(monkeypatch, 0)
+
+    def construct(source, rng, *, deadline=None):
+        sources.append(source)
+        return complete.routes, complete.bits
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("fast initialization must not evaluate prefixes or run GNN/VNS")
+
+    monkeypatch.setattr(workspace, "_construct_initial", construct)
+    monkeypatch.setattr(workspace, "evaluate_partial", forbidden)
+    monkeypatch.setattr(workspace, "initialize", forbidden)
+    monkeypatch.setattr(search, "candidate_actions", forbidden)
+    monkeypatch.setattr(search, "local_graph", forbidden)
+    result = workspace.initialize_feasible(random.Random(7), max_evaluations=32)
+    assert result is not None and result.feasible and result.native_code == 0
+    assert sources == ["restricted_first"]
+    assert workspace.validate(result.routes, result.bits)
+    assert workspace.initialization["construction_attempts"] == 1
+    assert len(calls) == 1
+    workspace.schedule_result(result)
+    assert len(calls) == 1
+
+
+def test_spatial_prefers_one_qualified_owner_per_rail_without_fragmenting_long_parents(workspace):
+    routes, bits = workspace._construct_initial("spatial", random.Random(7))
+    assert workspace.validate(routes, bits)
+    assert not len(routes[1]) and not len(routes[3])
+    assert span(workspace, "p") in routes[0]
+    assert sum(map(len, routes)) == 3
+    assert workspace.evaluations == 0
+
+
+def test_spatial_heavy_outer_and_light_shared_jobs_follow_one_y_sweep():
+    parents = (ParentWeld("u_outer", (1., 11.), (5., 11.)),
+               ParentWeld("u_inner", (1., 8.), (5., 8.)),
+               ParentWeld("l_inner", (1., 4.), (2., 4.)),
+               ParentWeld("l_outer", (1., 1.), (2., 1.)))
+    workspace = search.FixedWorkspace(generate_taskset(parents, CONFIG), CONFIG)
+    routes, bits = workspace._construct_initial("spatial", random.Random(7))
+    assert workspace.validate(routes, bits)
+    assert list(routes[0]) == [span(workspace, "u_outer"), span(workspace, "u_inner")]
+    assert list(routes[2]) == [span(workspace, "l_inner"), span(workspace, "l_outer")]
+
+
+def test_six_complete_starts_follow_order_and_use_distinct_restart_rngs(workspace, monkeypatch):
+    complete = complete_deadlock(workspace)
+    calls = fake_native(monkeypatch, 2)
+    traces = []
+
+    def construct(source, rng, *, deadline=None):
+        traces.append((source, rng.random()))
+        return complete.routes, complete.bits
+
+    monkeypatch.setattr(workspace, "_construct_initial", construct)
+    monkeypatch.setattr(workspace, "_repair_deadlocked_initial_state", lambda state, deadline, **kwargs: None)
+    # Preserve the existing root witness expected by failure reporting.
+    workspace._initial_repair_witness = complete
+    assert workspace.initialize_feasible(random.Random(7)) is None
+    assert [source for source, _ in traces] == [
+        "restricted_first", "load_travel", "spatial",
+        "randomized_insertion", "randomized_insertion", "randomized_insertion"]
+    assert traces[-1][1] != traces[-2][1]
+    assert workspace.initialization["construction_attempts"] == 6
+    assert len(workspace._initial_repair_roots) <= 2
+    assert len(calls) == 1  # Identical complete routes reuse the native cache.
+
+
+@pytest.mark.parametrize("budget, expected_success, expected_calls", [(1, False, 1), (7, True, 7)])
+def test_fast_initialization_construction_and_repair_share_total_budget(
+        workspace, monkeypatch, budget, expected_success, expected_calls):
+    complete = complete_deadlock(workspace)
+    constructions = []
+    calls = fake_native(monkeypatch, lambda routes, bits: 0 if len(routes[1]) else 2)
+
+    def construct(source, rng, *, deadline=None):
+        routes, bits = list(complete.routes), [row.copy() for row in complete.bits]
+        index = len(constructions)
+        bits[0][:] = [index & 1, (index >> 1) & 1]
+        bits[2][0] = (index >> 2) & 1
+        constructions.append(source)
+        return routes, bits
+
+    def candidates(parent, limit):
+        routes, bits = list(parent.routes), list(parent.bits)
+        routes[0] = np.array([span(workspace, "p")], np.int64)
+        bits[0] = np.array([1], np.int64)
+        routes[1] = np.array([span(workspace, "q")], np.int64)
+        bits[1] = np.array([0], np.int64)
+        return [("MOVE", routes, bits)]
+
+    monkeypatch.setattr(workspace, "_construct_initial", construct)
+    monkeypatch.setattr(workspace, "_initial_repair_candidates", candidates)
+    result = workspace.initialize_feasible(random.Random(7), max_evaluations=budget)
+    assert bool(result is not None and result.feasible) is expected_success
+    assert len(calls) == workspace.evaluations == expected_calls <= budget
+    assert workspace.initialization["repair_evaluations"] == int(expected_success)
+    assert len(constructions) <= 6
+
+
+def test_fast_initialization_expired_deadline_does_not_construct_or_dispatch(workspace, monkeypatch):
+    def forbidden(*args, **kwargs):
+        raise AssertionError("deadline must be checked before a new complete construction")
+
+    monkeypatch.setattr(workspace, "_construct_initial", forbidden)
+    monkeypatch.setattr(search, "_priority_arrays", forbidden)
+    assert workspace.initialize_feasible(random.Random(7), time.perf_counter()-1.) is None
+    assert workspace.initialization["status"] == "TIME_LIMIT"
+    assert workspace.initialization["native_evaluations"] == 0
+
+
+def test_incomplete_constructor_output_cannot_reach_native_dispatch(workspace, monkeypatch):
+    monkeypatch.setattr(workspace, "_construct_initial", lambda source, rng, **kwargs: one_job(workspace))
+    calls = fake_native(monkeypatch, 0)
+    assert workspace.initialize_feasible(random.Random(7)) is None
+    assert workspace.initialization["status"] == "STRUCTURAL_INVALID"
+    assert len(calls) == 0
+
+
+def test_real_initial_tcp_conflict_enters_first_direction_repair():
+    parents = (ParentWeld("p", (1., 10.), (4., 10.)),
+               ParentWeld("q", (6., 10.), (9., 10.)))
+    workspace = search.FixedWorkspace(generate_taskset(parents, CONFIG), CONFIG)
+    routes, bits = empty_routes(), empty_routes()
+    routes[0], bits[0] = np.array([span(workspace, "p")], np.int64), np.array([1], np.int64)
+    routes[1], bits[1] = np.array([span(workspace, "q")], np.int64), np.array([0], np.int64)
+    initial = workspace.evaluate(routes, bits)
+    assert initial.status is ScheduleStatus.INFEASIBLE and initial.native_code == 1
+    before = workspace.evaluations
+    result = workspace._repair_deadlocked_initial_state(initial, time.perf_counter()+30., max_evaluations=8)
+    assert result is not None and result.feasible and result.native_code == 0
+    assert workspace.validate(result.routes, result.bits)
+    assert workspace.initialization["repair_operation"] == "FIRST_TCP"
+    assert 0 < workspace.evaluations-before <= 8
+    evaluated = workspace.evaluations
+    workspace.schedule_result(result)
+    assert workspace.evaluate(result.routes, result.bits) is result
+    assert workspace.evaluations == evaluated
+
+
+def test_real_fast_complete_initialization_uses_native_arrays_once(monkeypatch):
+    taskset = generate_taskset((ParentWeld("p", (1., 10.), (3., 10.)),
+                               ParentWeld("r", (12., 2.), (14., 2.))), CONFIG)
+    warm = search.FixedWorkspace(taskset, CONFIG)
+    warm.evaluate(*warm._construct_initial("restricted_first", random.Random(0)))
+    workspace = search.FixedWorkspace(taskset, CONFIG)
+    evaluate, calls = search._priority_arrays, []
+
+    def native(*args, **kwargs):
+        calls.append(1)
+        return evaluate(*args, **kwargs)
+
+    monkeypatch.setattr(search, "_priority_arrays", native)
+    result = workspace.initialize_feasible(random.Random(7), time.perf_counter()+5.)
+    assert result is not None and result.feasible and result.native_code == 0
+    assert workspace.validate(result.routes, result.bits)
+    assert workspace.initialization["attempted_sources"] == ["restricted_first"]
+    assert math.isfinite(result.value) and any(len(ops) for ops in result.operations)
+    assert workspace.evaluations == len(calls) == 1
+    assert workspace.evaluate(result.routes, result.bits) is result
+    assert workspace.schedule_result(result).cmax == result.value
+    assert workspace.evaluations == 1
+
+
+def test_new_fast_results_exclude_legacy_beam_successes(monkeypatch):
+    import importlib
+    from pathlib import Path
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    runner = importlib.import_module("run_gnn_vns_br")
+    old = {"time_limit_s": "60", "evaluation_budget": "5000", "status": "FEASIBLE"}
+    current = {"time_limit_s": "5", "evaluation_budget": "32", "status": "DEADLOCK"}
+    assert runner._fast_initialization_rows([old, current]) == [current]
+
+
+def test_init_rerun_all_appends_a_new_attempt_for_an_already_successful_case(monkeypatch):
+    import importlib
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    runner = importlib.import_module("run_gnn_vns_br")
+    previous = dict(split="train", layout_id="existing", seed="7", attempt="2",
+                    status="FEASIBLE", time_limit_s="5", evaluation_budget="32")
+    dispatched, saved = [], []
+    monkeypatch.setattr(runner, "read_results", lambda **kwargs: [previous.copy()])
+    monkeypatch.setattr(runner, "_initialization_selection", lambda split: [("existing", object(), 7)])
+    monkeypatch.setattr(runner, "_initialization_warmup", lambda: None)
+    monkeypatch.setattr(runner, "_update_initialization_summary", lambda rows: None)
+    monkeypatch.setattr(runner, "append_result", lambda row, **kwargs: saved.append(row.copy()))
+
+    def run(job):
+        dispatched.append(job)
+        return {**previous, "attempt": job[4]}
+
+    monkeypatch.setattr(runner, "_run_initialization_case", run)
+    args = SimpleNamespace(dataset="scale1000", init_split="train", init_time_limit=5.,
+        init_evaluations=32, init_workers=1, init_limit=None, layouts=None,
+        init_retry_failed=False, init_rerun_all=False)
+    runner.initialization_experiment(args)
+    assert not dispatched and not saved
+    args.init_rerun_all = True
+    runner.initialization_experiment(args)
+    assert len(dispatched) == len(saved) == 1
+    assert saved[0]["attempt"] == 3 and previous["attempt"] == "2"
+
+
+
 def empty_routes():
     return [np.empty(0, np.int64) for _ in range(4)]
 
@@ -116,156 +350,20 @@ def test_complete_partial_result_and_packaging_reuse_native_evaluation(workspace
     assert workspace.evaluations == len(calls) == 1
 
 
-def test_extensions_preserve_prefixes_and_pair_both_directions(workspace, monkeypatch):
-    fake_native(monkeypatch)
-    state = workspace.evaluate_partial(*one_job(workspace, hi=2, direction=1))
-    old_routes = [route.copy() for route in state.routes]
-    old_bits = [bits.copy() for bits in state.bits]
-    extensions = workspace._initial_extensions(state, parent_candidates=2, candidate_limit=8)
-    assert extensions and len(extensions) <= 8
-    directions = {}
-    for routes, bits in extensions:
-        assert workspace.validate_partial(routes, bits)
-        appended = []
-        for robot in range(4):
-            np.testing.assert_array_equal(routes[robot][:len(old_routes[robot])], old_routes[robot])
-            np.testing.assert_array_equal(bits[robot][:len(old_bits[robot])], old_bits[robot])
-            appended.extend((robot, int(node), int(bit))
-                            for node, bit in zip(routes[robot][len(old_routes[robot]):],
-                                                 bits[robot][len(old_bits[robot]):]))
-        assert len(appended) == 1
-        robot, node, direction = appended[0]
-        directions.setdefault((robot, node), set()).add(direction)
-    assert all(values == {0, 1} for values in directions.values())
-    for before, after in zip(old_routes + old_bits, state.routes + state.bits):
-        np.testing.assert_array_equal(before, after)
 
 
-def test_mrv_expands_restricted_parent_before_flexible_parent(monkeypatch):
-    parents = (ParentWeld("restricted", (1., 10.), (3., 10.)),
-               ParentWeld("flexible", (12., 6.), (14., 6.)))
-    workspace = search.FixedWorkspace(generate_taskset(parents, CONFIG), CONFIG)
-    fake_native(monkeypatch)
-    state = workspace.evaluate_partial(empty_routes(), empty_routes())
-    extensions = workspace._initial_extensions(state, parent_candidates=1, candidate_limit=8)
-    assert extensions
-    for routes, _ in extensions:
-        selected = [int(node) for route in routes for node in route]
-        assert len(selected) == 1
-        assert workspace.numeric.ids[selected[0]].startswith("restricted::")
 
 
-def test_mrv_counts_owner_excluded_by_previous_contiguous_run(monkeypatch):
-    parents = (ParentWeld("p", (1., 10.), (7., 10.)),
-               ParentWeld("q", (12., 10.), (16., 10.)),
-               ParentWeld("near_q", (11., 7.), (17., 7.)))
-    workspace = search.FixedWorkspace(generate_taskset(parents, CONFIG), CONFIG)
-    fake_native(monkeypatch)
-    state = workspace.evaluate_partial(*one_job(workspace, hi=2))
-    # q has two upper-rail owners and more nearby geometry; p has only R1
-    # left because extending its R0-owned run would rewrite the prefix.
-    extensions = workspace._initial_extensions(state, parent_candidates=1, candidate_limit=8)
-    assert extensions
-    for routes, bits in extensions:
-        assert workspace.validate_partial(routes, bits)
-        np.testing.assert_array_equal(routes[0], state.routes[0])
-        np.testing.assert_array_equal(bits[0], state.bits[0])
-        assert len(routes[1]) == 1 and not len(routes[2]) and not len(routes[3])
-        assert workspace.numeric.ids[int(routes[1][0])].startswith("p::")
 
 
-def test_maximal_runs_and_each_mrv_parent_survive_candidate_truncation(monkeypatch):
-    parents = (ParentWeld("left", (1., 10.), (7., 10.)),
-               ParentWeld("right", (12., 10.), (18., 10.)))
-    workspace = search.FixedWorkspace(generate_taskset(parents, CONFIG), CONFIG)
-    fake_native(monkeypatch)
-    state = workspace.evaluate_partial(empty_routes(), empty_routes())
-    extensions = workspace._initial_extensions(state, parent_candidates=2, candidate_limit=8)
-    assert 0 < len(extensions) <= 8
-    selected = {int(node) for routes, _ in extensions for route in routes for node in route}
-    for parent in ("left", "right"):
-        maximum = span(workspace, parent)
-        assert workspace.numeric.fixed_stops[maximum] - workspace.numeric.fixed_starts[maximum] > 1
-        assert maximum in selected, f"maximal run for MRV parent {parent} was truncated"
 
 
-def test_real_tcp_initialization_covers_atoms_once_and_reuses_complete_schedule(monkeypatch):
-    parents = (ParentWeld("p", (1., 10.), (7., 10.)),
-               ParentWeld("q", (17., 10.), (19., 10.)),
-               ParentWeld("r", (1., 2.), (3., 2.)),
-               ParentWeld("s", (17., 2.), (19., 2.)))
-    workspace = search.FixedWorkspace(generate_taskset(parents, CONFIG), CONFIG)
-    native = search._priority_arrays
-    native_calls = []
-
-    def counted_native(*args, **kwargs):
-        native_calls.append(1)
-        return native(*args, **kwargs)
-
-    monkeypatch.setattr(search, "_priority_arrays", counted_native)
-    state = workspace.initialize_feasible(random.Random(7), time.perf_counter() + 60., max_evaluations=100)
-    assert state is not None and state.feasible
-    assert state.native_code == 0
-    assert workspace.validate(state.routes, state.bits)
-    coverage = np.zeros(len(workspace.numeric.atomic_nodes), np.int64)
-    for route in state.routes:
-        for node in route:
-            coverage[workspace.numeric.fixed_starts[node]:workspace.numeric.fixed_stops[node]] += 1
-    np.testing.assert_array_equal(coverage, np.ones_like(coverage))
-    evaluated = workspace.evaluations
-    assert 0 < evaluated == len(native_calls) <= 100
-    assert workspace.evaluate(state.routes, state.bits) is state
-    schedule = workspace.schedule_result(state)
-    assert schedule.status is ScheduleStatus.FEASIBLE
-    assert schedule.cmax == pytest.approx(state.value)
-    assert any(len(operations) for operations in state.operations)
-    assert workspace.evaluations == len(native_calls) == evaluated
 
 
-def test_beam_keeps_a_deadlock_prefix_when_feasible_prefixes_fill_width(workspace, monkeypatch):
-    fake_native(monkeypatch)
-    feasible = [workspace.evaluate_partial(*one_job(workspace, hi=2, robot=robot))
-                for robot in (0, 1)]
-    feasible.append(workspace.evaluate_partial(*one_job(workspace, parent="q")))
-    base = workspace.evaluate_partial(*one_job(workspace, parent="r", robot=2))
-    deadlock = replace(base, value=math.inf, evaluation_status=ScheduleStatus.DEADLOCK, native_code=2)
-    selected = workspace._select_initial_beam(feasible + [deadlock], beam_width=3)
-    assert len(selected) <= 3
-    assert any(state.feasible for state in selected)
-    assert any(state.status is ScheduleStatus.DEADLOCK for state in selected)
 
 
-def test_zero_operation_deadlock_prefix_can_extend_to_complete_feasible(monkeypatch):
-    parents = (ParentWeld("p", (1., 10.), (3., 10.)),
-               ParentWeld("q", (12., 2.), (14., 2.)))
-    workspace = search.FixedWorkspace(generate_taskset(parents, CONFIG), CONFIG)
-    calls = fake_native(monkeypatch, lambda routes, bits: 2 if sum(map(len, routes)) == 1 else 0)
-
-    def extensions(state, parent_candidates=2, candidate_limit=8):
-        routes = [route.copy() for route in state.routes]
-        bits = [vector.copy() for vector in state.bits]
-        robot, parent = (0, "p") if not any(map(len, routes)) else (2, "q")
-        routes[robot] = np.array([span(workspace, parent)], np.int64)
-        bits[robot] = np.array([0], np.int64)
-        return [(routes, bits)]
-
-    monkeypatch.setattr(workspace, "_initial_extensions", extensions)
-    state = workspace.initialize_feasible(random.Random(7), time.perf_counter() + 30., max_evaluations=10)
-    assert state is not None and state.feasible
-    assert workspace.validate(state.routes, state.bits)
-    assert workspace.initialization["deadlock_prefixes_retained"] >= 1
-    assert len(calls) <= 3
 
 
-def test_native_evaluation_budget_and_expired_deadline_stop_initialization(workspace, monkeypatch):
-    calls = fake_native(monkeypatch)
-    state = workspace.initialize_feasible(random.Random(7), time.perf_counter() + 30., max_evaluations=1)
-    assert state is None
-    assert len(calls) <= 1
-    expired_workspace = search.FixedWorkspace(workspace.taskset, CONFIG)
-    prior = len(calls)
-    assert expired_workspace.initialize_feasible(random.Random(7), time.perf_counter() - 1.) is None
-    assert len(calls) == prior
 
 
 def complete_deadlock(workspace):
@@ -407,13 +505,15 @@ def test_two_layer_repair_caps_roots_calls_and_reuses_route_cache(workspace, mon
         state, time.perf_counter() + 30., max_evaluations=budget) is None
     first_calls = len(calls)
     assert 0 < first_calls <= budget
-    assert visits[0] == 8 and len(visits) <= 3 and all(limit == 4 for limit in visits[1:])
+    first_limit = min(8, max(1, budget // 2))
+    second_limit = min(4, max(1, (budget-first_limit) // 2))
+    assert visits[0] == first_limit and len(visits) <= 3 and all(limit == second_limit for limit in visits[1:])
     assert workspace.initialization["repair_evaluations"] == first_calls
     assert len(set(calls)) == len(calls)
     # A second identical root must use the same route cache; a third is refused.
     workspace._repair_deadlocked_initial_state(state, time.perf_counter() + 30., max_evaluations=budget)
     assert workspace.initialization["repair_roots"] == 2
-    assert workspace.initialization["repair_evaluations"] == len(calls) <= 32
+    assert workspace.initialization["repair_evaluations"] == len(calls) <= 16
     before, generated = len(calls), len(visits)
     assert workspace._repair_deadlocked_initial_state(state, time.perf_counter() + 30.) is None
     assert len(calls) == before and len(visits) == generated
@@ -458,40 +558,12 @@ def test_real_native_deadlock_is_recovered_by_whole_job_move_without_reschedulin
     assert workspace.evaluations == evaluated
 
 
-def test_initializer_repairs_complete_deadlock_within_its_original_budget(workspace, monkeypatch):
-    complete = complete_deadlock(workspace)
-    calls = fake_native(monkeypatch, lambda routes, bits: 0 if len(routes[1]) else 2)
-    stages = []
-
-    def extensions(prefix, parent_candidates=2, candidate_limit=8):
-        stages.append("construct")
-        return [(complete.routes, complete.bits)]
-
-    def candidates(parent, limit):
-        stages.append("repair")
-        routes, bits = list(parent.routes), list(parent.bits)
-        routes[0] = np.array([span(workspace, "p")], np.int64)
-        bits[0] = np.array([1], np.int64)
-        routes[1] = np.array([span(workspace, "q")], np.int64)
-        bits[1] = np.array([0], np.int64)
-        return [("MOVE", routes, bits)]
-
-    monkeypatch.setattr(workspace, "_initial_extensions", extensions)
-    monkeypatch.setattr(workspace, "_initial_repair_candidates", candidates)
-    recovered = workspace.initialize_feasible(random.Random(7), time.perf_counter() + 30., max_evaluations=2)
-    assert recovered is not None and recovered.feasible and recovered.native_code == 0
-    assert workspace.validate(recovered.routes, recovered.bits)
-    assert stages == ["construct", "repair"]  # No recursive MRV reconstruction.
-    assert workspace.initialization["repair_evaluations"] == 1
-    assert workspace.initialization["native_evaluations"] == len(calls) == 2
-    assert workspace.initialization["max_evaluations"] == 2
-    assert workspace.initialization["repair_operation"] == "MOVE"
 
 
 
 
 
-@pytest.mark.parametrize("failed_initialization", ["none", "deadlock"])
+@pytest.mark.parametrize("failed_initialization", ["none", "deadlock", "bad_code", "nonfinite"])
 def test_main_entry_stops_before_gnn_or_neighborhood_search_after_initialization_failure(
         monkeypatch, failed_initialization):
     taskset = generate_taskset((ParentWeld("p", (1., 10.), (3., 10.)),), CONFIG)
@@ -500,10 +572,11 @@ def test_main_entry_stops_before_gnn_or_neighborhood_search_after_initialization
         workspace.initialization = {"status": "DEADLOCK", "failure_reason": "BEAM_EXHAUSTED"}
         if failed_initialization == "none":
             return None
-        return search.State(empty_routes(), empty_routes(), math.inf,
+        return search.State(empty_routes(), empty_routes(), math.inf if failed_initialization != "bad_code" else 10.,
                             np.zeros(4), np.zeros(4), np.zeros(4),
                             [np.empty((0, 9)) for _ in range(4)],
-                            ScheduleStatus.DEADLOCK, native_code=2)
+                            ScheduleStatus.FEASIBLE if failed_initialization in ("bad_code", "nonfinite") else ScheduleStatus.DEADLOCK,
+                            native_code=0 if failed_initialization == "nonfinite" else 2)
 
     def forbidden(*args, **kwargs):
         raise AssertionError("GNN and M1-M6 must not recover failed initialization")

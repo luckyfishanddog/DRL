@@ -287,20 +287,28 @@ def _latest_initializations(rows):
     return latest
 
 
+def _fast_initialization_rows(rows):
+    """Old 60s/5000-call Beam records are history, not new greedy results."""
+    return [row for row in rows if 0 < float(row.get('time_limit_s') or 0) <= 5.
+            and 0 < int(row.get('evaluation_budget') or 0) <= 32]
+
+
 def _initialization_warmup():
     """Compile this same native evaluator outside the per-layout time budget."""
     set_num_threads(1)
     torch.set_num_threads(1)
-    taskset = generate_taskset((ParentWeld('_init_warmup_upper', (1., 10.), (2., 10.)),
+    taskset = generate_taskset((ParentWeld('_init_warmup_upper', (1., 10.), (7., 10.)),
+                               ParentWeld('_init_warmup_upper_2', (12., 9.), (14., 9.)),
                                ParentWeld('_init_warmup_lower', (15., 2.), (16., 2.))), CONFIG)
     workspace = FixedWorkspace(taskset, CONFIG)
-    routes = [np.empty(0, np.int64) for _ in range(4)]
-    bits = [np.empty(0, np.int64) for _ in range(4)]
-    for node in workspace.numeric.atomic_nodes:
-        robot = int(np.flatnonzero(workspace.numeric.eligible[node])[0])
-        routes[robot] = np.append(routes[robot], node)
-        bits[robot] = np.append(bits[robot], np.int64(0))
-    workspace.evaluate_partial(routes, bits)
+    for source in ('restricted_first', 'load_travel', 'spatial', 'randomized_insertion'):
+        routes, bits = workspace._construct_initial(source, random.Random(0))
+        state = workspace.evaluate(routes, bits)
+    # Compile the static insertion/materialization helpers as well as the
+    # native kernel. This synthetic warm-up is not a dataset experiment.
+    warm = replace(state, evaluation_status=ScheduleStatus.DEADLOCK, native_code=2,
+                   operations=[np.empty((0, 9)) for _ in range(4)])
+    workspace._initial_repair_candidates(warm, 4)
 
 
 def _run_initialization_case(job):
@@ -313,8 +321,7 @@ def _run_initialization_case(job):
         workspace = FixedWorkspace(taskset, CONFIG)
         state = workspace.initialize_feasible(
             rng=random.Random(seed), deadline=started + time_limit,
-            max_evaluations=evaluation_budget, beam_width=3,
-            parent_candidates=2, candidate_limit=8)
+            max_evaluations=evaluation_budget)
         info = workspace.initialization
         if state is not None:
             workspace.validate(state.routes, state.bits)
@@ -348,66 +355,56 @@ def _run_initialization_case(job):
 
 
 def _update_initialization_summary(rows):
-    latest = list(_latest_initializations(rows).values())
-    lines = ['# GNN-VNS-BR 原生可行初始化实验', '',
-             '仅运行 MRV 连续合并段 Beam 初始化与两层 Insertion/Move 局部修复；不运行 VNS、教师算法或 GNN 训练。',
-             '配置：TCP_SCIENTIFIC_CONFIG_V1 / TCP_SCOPE_V1 / NATIVE_TCP_OPERATION_EVENT_V1。',
-             'Beam=3，优先父焊缝=2，每状态原生候选上限=8；每例预算见 CSV。',
-             '旧的父焊缝优先级重构已替换。最多两个完整死锁根；每根第一层最多8次、第二层最多2×4次，总修复至多32次，计入原5000次/60秒。',
-             '耗时包含数值工作空间构建和初始化，首次原生编译在计时前预热。',
-             'TRAIN 复用 wag_vns_50.csv 的 50 个 layout_id 与 seed，仅读取选择字段。',
-             'VALIDATION 按原子任务数与 layout_id 排序分十个等频层，每层取十个固定分位数；seed=20261129。',
-             '同一排样的多次尝试逐行保留；下表使用每个 (split, layout_id, seed) 的最后一次尝试。', '',
-             '| 数据集 | 完成/目标 | FEASIBLE | DEADLOCK | 初始冲突 | 结构非法 | 数值异常 | 可行率 | 中位时间(s) | 最大时间(s) |',
-             '|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|']
-    passed, cmax_lines = {}, []
+    latest = list(_latest_initializations(_fast_initialization_rows(rows)).values())
+    lines = ['# GNN-VNS-BR 快速完整贪心初始化', '',
+        '只统计本轮5秒/最多32次评价的新记录；旧MRV Beam及局部修复结果全部保留在原CSV，不混入本轮可行率。',
+        '顺序：restricted_first → load_travel → spatial → randomized_insertion → 最多两次不同随机种子重启。',
+        '最多六个完整候选，找到第一个完整native_code=0、有限Cmax的方案立即返回，不优化初始Cmax。',
+        '最多保留两个code=1/2完整失败候选，复用首项修复和两层Insertion/Move；修复合计至多16次，计入原32次/5秒。',
+        '科学配置、任务切分、资格、原生TCP、GNN及M1～M6不变。没有前缀Beam扩展、额外认证、教师路线或训练。',
+        '计时包括数值工作空间和初始化；首次原生及现有构造工具编译使用微型排样预热，不计入单排样耗时。',
+        'P95采用numpy.percentile的95%线性分位数；TRAIN和VALIDATION选择沿用现有固定layout_id/seed。', '',
+        '| 指标 | TRAIN | VALIDATION |', '|---|---:|---:|']
+    groups = {split: [row for row in latest if row['split'] == split] for split in ('train', 'validation')}
+    passed = {}
     for split, target, minimum in (('train', 50, 50), ('validation', 100, 95)):
-        selected = [row for row in latest if row['split'] == split]
-        count = lambda status: sum(row['status'] == status for row in selected)
-        feasible = count('FEASIBLE')
-        initial = count('INFEASIBLE') + count('INITIAL_TCP_CONFLICT')
-        times = [float(row['runtime_s']) for row in selected]
-        passed[split] = len(selected) == target and feasible >= minimum
-        lines.append(f'| {split.upper()} | {len(selected)}/{target} | {feasible} | {count("DEADLOCK")} | '
-                     f'{initial} | {count("STRUCTURAL_INVALID")} | {count("NUMERIC_FAILURE")} | '
-                     f'{feasible / len(selected):.2%} | {median(times):.4f} | {max(times):.4f} |'
-                     if selected else f'| {split.upper()} | 0/{target} | 0 | 0 | 0 | 0 | 0 | — | — | — |')
-        successful = [float(row['cmax_s']) for row in selected if row['status'] == 'FEASIBLE']
-        if successful:
-            cmax_lines.extend(['', f'{split.upper()} 可行初解真实 Cmax：中位 {median(successful):.6f}s，'
-                               f'范围 [{min(successful):.6f}, {max(successful):.6f}]s；'
-                               f'原生调用中位 {median(int(row["native_evaluations"]) for row in selected):g} 次。'])
-    lines.extend(cmax_lines)
-    recovered = [row for row in latest if row['split'] == 'train' and row['status'] == 'FEASIBLE'
-                 and row.get('repair_operation')]
-    reused = [row for row in latest if row['split'] == 'train' and row['status'] == 'FEASIBLE'
-              and not row.get('repair_evaluations')]
-    lines.extend(['', '## 局部修复记录', '',
-        f'原有成功记录复用 {len(reused)} 例；本轮通过局部修复恢复 {len(recovered)} 例。',
-        f'纯Insertion恢复 {sum("MOVE" not in row["repair_operation"] for row in recovered)} 例；'
-        f'纯Move恢复 {sum("INSERTION" not in row["repair_operation"] for row in recovered)} 例；'
-        f'两类操作组合恢复 {sum("MOVE" in row["repair_operation"] and "INSERTION" in row["repair_operation"] for row in recovered)} 例。',
-        '修复成功仍属于初始化内部，不运行主算法后续GNN/VNS。CSV新增两个尾列，历史数据行及其原字段保持原样。',
-        'pending仅为下一项尚未提交的操作，不代表已识别出冲突因果对。'])
-    lines.extend(['', '## 逐例失败', '', '| split | layout_id | seed | 状态 | 原子覆盖 | 直接原因 |',
-                  '|---|---|---:|---|---:|---|'])
-    failed = [row for row in latest if row['status'] != 'FEASIBLE']
-    for row in failed:
-        reason = str(row['failure_reason']).replace('|', '/').replace('\n', ' ')
-        lines.append(f'| {row["split"]} | {row["layout_id"]} | {row["seed"]} | {row["status"]} | '
-                     f'{row["covered_atoms"]}/{row["atomic_tasks"]} | {reason} |')
-    if not failed:
-        lines.append('| — | — | — | 暂无已记录失败 | — | — |')
-    verdict = ('达到 50/50 TRAIN 与至少 95/100 VALIDATION 的初始化可行率目标。'
-               if all(passed.values()) else
-               '尚未完成验收：TRAIN 未达到 50/50 或 VALIDATION 尚未完成/未达到 95/100。')
-    lines.extend(['', '## 验收判断', '', verdict,
-                  'DEADLOCK 仅表示本次构造在预算内失败，不能解释为该排样物理上不存在可行解。',
-                  '失败行 Cmax 留空；没有使用后续局部搜索的成功替代初始化成功。', ''])
+        group = groups[split]
+        passed[split] = len(group) == target and sum(row['status'] == 'FEASIBLE' for row in group) >= minimum
+    def metrics(group, target):
+        times = [float(row['runtime_s']) for row in group]
+        count = sum(row['status'] == 'FEASIBLE' for row in group)
+        return [f'{len(group)}/{target}', str(count), f'{count/len(group):.2%}' if group else '—',
+                f'{median(times):.6f}' if times else '—',
+                f'{float(np.percentile(times,95)):.6f}' if times else '—',
+                f'{max(times):.6f}' if times else '—',
+                f'{median(int(row["native_evaluations"]) for row in group):g}' if group else '—',
+                str(max(int(row['native_evaluations']) for row in group)) if group else '—',
+                str(max(int(row.get('repair_evaluations') or 0) for row in group)) if group else '—']
+    train, validation = metrics(groups['train'],50), metrics(groups['validation'],100)
+    labels = ('实际排样数/目标','可行初始解数量','可行率','中位初始化时间(s)','P95初始化时间(s)',
+              '最大初始化时间(s)','原生评价次数中位数','最大原生评价次数','最大局部修复评价次数')
+    lines.extend(f'| {label} | {left} | {right} |' for label,left,right in zip(labels,train,validation))
+    lines.extend(['', '## 失败状态与逐例原因', '',
+                  '| 数据集 | DEADLOCK | 初始TCP冲突 | STRUCTURAL_INVALID | NUMERIC_FAILURE | TIME_LIMIT | EVALUATION_LIMIT |',
+                  '|---|---:|---:|---:|---:|---:|---:|'])
+    for split, group in groups.items():
+        counts = [sum(row['status'] == status for row in group) for status in
+                  ('DEADLOCK','INFEASIBLE','STRUCTURAL_INVALID','NUMERIC_FAILURE','TIME_LIMIT','EVALUATION_LIMIT')]
+        lines.append(f'| {split.upper()} | ' + ' | '.join(map(str,counts)) + ' |')
+    lines.extend(['', '| split | layout_id | seed | 状态 | 实际失败位置及原因 |',
+                  '|---|---|---:|---|---|'])
+    for row in latest:
+        if row['status'] != 'FEASIBLE':
+            reason = str(row['failure_reason']).replace('|','/').replace('\n',' ')
+            lines.append(f'| {row["split"]} | {row["layout_id"]} | {row["seed"]} | {row["status"]} | {reason} |')
+    lines.extend(['', 'pending是下一项尚未提交的操作，不是已经确定的冲突因果对。',
+                  '失败Cmax为空；DEADLOCK仅说明当前构造及有限候选未成功，不证明物理不可行。', '',
+                  '## 验收判断', '',
+                  '达到TRAIN 50/50与VALIDATION至少95/100。' if all(passed.values()) else
+                  '尚未达到最终验收。TRAIN不足50/50时不启动VALIDATION；不能用旧成功记录或测试通过替代本轮实验成功。', ''])
     text = '\n'.join(lines)
     if len(text.encode('utf-8')) >= LIMIT:
         raise ValueError('initialization summary would exceed 100MB')
-    INIT_SUMMARY.parent.mkdir(parents=True, exist_ok=True)
     INIT_SUMMARY.write_text(text, encoding='utf-8')
 
 
@@ -418,8 +415,8 @@ def initialization_experiment(args):
         raise ValueError('init-only requires the unchanged TCP_EVENT_V1 scientific configuration and scope')
     if args.dataset != 'scale1000':
         raise ValueError('init-only uses the existing scale1000 TRAIN and independent VALIDATION')
-    if not 0 < args.init_time_limit <= 60 or not 1 <= args.init_evaluations <= 5000:
-        raise ValueError('initialization limits must be positive and at most 60s / 5000 native evaluations')
+    if not 0 < args.init_time_limit <= 5 or not 1 <= args.init_evaluations <= 32:
+        raise ValueError('fast initialization limits must be positive and at most 5s / 32 native evaluations')
     if not 1 <= args.init_workers <= 61:
         raise ValueError('init-workers must be in 1..61 on Windows')
     if args.init_limit is not None and not 1 <= args.init_limit <= 50:
@@ -429,7 +426,8 @@ def initialization_experiment(args):
     rows = read_results(path=INIT_CSV)
     splits = ('train', 'validation') if args.init_split == 'all' else (args.init_split,)
     for split in splits:
-        latest = _latest_initializations(rows)
+        latest = _latest_initializations(_fast_initialization_rows(rows))
+        historical = _latest_initializations(rows)
         if split == 'validation':
             train_keys = {('train', name, seed) for name, _, seed in _initialization_selection('train')}
             if any(key not in latest or latest[key]['status'] != 'FEASIBLE' for key in train_keys):
@@ -445,10 +443,11 @@ def initialization_experiment(args):
         jobs = []
         for name, taskset, seed in selected:
             previous = latest.get((split, name, seed))
-            if previous is not None and not (args.init_retry_failed and previous['status'] != 'FEASIBLE'):
+            if previous is not None and not args.init_rerun_all and not (args.init_retry_failed and previous['status'] != 'FEASIBLE'):
                 print('BR_INIT_REUSED', split, name, seed, previous['status'], flush=True)
                 continue
-            attempt = int(previous['attempt']) + 1 if previous is not None else 1
+            old = historical.get((split, name, seed))
+            attempt = int(old['attempt']) + 1 if old is not None else 1
             jobs.append((split, name, taskset, seed, attempt, args.init_time_limit, args.init_evaluations))
         def save(row):
             print('BR_INIT_RESULT', json_text(row), flush=True)
@@ -1725,17 +1724,19 @@ def main():
     parser.add_argument('--trial', default='main')
     parser.add_argument('--init-split', choices=('train', 'validation', 'all'), default='train')
     parser.add_argument('--init-limit', type=int, help='optional first 1..50 selected TRAIN layouts for development')
-    parser.add_argument('--init-time-limit', type=float, default=60.)
-    parser.add_argument('--init-evaluations', type=int, default=5000)
+    parser.add_argument('--init-time-limit', type=float, default=5.)
+    parser.add_argument('--init-evaluations', type=int, default=32)
     parser.add_argument('--init-workers', type=int, default=1,
                         help='initialization-only processes, each with one CPU thread')
     parser.add_argument('--init-retry-failed', action='store_true',
                         help='append another attempt for failed TRAIN cases; previous rows remain intact')
+    parser.add_argument('--init-rerun-all', action='store_true',
+                        help='rerun all selected TRAIN layouts and append results, including earlier successes')
     args = parser.parse_args()
     set_num_threads(1); torch.set_num_threads(1)
     if args.stage == 'init-only':
-        if args.init_retry_failed and args.init_split != 'train':
-            parser.error('independent VALIDATION is run once; --init-retry-failed is TRAIN-only')
+        if (args.init_retry_failed or args.init_rerun_all) and args.init_split != 'train':
+            parser.error('rerun/retry options are TRAIN-only; independent VALIDATION is run once')
         initialization_experiment(args)
     elif args.stage == 'prepare':
         prepare(args)

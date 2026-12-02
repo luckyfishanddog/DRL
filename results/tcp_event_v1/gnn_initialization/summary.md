@@ -1,128 +1,86 @@
-# GNN-VNS-BR 原生可行初始化实验
+# GNN-VNS-BR 快速完整贪心初始化
 
-仅运行 MRV 连续合并段 Beam 初始化与两层 Insertion/Move 局部修复；不运行 VNS、教师算法或 GNN 训练。
-配置：TCP_SCIENTIFIC_CONFIG_V1 / TCP_SCOPE_V1 / NATIVE_TCP_OPERATION_EVENT_V1。
-Beam=3，优先父焊缝=2，每状态原生候选上限=8；每例预算见 CSV。
-旧的父焊缝优先级重构已替换。最多两个完整死锁根；每根第一层最多8次、第二层最多2×4次，总修复至多32次，计入原5000次/60秒。
-耗时包含数值工作空间构建和初始化，首次原生编译在计时前预热。
-TRAIN 复用 wag_vns_50.csv 的 50 个 layout_id 与 seed，仅读取选择字段。
-VALIDATION 按原子任务数与 layout_id 排序分十个等频层，每层取十个固定分位数；seed=20261129。
-同一排样的多次尝试逐行保留；下表使用每个 (split, layout_id, seed) 的最后一次尝试。
+只统计本轮5秒/最多32次评价的新记录；旧MRV Beam及局部修复结果全部保留在原CSV，不混入本轮可行率。
+顺序：restricted_first → load_travel → spatial → randomized_insertion → 最多两次不同随机种子重启。
+最多六个完整候选，找到第一个完整native_code=0、有限Cmax的方案立即返回，不优化初始Cmax。
+最多保留两个code=1/2完整失败候选，复用首项修复和两层Insertion/Move；修复合计至多16次，计入原32次/5秒。
+科学配置、任务切分、资格、原生TCP、GNN及M1～M6不变。没有前缀Beam扩展、额外认证、教师路线或训练。
+计时包括数值工作空间和初始化；首次原生及现有构造工具编译使用微型排样预热，不计入单排样耗时。
+P95采用numpy.percentile的95%线性分位数；TRAIN和VALIDATION选择沿用现有固定layout_id/seed。
 
-| 数据集 | 完成/目标 | FEASIBLE | DEADLOCK | 初始冲突 | 结构非法 | 数值异常 | 可行率 | 中位时间(s) | 最大时间(s) |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| TRAIN | 50/50 | 31 | 15 | 4 | 0 | 0 | 62.00% | 3.3742 | 8.1351 |
-| VALIDATION | 0/100 | 0 | 0 | 0 | 0 | 0 | — | — | — |
+| 指标 | TRAIN | VALIDATION |
+|---|---:|---:|
+| 实际排样数/目标 | 50/50 | 100/100 |
+| 可行初始解数量 | 50 | 100 |
+| 可行率 | 100.00% | 100.00% |
+| 中位初始化时间(s) | 0.293606 | 0.278379 |
+| P95初始化时间(s) | 0.384543 | 0.345633 |
+| 最大初始化时间(s) | 0.473145 | 0.377335 |
+| 原生评价次数中位数 | 3 | 3 |
+| 最大原生评价次数 | 13 | 7 |
+| 最大局部修复评价次数 | 7 | 1 |
 
-TRAIN 可行初解真实 Cmax：中位 11775.360083s，范围 [7627.996872, 15692.840330]s；原生调用中位 2322 次。
+## 失败状态与逐例原因
 
-## 局部修复记录
+| 数据集 | DEADLOCK | 初始TCP冲突 | STRUCTURAL_INVALID | NUMERIC_FAILURE | TIME_LIMIT | EVALUATION_LIMIT |
+|---|---:|---:|---:|---:|---:|---:|
+| TRAIN | 0 | 0 | 0 | 0 | 0 | 0 |
+| VALIDATION | 0 | 0 | 0 | 0 | 0 | 0 |
 
-原有成功记录复用 15 例；本轮通过局部修复恢复 16 例。
-纯Insertion恢复 3 例；纯Move恢复 11 例；两类操作组合恢复 2 例。
-修复成功仍属于初始化内部，不运行主算法后续GNN/VNS。CSV新增两个尾列，历史数据行及其原字段保持原样。
-pending仅为下一项尚未提交的操作，不代表已识别出冲突因果对。
+| split | layout_id | seed | 状态 | 实际失败位置及原因 |
+|---|---|---:|---|---|
 
-## 逐例失败
-
-| split | layout_id | seed | 状态 | 原子覆盖 | 直接原因 |
-|---|---|---:|---|---:|---|
-| train | scale_train_0511 | 20261129 | DEADLOCK | 188/188 | BEAM_EXHAUSTED; native_code=2; covered=188/188; pending=R1:POST:P18-W03-S01::seg_000; repair_evaluations=0; repair_roots=2 |
-| train | scale_train_1730 | 20261129 | INFEASIBLE | 177/177 | BEAM_EXHAUSTED; native_code=1; covered=177/177; pending=R1:SETUP:P02-W07-S01::seg_000, R2:SETUP:P11-W01-S01::job_006_012, R3:SETUP:P13-W12-S01::seg_000, R4:SETUP:P04-W01-S01::job_006_012; repair_evaluations=0; repair_roots=0 |
-| train | scale_train_1070 | 20261129 | DEADLOCK | 180/180 | BEAM_EXHAUSTED; native_code=2; covered=180/180; pending=R1:WELD:P12-W02-S01::seg_000; repair_evaluations=32; repair_roots=2 |
-| train | scale_train_2702 | 20261129 | DEADLOCK | 173/173 | BEAM_EXHAUSTED; native_code=2; covered=173/173; pending=R3:POST:P24-W01-S01::seg_000; repair_evaluations=30; repair_roots=2 |
-| train | scale_train_2157 | 20261129 | INFEASIBLE | 168/168 | BEAM_EXHAUSTED; native_code=1; covered=168/168; pending=R1:SETUP:P06-W01-S01::seg_000, R2:SETUP:P06-W04-S01::job_002_005, R3:SETUP:P07-W01-S01::job_000_012, R4:SETUP:P11-W04-S01::job_000_005; repair_evaluations=0; repair_roots=0 |
-| train | scale_train_1559 | 20261129 | DEADLOCK | 170/170 | BEAM_EXHAUSTED; native_code=2; covered=170/170; pending=R1:POST:P19-W04-S01::seg_000; repair_evaluations=32; repair_roots=2 |
-| train | scale_train_1813 | 20261129 | DEADLOCK | 169/169 | BEAM_EXHAUSTED; native_code=2; covered=169/169; pending=R1:WELD:P01-W04-S01::seg_000, R3:WELD:P14-W05-S01::seg_000; repair_evaluations=32; repair_roots=2 |
-| train | scale_train_0784 | 20261129 | INFEASIBLE | 166/166 | BEAM_EXHAUSTED; native_code=1; covered=166/166; pending=R1:SETUP:P03-W02-S01::job_000_006, R2:SETUP:P03-W02-S01::job_006_012, R3:SETUP:P13-W01-S01::seg_000, R4:SETUP:P14-W04-S01::seg_000; repair_evaluations=0; repair_roots=0 |
-| train | scale_train_1453 | 20261129 | DEADLOCK | 165/165 | BEAM_EXHAUSTED; native_code=2; covered=165/165; pending=R2:POST:P01-W04-S01::seg_000; repair_evaluations=0; repair_roots=2 |
-| train | scale_train_2963 | 20261129 | DEADLOCK | 160/160 | BEAM_EXHAUSTED; native_code=2; covered=160/160; pending=R2:POST:P19-W01-S01::seg_000; repair_evaluations=28; repair_roots=2 |
-| train | scale_train_0859 | 20261129 | INFEASIBLE | 157/157 | BEAM_EXHAUSTED; native_code=1; covered=157/157; pending=R1:SETUP:P15-W02-S01::seg_000, R2:SETUP:P08-W01-S01::job_006_012, R3:SETUP:P13-W01-S01::job_000_012, R4:SETUP:P11-W01-S01::seg_000; repair_evaluations=0; repair_roots=0 |
-| train | scale_train_2589 | 20261129 | DEADLOCK | 167/167 | BEAM_EXHAUSTED; native_code=2; covered=167/167; pending=R1:WELD:P16-W03-S01::seg_000, R2:POST:P23-W02-S01::seg_000; repair_evaluations=30; repair_roots=2 |
-| train | scale_train_0254 | 20261129 | DEADLOCK | 150/150 | BEAM_EXHAUSTED; native_code=2; covered=150/150; pending=R1:WELD:P11-W09-S01::seg_000, R4:POST:P14-W04-S01::job_000_005; repair_evaluations=32; repair_roots=2 |
-| train | scale_train_2592 | 20261129 | DEADLOCK | 147/147 | BEAM_EXHAUSTED; native_code=2; covered=147/147; pending=R4:WELD:P13-W01-S01::seg_000; repair_evaluations=0; repair_roots=2 |
-| train | scale_train_2991 | 20261129 | DEADLOCK | 148/148 | BEAM_EXHAUSTED; native_code=2; covered=148/148; pending=R2:POST:P03-W02-S01::seg_000; repair_evaluations=32; repair_roots=2 |
-| train | scale_train_2062 | 20261129 | DEADLOCK | 146/146 | BEAM_EXHAUSTED; native_code=2; covered=146/146; pending=R3:MOVE:P22-W01-S01::seg_000; repair_evaluations=30; repair_roots=2 |
-| train | scale_train_2051 | 20261129 | DEADLOCK | 138/138 | BEAM_EXHAUSTED; native_code=2; covered=138/138; pending=R3:WELD:P04-W05-S01::seg_000; repair_evaluations=30; repair_roots=2 |
-| train | scale_train_0706 | 20261129 | DEADLOCK | 125/125 | BEAM_EXHAUSTED; native_code=2; covered=125/125; pending=R3:MOVE:P08-W03-S01::seg_000; repair_evaluations=30; repair_roots=2 |
-| train | scale_train_2921 | 20261129 | DEADLOCK | 154/154 | BEAM_EXHAUSTED; native_code=2; covered=154/154; pending=R2:POST:P09-W02-S01::seg_000; repair_evaluations=0; repair_roots=2 |
+pending是下一项尚未提交的操作，不是已经确定的冲突因果对。
+失败Cmax为空；DEADLOCK仅说明当前构造及有限候选未成功，不证明物理不可行。
 
 ## 验收判断
 
-尚未完成验收：TRAIN 未达到 50/50 或 VALIDATION 尚未完成/未达到 95/100。
-DEADLOCK 仅表示本次构造在预算内失败，不能解释为该排样物理上不存在可行解。
-失败行 Cmax 留空；没有使用后续局部搜索的成功替代初始化成功。
+达到TRAIN 50/50与VALIDATION至少95/100。
 
-## 本轮交付：有限回溯与整段重新分配
+## 本轮最终实现与验收证据
 
-本轮未新增文件。只修改现有初始化源码、原测试文件、运行脚本，并更新现有 CSV 与本汇总。旧 `_initial_priority_parents` 优先级重构和递归再次初始化已删除，没有与局部修复叠加。
+本轮验收通过：新算法在完整50例TRAIN中50/50可行，在唯一一次固定100例独立VALIDATION中100/100可行；所有返回方案都经过完整任务覆盖、资格和合并检查，原生native_code=0，Cmax有限。没有借用旧31个成功记录，没有运行后续GNN或VNS来恢复初始化。
 
-### 修改函数及执行流程
+### 构造与修复流程
 
-| 文件（相对 DRL） | 函数 | 实际修改 |
-|---|---|---|
-| src/mrta_search/gnn_vns_br.py | `_initial_repair_candidates` | 由 `_initial_pending` 提取下一待处理作业；优先向后插入1～3位，也允许少量向前位置；Move仅移动整个连续合并段到共同资格允许的机器人。方向随作业移动，反向作为同一插入候选。 |
-| 同上 | `_initial_repair_candidates` | 复用 `_materialize_segments`、`_materialize_directions`、`_insert_fixed_oriented` 与 `_merge_fixed_arrays`；完整验证后，以现有精确初始TCP位置判定剔除不可能候选，再按同轨优先、几何交互与路线增量筛选。有限名额优先覆盖不同待处理作业和接收机器人，避免同一作业多个位置占满预算。 |
-| 同上 | `_repair_deadlocked_initial_state` | 第一层最多8个候选；第二层从新的DEADLOCK中保留进度较好的至多2个，每个最多4个候选。最多两层、每根16次、每排样至多两个根/32次实际原生调用。Insertion先于Move评价，发现完整原生code=0立即返回。 |
-| 同上 | `_initial_deadlock_progress`、`_select_initial_beam` | 复用已完成原子量、POST与操作进度排序，不使用DEADLOCK不存在的Cmax；移除旧重构专用排序，保留原MRV Beam主体及死锁前缀槽。 |
-| 同上 | `initialize_feasible` | 收集最多两个完整DEADLOCK根；出现完整死锁后最多预留32次原有预算用于局部修复。所有修复共用原绝对截止时间、原5000次总预算及原路线缓存；不完整状态继续原构造，只有完整native_code=0才成功。 |
-| scripts/run_gnn_vns_br.py | `_run_initialization_case`、`_update_initialization_summary` | 成功同时检查FEASIBLE、native_code=0及有限Cmax；原CSV尾部增加repair_evaluations、repair_operation两列，记录实际修复调用数和操作链；继续使用既有init-only/续跑入口。 |
-| tests/test_gnn_initialization.py | 局部修复相关测试 | 在原文件补充覆盖、资格、重新合并、方向对应、新父状态待操作、两层/两根/预算/缓存、成功条件及真实原生恢复测试；替换仅属于已删除弱重构机制的旧测试。 |
+1. 主入口仅尝试完整路线，固定顺序为restricted_first、load_travel、spatial、randomized_insertion；必要时再用两个不同随机种子进行randomized_insertion，总共最多六次构造。完整原生可行解一出现立即返回，不比较或继续优化初始Cmax。
+2. 四种方法继续复用现有_construct_initial。spatial按每个原子的真实资格选择轨道和机器人，不能只检查轨道第一台机器人。它优先每轨一个合资格机器人；若资格要求另一机器人，则使用另一机器人。共享带可选轨任务保持一致归属，避免为负载均衡额外引入轨间交互。
+3. spatial根据现有加工负载选择同向Y排序：重轨先外侧、轻轨先共享带，方向优先让焊缝端点远离对轨；距离用于同等空间优先级下的最近连接。这是现有spatial构造内的简单几何排序，不增加候选算法、调度器或新的神经网络。
+4. code=1完整候选进入首项方向/位置修复及有限Insertion/Move，code=2进入有限Insertion/Move。下一待操作只作为候选作业，不解释成已识别的因果冲突对。中间code=1候选只有初始冲突数量减少时才继续保留；code=2依据原生已提交进度保留少量分支。
+5. 最多两个不同完整失败根，最多两层、合计最多16次修复原生调用，全部计入32次/5秒。先检查初始冲突，使其未消耗的名额可供后续死锁根使用。禁止Swap、递归重构、前缀Beam、GNN推理、独立认证和额外大预算。
+6. run_gnn_vns_br在进入模型与VNS之前要求完整FEASIBLE、native_code=0和有限Cmax。成功State携带本次原生操作数组；evaluate命中缓存，schedule_result只封装现有结果，不重复调度。
 
-没有改变 FixedTaskset、焊缝边界、资格矩阵、科学配置、TCP调度器、HGA/WAG求解过程、GNN/checkpoint或M1～M6定义。初始化修复只复用静态路线工具，没有调用后续GNN/VNS。`_initial_pending` 仅提供下一待操作，不是冲突因果对；本轮没有新增冲突对诊断协议、独立调度器或认证。
+### 实际修改文件及关键函数
 
-### 原有成功记录及本轮恢复数量
+| 文件（相对DRL） | 修改 |
+|---|---|
+| src/mrta_search/gnn_vns_br.py | initialize_feasible切换为快速完整贪心多起点；删除_initial_extensions和_select_initial_beam；_construct_initial修正spatial资格与交互排序并加入截止时间检查；_initial_repair_candidates及_repair_deadlocked_initial_state支持code=1/2共享有限修复；run_gnn_vns_br保留并加强成功检查。 |
+| scripts/run_gnn_vns_br.py | 新增--init-rerun-all；_fast_initialization_rows排除旧60秒/5000次记录；预热已有构造/原生工具；实验默认5秒/32次，并更新新算法统计、P95和准入。 |
+| tests/test_gnn_initialization.py | 替换废弃Beam专用测试，验证四构造完整覆盖、非对称资格、合并与方向、首个可行立即返回、六起点及不同重启种子、共享预算与截止时间、code=1/2真实恢复、历史记录隔离及重跑追加。 |
+| results/tcp_event_v1/gnn_initialization/initialization.csv | 原213行完整保留，追加250行本轮真实实验记录，未改原字段或表头。 |
+| results/tcp_event_v1/gnn_initialization/summary.md | 更新本轮新算法统计及最终交付证据。 |
 
-原158条历史数据行及其原字段完整保留；只扩展CSV表头的两个尾列，旧行对应新指标为空。原15个成功排样没有新增运行行，最新FEASIBLE记录及Cmax原样复用；配置、几何和原生调度规则未改。按任务要求，没有重新测量这15例。
+未修改固定任务集、切分边界、资格矩阵、TCP调度器/SD/DD/操作语义、GNN网络/特征/checkpoint、训练数据及M1～M6；未重跑WAG/HGA/教师实验。未新增文件、配置、哈希、协议、报告目录或诊断CSV。
 
-首先按指定入口重跑原35例失败，再仅重试剩余19例；另保留一个开发试跑行。CSV现有213行，全部55条新增尝试都属于原35个失败排样，没有更换layout_id或seed，没有读取教师最终路线。最终按每个排样的最新记录统计，不取其历史最优Cmax。
+### 数据与实验执行顺序
 
-原35例中独立恢复16例，最终TRAIN为31/50（62%）：
+TRAIN仍为原有50个layout_id及seed；VALIDATION仍使用原有固定选择方法及seed=20261129。已按现有选择函数逐项核对，50个TRAIN和100个VALIDATION的ID/seed、完整覆盖、有限Cmax和预算均一致。
 
-| 成功操作链 | 恢复数 |
-|---|---:|
-| INSERTION | 3 |
-| MOVE | 9 |
-| MOVE > MOVE | 2 |
-| MOVE > INSERTION | 1 |
-| INSERTION > MOVE | 1 |
+本轮TRAIN开发中保留三次完整50例尝试：直接复用旧贪心的首轮0/50；降低spatial轨内交互后14/50；加入轻轨共享带优先与重轨外侧优先的同向排序后50/50。三轮记录全部保留。最终表只采用最后一轮完整50例，未逐例挑选不同版本的最好结果，也未复用旧算法31例成功。
 
-因此纯Insertion为3例、纯Move为11例、两类组合为2例。若按“参与恢复”计数，Insertion参与5例、Move参与13例，组合会同时计入，不能相加作为恢复总数。
+在最终TRAIN达到50/50之后冻结算法，才运行一次固定100例VALIDATION，结果100/100；验证期间没有调参、改算法、重抽样或更换失败样本。CSV共463行：原213行加本轮150条TRAIN开发记录及100条VALIDATION记录。
 
-第二次仅重试剩余19例没有增加成功数量。旧15例和本轮已恢复16例均没有在这次重试中再次运行。
+### 最终速度与修复使用情况
 
-### 时间与原生评价次数
+TRAIN中位0.293606秒、P95为0.384543秒、最大0.473145秒；原生评价中位3次、最大13次，局部修复最大7次。48例完整贪心直接返回，2例通过Insertion恢复。
 
-| 统计范围 | 中位时间(s) | 最大时间(s) | 原生调用中位数 | 最大原生调用 |
-|---|---:|---:|---:|---:|
-| 本轮原35个失败排样的最新尝试 | 2.550570 | 7.390989 | 2090 | 2871 |
-| TRAIN全部50条最新记录（包含复用的15条历史成功记录） | 3.374165 | 8.135139 | 2322 | 4539 |
+VALIDATION中位0.278379秒、P95为0.345633秒、最大0.377335秒；原生评价中位3次、最大7次，局部修复最大1次。99例完整贪心直接返回，1例通过Insertion恢复。
 
-原35例最新尝试中，局部修复调用中位5次、最大32次，合计411次；这些调用已经包含在各行native_evaluations中。所有新尝试均低于60秒/5000次，未因修复重新获得预算。首次微型原生内核编译在排样计时外预热，排样计时包含工作空间构建；首个涉及新路线工具的实测仍包含相关编译开销。
+因此两组均满足中位≤2秒、P95≤3秒、硬上限5秒及原生评价≤32次目标。计时包含工作空间构建及初始化，按任务书排除一次性微型排样预热的JIT编译。CSV中的completed_posts保留为失败候选的进度诊断，不是最终成功时间线的POST总数，也不参与成功判据。
 
-CSV的covered_atoms、completed_posts为构造/修复中记录的最大进度，不代表失败已经完成调度，也不作为成功判据。成功必须同时经过完整覆盖/资格检查、原生code=0和有限Cmax，并保留本次原生操作数组供schedule_result直接封装。
+### 实际命令与测试结果
 
-### 真实原生恢复集成验证
-
-优先检查的 `scale_train_1730` 没有恢复：本次保留构造路径的完整候选为code=1，且没有完整code=2根，因此不会冒充DEADLOCK进入局部修复。之前WAG的可恢复路线不能代替当前GNN构造路线。
-
-随后在其他当前GNN失败案例中得到16例实际恢复，例如 `scale_train_1646` 经Move、5次修复调用恢复，原生Cmax=9331.411602s；`scale_train_2930` 经Insertion、1次修复调用恢复，Cmax=9932.065287s；`train_60` 经Move>Insertion恢复，`scale_train_0427` 经Insertion>Move恢复。这些都是初始化内部真实完整原生FEASIBLE结果，没有后续VNS，也没有重复调度认证。
-
-测试还包含一个真实原生小集成例：同轨两个完整任务先原生评价为code=2，整段Move后原生code=0，完整覆盖及资格合法；再调用evaluate命中同一缓存State、schedule_result仅封装操作数组，原生调用计数不变。该小测试仅验证算子与内核集成，不计入TRAIN/VALIDATION可行率。
-
-### 剩余19例的实际失败范围
-
-上方逐例表给出每个失败layout_id、原生返回码、待操作作业、修复调用和根数量。全部19例的搜索结束原因为BEAM_EXHAUSTED；EVALUATION_LIMIT=0、STRUCTURAL_INVALID=0、NUMERIC_FAILURE=0。候选数量或两层修复用尽不等于总5000次预算耗尽，也不表示排样物理不可行。
-
-1. **4例完整候选初始TCP冲突（code=1）**：`scale_train_1730`、`scale_train_2157`、`scale_train_0784`、`scale_train_0859`。原构造Beam已耗尽，未产生完整code=2根；没有把初始冲突当作死锁，也没有恢复旧优先级重构。
-2. **4例完整DEADLOCK但筛选后没有可进入原生评价的局部候选**：`scale_train_0511`、`scale_train_1453`、`scale_train_2592`、`scale_train_2921`。已复核各自两个根，候选列表均为空、不是把缓存命中误计为零调用。其待操作分别为R1的POST、R2的POST、R4的WELD、R2的POST；在指定作业、位置、资格及初始TCP约束下，本轮生成的Insertion/Move没有合法候选。这不证明其他任务调整无解。
-3. **11例有合法候选但两层局部修复仍未找到FEASIBLE**：`scale_train_1070`、`scale_train_2702`、`scale_train_1559`、`scale_train_1813`、`scale_train_2963`、`scale_train_2589`、`scale_train_0254`、`scale_train_2991`、`scale_train_2062`、`scale_train_2051`、`scale_train_0706`。各自实际修复28～32次，仍有原生code=2；未扩大根数量、回溯深度或总预算。
-
-pending只说明这些路线当前尚未提交的操作。这里没有据此声称找到了阻塞机器人对，也没有把失败归结为不存在其他可行物理路线。
-
-### 实际测试命令与结果
-
-工作目录为D:\pybullet_test\MRTA_GA\DRL，解释器为D:\pybullet_test\.venv\Scripts\python.exe。
+工作目录为D:\pybullet_test\MRTA_GA\DRL，始终使用指定解释器。
 
 ```powershell
 $env:PYTHONDONTWRITEBYTECODE='1'
@@ -130,10 +88,15 @@ $env:PYTHONPATH=(Join-Path (Get-Location) 'src')
 & 'D:\pybullet_test\.venv\Scripts\python.exe' -B -m pytest -q -p no:cacheprovider --disable-warnings tests/test_gnn_initialization.py tests/test_search_direction.py tests/test_scheduler_equivalence.py tests/test_interference_scheduler.py
 ```
 
-最终实际执行：130 passed、0 failed、60.04秒；51条提示来自Numba使用现有reflected-list用法的弃用提示。原初始化测试文件共30个实例，覆盖本轮全部必要结构与预算要求，并实际运行真实原生恢复；没有新测试框架。
+最终代码实际测试结果：139 passed、0 failed、63.29秒；55条提示来自Numba现有reflected-list用法的弃用提示。测试包含真实原生code=1首项方向修复，以及真实code=2整段Move恢复；两者都验证完整覆盖、native_code=0和结果复用。
 
-### 最终验收判断
+```powershell
+& 'D:\pybullet_test\.venv\Scripts\python.exe' -B scripts/run_gnn_vns_br.py init-only --dataset scale1000 --init-split train --init-rerun-all --init-time-limit 5 --init-evaluations 32 --init-workers 1
+& 'D:\pybullet_test\.venv\Scripts\python.exe' -B scripts/run_gnn_vns_br.py init-only --dataset scale1000 --init-split validation --init-time-limit 5 --init-evaluations 32 --init-workers 1
+```
 
-TRAIN从既有15/50提高到31/50，原35个失败恢复16个，尚未达到50/50。按任务书，VALIDATION没有运行，仍是0/100，不能声称达到95/100。当前有限修复在真实排样中有效，但可靠性仍不足，任务尚未通过最终验收，不能以测试通过或个别局部恢复代替总体成功。
+### 未解决问题
 
-本轮没有新增文件、checkpoint、诊断CSV、报告目录、哈希或协议；所有改动及结果均位于现有DRL分类目录，单个文件均远小于100MB。
+最终新算法的50例TRAIN与100例VALIDATION中没有失败layout_id，DEADLOCK、初始TCP冲突、STRUCTURAL_INVALID、NUMERIC_FAILURE、TIME_LIMIT和EVALUATION_LIMIT最终均为0。旧算法及开发中失败的真实记录继续保留在CSV中，但不计入最终新算法可行率。
+
+初始化只提供完整可行起点，不以初始Cmax最优为目标；后续GNN/VNS结构及优化流程保持原样，本阶段未运行这些后续实验。所有改动均在已有DRL文件内，单个文件均远小于100MB。
