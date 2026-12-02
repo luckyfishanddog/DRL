@@ -49,7 +49,7 @@ def fake_native(monkeypatch, code=0):
     calls = []
 
     def evaluate(routes, travel, processing, points, parameters, bits, **options):
-        calls.append(tuple(tuple(map(int, route)) for route in routes))
+        calls.append(search.route_identity(routes, bits))
         native_code = code(routes, bits) if callable(code) else code
         options["native_code"][0] = native_code
         operations = [np.empty((0, 9)) for _ in range(4)]
@@ -268,50 +268,227 @@ def test_native_evaluation_budget_and_expired_deadline_stop_initialization(works
     assert len(calls) == prior
 
 
-@pytest.mark.parametrize("budget, recover, expected_feasible, expected_calls", [
-    (3, True, False, 3),  # The retry cannot reset the original budget.
-    (4, True, True, 4),
-    (6, False, False, 4),  # A failed retry must not start a third pass.
-])
-def test_feedback_reconstruction_shares_budget_and_reuses_cached_routes(
-        monkeypatch, budget, recover, expected_feasible, expected_calls):
-    parents = (ParentWeld("p", (1., 10.), (3., 10.)),
-               ParentWeld("q", (12., 2.), (14., 2.)))
+def complete_deadlock(workspace):
+    routes, bits = empty_routes(), empty_routes()
+    routes[0] = np.array([span(workspace, "p"), span(workspace, "q")], np.int64)
+    bits[0] = np.array([1, 0], np.int64)
+    routes[2] = np.array([span(workspace, "r")], np.int64)
+    bits[2] = np.array([1], np.int64)
+    costs, loads = workspace.costs(routes, bits)
+    workspace.validate(routes, bits)
+    return search.State(routes, bits, math.inf, np.zeros(4), costs, loads,
+                        [np.empty((0, 9)) for _ in range(4)],
+                        ScheduleStatus.DEADLOCK, native_code=2)
+
+
+def test_repair_insertion_preserves_whole_jobs_other_order_and_direction(workspace):
+    state = complete_deadlock(workspace)
+    candidates = workspace._initial_repair_candidates(state, 8)
+    insertions = [(routes, bits) for kind, routes, bits in candidates if kind == "INSERTION"]
+    assert insertions
+    p, q = span(workspace, "p"), span(workspace, "q")
+    for routes, bits in insertions:
+        assert workspace.validate(routes, bits)
+        np.testing.assert_array_equal(routes[0], [q, p])
+        assert bits[0][0] == 0  # q's gene must not inherit p's old direction.
+        for robot in (1, 2, 3):
+            np.testing.assert_array_equal(routes[robot], state.routes[robot])
+            np.testing.assert_array_equal(bits[robot], state.bits[robot])
+    assert any(tuple(bits[0]) == (0, 1) for _, bits in insertions)
+    np.testing.assert_array_equal(state.routes[0], [p, q])
+    np.testing.assert_array_equal(state.bits[0], [1, 0])
+    assert workspace.evaluations == 0
+
+
+def test_repair_move_requires_common_eligibility_and_preserves_full_coverage(workspace):
+    state = complete_deadlock(workspace)
+    moves = [(routes, bits) for kind, routes, bits in workspace._initial_repair_candidates(state, 8)
+             if kind == "MOVE"]
+    assert moves
+    for routes, bits in moves:
+        assert workspace.validate(routes, bits)
+        for robot, route in enumerate(routes):
+            assert np.all(workspace.numeric.eligible[route, robot])
+        # The lower-only job cannot move to either upper robot.
+        lower = span(workspace, "r")
+        assert not any(lower in routes[robot] for robot in (0, 1))
+        assert sum(len(route) for route in routes) == 3
+    assert workspace.evaluations == 0
+
+
+def test_repair_slots_keep_other_eligible_receivers_before_repeating_gaps():
+    parents = (ParentWeld("p", (8., 6.), (10., 6.)),
+               ParentWeld("q", (1., 10.), (2., 10.)),
+               ParentWeld("r", (1., 2.), (2., 2.)))
     workspace = search.FixedWorkspace(generate_taskset(parents, CONFIG), CONFIG)
+    state = complete_deadlock(workspace)
+    # Only p is pending; the lower robot has submitted its complete job.
+    state.operations[2] = np.zeros((3, 9))
+    state.operations[2][:, 7] = span(workspace, "r")
+    state.operations[2][:, 8] = [1, 2, 3]
+    assert workspace._initial_pending(state) == [(0, span(workspace, "p"), 1)]
+    moves = [(routes, bits) for kind, routes, bits in workspace._initial_repair_candidates(state, 8)
+             if kind == "MOVE"]
+    receivers = {robot for routes, _ in moves for robot in range(1, 4)
+                 if span(workspace, "p") in routes[robot]}
+    assert receivers == {1, 2, 3}
+    assert all(workspace.validate(routes, bits) for routes, bits in moves)
+    assert workspace.evaluations == 0
 
-    def outcome(routes, bits):
-        if sum(map(len, routes)) < 2:
-            return 0
-        return 0 if recover and len(routes[1]) else 2
 
-    calls = fake_native(monkeypatch, outcome)
-    passes = []
-    original_prefix = one_job(workspace)
+def test_repair_move_remerges_contiguous_atoms_and_keeps_other_genes(workspace):
+    routes, bits = empty_routes(), empty_routes()
+    routes[0] = np.array([span(workspace, "p", 0, 2)], np.int64)
+    bits[0] = np.array([1], np.int64)
+    routes[1] = np.array([span(workspace, "q"), span(workspace, "p", 2)], np.int64)
+    bits[1] = np.array([0, 0], np.int64)
+    routes[2] = np.array([span(workspace, "r")], np.int64)
+    bits[2] = np.array([1], np.int64)
+    costs, loads = workspace.costs(routes, bits)
+    state = search.State(routes, bits, math.inf, np.zeros(4), costs, loads,
+                         [np.empty((0, 9)) for _ in range(4)], ScheduleStatus.DEADLOCK, native_code=2)
+    workspace.validate(routes, bits)
+    merged = [(candidate, genes) for kind, candidate, genes in workspace._initial_repair_candidates(state, 8)
+              if kind == "MOVE" and not len(candidate[0]) and span(workspace, "p") in candidate[1]]
+    assert merged
+    for candidate, genes in merged:
+        assert workspace.validate(candidate, genes)
+        assert sum(len(row) for row in candidate) == 3
+        q_location = int(np.flatnonzero(candidate[1] == span(workspace, "q"))[0])
+        assert genes[1][q_location] == 0
 
-    def extensions(state, parent_candidates=2, candidate_limit=8):
-        feedback = bool(getattr(workspace, "_initial_priority_parents", ()))
-        if not any(map(len, state.routes)):
-            passes.append(feedback)
-            # Retrying the old prefix exercises a cache hit across passes;
-            # the feedback alternative assigns p to its other legal owner.
-            return [original_prefix, one_job(workspace, robot=1)] if feedback else [original_prefix]
-        routes = [route.copy() for route in state.routes]
-        bits = [vector.copy() for vector in state.bits]
-        routes[2] = np.array([span(workspace, "q")], np.int64)
-        bits[2] = np.array([0], np.int64)
-        return [(routes, bits)]
+
+def test_second_repair_layer_reads_pending_jobs_from_its_new_parent(workspace, monkeypatch):
+    state = complete_deadlock(workspace)
+    pending = []
+    p, q = span(workspace, "p"), span(workspace, "q")
+    calls = fake_native(monkeypatch, lambda routes, bits: 0 if len(routes[1]) else 2)
+
+    def candidates(parent, limit):
+        pending.append(workspace._initial_pending(parent)[0][1])
+        routes, bits = list(parent.routes), list(parent.bits)
+        if len(pending) == 1:
+            assert limit == 8
+            routes[0] = np.array([q, p], np.int64)
+            bits[0] = np.array([0, 1], np.int64)
+            return [("INSERTION", routes, bits)]
+        assert limit == 4 and pending == [p, q]
+        routes[0] = np.array([p], np.int64)
+        bits[0] = np.array([1], np.int64)
+        routes[1] = np.array([q], np.int64)
+        bits[1] = np.array([0], np.int64)
+        return [("MOVE", routes, bits)]
+
+    monkeypatch.setattr(workspace, "_initial_repair_candidates", candidates)
+    recovered = workspace._repair_deadlocked_initial_state(state, time.perf_counter() + 30.)
+    assert recovered is not None and recovered.native_code == 0 and recovered.feasible
+    assert workspace.validate(recovered.routes, recovered.bits)
+    assert workspace.initialization["repair_operation"] == "INSERTION>MOVE"
+    assert workspace.initialization["repair_depth"] == 2
+    assert workspace.initialization["repair_evaluations"] == len(calls) == 2
+    evaluated = workspace.evaluations
+    assert workspace.schedule_result(recovered).status is ScheduleStatus.FEASIBLE
+    assert workspace.evaluations == evaluated
+
+
+@pytest.mark.parametrize("budget", [3, 16])
+def test_two_layer_repair_caps_roots_calls_and_reuses_route_cache(workspace, monkeypatch, budget):
+    state = complete_deadlock(workspace)
+    calls = fake_native(monkeypatch, 2)
+    generate = workspace._initial_repair_candidates
+    visits = []
+
+    def candidates(parent, limit):
+        visits.append(limit)
+        return generate(parent, limit)
+
+    monkeypatch.setattr(workspace, "_initial_repair_candidates", candidates)
+    assert workspace._repair_deadlocked_initial_state(
+        state, time.perf_counter() + 30., max_evaluations=budget) is None
+    first_calls = len(calls)
+    assert 0 < first_calls <= budget
+    assert visits[0] == 8 and len(visits) <= 3 and all(limit == 4 for limit in visits[1:])
+    assert workspace.initialization["repair_evaluations"] == first_calls
+    assert len(set(calls)) == len(calls)
+    # A second identical root must use the same route cache; a third is refused.
+    workspace._repair_deadlocked_initial_state(state, time.perf_counter() + 30., max_evaluations=budget)
+    assert workspace.initialization["repair_roots"] == 2
+    assert workspace.initialization["repair_evaluations"] == len(calls) <= 32
+    before, generated = len(calls), len(visits)
+    assert workspace._repair_deadlocked_initial_state(state, time.perf_counter() + 30.) is None
+    assert len(calls) == before and len(visits) == generated
+
+
+def test_repair_rejects_incomplete_or_ineligible_candidates_without_native_calls(workspace, monkeypatch):
+    state = complete_deadlock(workspace)
+    bad = one_job(workspace)
+    routes, bits = [row.copy() for row in state.routes], [row.copy() for row in state.bits]
+    routes[1], routes[2] = routes[2], routes[1]
+    bits[1], bits[2] = bits[2], bits[1]
+    monkeypatch.setattr(workspace, "_initial_repair_candidates",
+                        lambda parent, limit: [("INSERTION", *bad), ("MOVE", routes, bits)])
+    calls = fake_native(monkeypatch, 0)
+    assert workspace._repair_deadlocked_initial_state(state, time.perf_counter() + 30.) is None
+    assert workspace.initialization["repair_evaluations"] == len(calls) == 0
+    assert workspace.initialization["structural_invalid_evaluations"] == 2
+
+
+def test_real_native_deadlock_is_recovered_by_whole_job_move_without_rescheduling():
+    parents = (ParentWeld("p", (1., 10.), (6., 10.)),
+               ParentWeld("q", (8., 10.), (3., 10.)))
+    workspace = search.FixedWorkspace(generate_taskset(parents, CONFIG), CONFIG)
+    routes, bits = empty_routes(), empty_routes()
+    for robot, parent in ((0, "p"), (1, "q")):
+        routes[robot] = np.array([span(workspace, parent)], np.int64)
+        bits[robot] = np.array([0], np.int64)
+    original = workspace.evaluate(routes, bits)
+    assert original.status is ScheduleStatus.DEADLOCK and original.native_code == 2
+    previous = workspace.evaluations
+    recovered = workspace._repair_deadlocked_initial_state(original, time.perf_counter() + 60.)
+    assert recovered is not None and recovered.feasible and recovered.native_code == 0
+    assert workspace.validate(recovered.routes, recovered.bits)
+    assert math.isfinite(recovered.value) and any(len(ops) for ops in recovered.operations)
+    assert workspace.initialization["repair_operation"] == "MOVE"
+    assert 0 < workspace.evaluations-previous == workspace.initialization["repair_evaluations"] <= 16
+    assert sum(bool(len(route)) for route in recovered.routes) == 1
+    evaluated = workspace.evaluations
+    packaged = workspace.schedule_result(recovered)
+    assert packaged.status is ScheduleStatus.FEASIBLE and packaged.cmax == recovered.value
+    assert workspace.evaluate(recovered.routes, recovered.bits) is recovered
+    assert workspace.evaluations == evaluated
+
+
+def test_initializer_repairs_complete_deadlock_within_its_original_budget(workspace, monkeypatch):
+    complete = complete_deadlock(workspace)
+    calls = fake_native(monkeypatch, lambda routes, bits: 0 if len(routes[1]) else 2)
+    stages = []
+
+    def extensions(prefix, parent_candidates=2, candidate_limit=8):
+        stages.append("construct")
+        return [(complete.routes, complete.bits)]
+
+    def candidates(parent, limit):
+        stages.append("repair")
+        routes, bits = list(parent.routes), list(parent.bits)
+        routes[0] = np.array([span(workspace, "p")], np.int64)
+        bits[0] = np.array([1], np.int64)
+        routes[1] = np.array([span(workspace, "q")], np.int64)
+        bits[1] = np.array([0], np.int64)
+        return [("MOVE", routes, bits)]
 
     monkeypatch.setattr(workspace, "_initial_extensions", extensions)
-    state = workspace.initialize_feasible(random.Random(7), time.perf_counter() + 30., max_evaluations=budget)
-    assert (state is not None and state.feasible) is expected_feasible
-    assert passes == [False, True]
-    assert workspace.initialization["feedback_reconstructions"] == 1
-    assert workspace.initialization["max_evaluations"] == budget
-    assert workspace.initialization["native_evaluations"] == workspace.evaluations == len(calls) == expected_calls
-    assert len(calls) <= budget and len(set(calls)) == len(calls)
-    assert workspace.initialization["deadlock_evaluations"] == 1 + int(not recover)
-    workspace.evaluate_partial(*original_prefix)
-    assert len(calls) == expected_calls
+    monkeypatch.setattr(workspace, "_initial_repair_candidates", candidates)
+    recovered = workspace.initialize_feasible(random.Random(7), time.perf_counter() + 30., max_evaluations=2)
+    assert recovered is not None and recovered.feasible and recovered.native_code == 0
+    assert workspace.validate(recovered.routes, recovered.bits)
+    assert stages == ["construct", "repair"]  # No recursive MRV reconstruction.
+    assert workspace.initialization["repair_evaluations"] == 1
+    assert workspace.initialization["native_evaluations"] == len(calls) == 2
+    assert workspace.initialization["max_evaluations"] == 2
+    assert workspace.initialization["repair_operation"] == "MOVE"
+
+
+
 
 
 @pytest.mark.parametrize("failed_initialization", ["none", "deadlock"])
@@ -341,48 +518,3 @@ def test_main_entry_stops_before_gnn_or_neighborhood_search_after_initialization
         search.run_gnn_vns_br(taskset, Model(), seed=7, config=CONFIG)
 
 
-@pytest.mark.parametrize("retry_reaches_complete, expected_code, expected_status, expected_owner", [
-    (False, 1, "INFEASIBLE", "R1:"),
-    (True, 2, "DEADLOCK", "R2:"),
-])
-def test_failure_report_uses_one_consistent_witness_across_feedback_passes(
-        monkeypatch, retry_reaches_complete, expected_code, expected_status, expected_owner):
-    parents = (ParentWeld("p", (1., 10.), (3., 10.)),
-               ParentWeld("q", (12., 2.), (14., 2.)))
-    workspace = search.FixedWorkspace(generate_taskset(parents, CONFIG), CONFIG)
-
-    def outcome(routes, bits):
-        if sum(map(len, routes)) == 1:
-            return 2 if len(routes[0]) else 0
-        return 1 if len(routes[0]) else 2
-
-    calls = fake_native(monkeypatch, outcome)
-
-    def extensions(state, parent_candidates=2, candidate_limit=8):
-        feedback = bool(getattr(workspace, "_initial_priority_parents", ()))
-        if not any(map(len, state.routes)):
-            return [one_job(workspace, robot=1 if feedback else 0)]
-        if feedback and not retry_reaches_complete:
-            return []
-        routes = [route.copy() for route in state.routes]
-        bits = [vector.copy() for vector in state.bits]
-        routes[2] = np.array([span(workspace, "q")], np.int64)
-        bits[2] = np.array([0], np.int64)
-        return [(routes, bits)]
-
-    monkeypatch.setattr(workspace, "_initial_extensions", extensions)
-    assert workspace.initialize_feasible(random.Random(7), time.perf_counter() + 30., max_evaluations=10) is None
-    report = workspace.initialization
-    # A partial deadlock must not overwrite the more complete code-1 witness;
-    # at equal complete coverage, the retry's actual code-2 witness wins.
-    assert report["deadlock_evaluations"] >= 1
-    assert report["initial_conflict_evaluations"] == 1
-    assert report["status"] == report["failure_state_status"] == expected_status
-    assert report["failure_native_code"] == expected_code
-    assert report["failure_coverage"] == len(workspace.numeric.atomic_nodes) == 2
-    assert report["failure_posts"] == 0
-    assert expected_owner in report["failure_pending"] and "R3:" in report["failure_pending"]
-    assert f"native_code={expected_code};" in report["failure_reason"]
-    assert f"pending={report['failure_pending']}" in report["failure_reason"]
-    assert report["feedback_reconstructions"] == 1
-    assert report["native_evaluations"] == len(calls) == 3 + int(retry_reaches_complete)

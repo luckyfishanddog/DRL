@@ -84,7 +84,7 @@ INIT_FIELDS = ('split', 'layout_id', 'seed', 'attempt', 'atomic_tasks', 'status'
                'runtime_s', 'native_evaluations', 'failure_reason', 'covered_atoms',
                'completed_posts', 'initial_conflict_evaluations', 'deadlock_evaluations',
                'numeric_failure_evaluations', 'structural_invalid_evaluations',
-               'time_limit_s', 'evaluation_budget')
+               'time_limit_s', 'evaluation_budget', 'repair_evaluations', 'repair_operation')
 
 
 def iter_tasksets(split, dataset='original'):
@@ -318,7 +318,7 @@ def _run_initialization_case(job):
         info = workspace.initialization
         if state is not None:
             workspace.validate(state.routes, state.bits)
-            if state.status is not ScheduleStatus.FEASIBLE:
+            if state.status is not ScheduleStatus.FEASIBLE or state.native_code != 0:
                 raise ValueError('initializer returned a complete state without native FEASIBLE status')
             if not math.isfinite(state.value):
                 raise ArithmeticError('native FEASIBLE initialization has a non-finite Cmax')
@@ -338,7 +338,9 @@ def _run_initialization_case(job):
                native_evaluations=workspace.evaluations if workspace is not None else 0,
                failure_reason=failure, covered_atoms=info.get('covered_atoms', 0),
                completed_posts=info.get('completed_posts', 0),
-               time_limit_s=time_limit, evaluation_budget=evaluation_budget)
+               time_limit_s=time_limit, evaluation_budget=evaluation_budget,
+               repair_evaluations=info.get('repair_evaluations', 0),
+               repair_operation=info.get('repair_operation', ''))
     for field in ('initial_conflict_evaluations', 'deadlock_evaluations',
                   'numeric_failure_evaluations', 'structural_invalid_evaluations'):
         row[field] = info.get(field, 0)
@@ -348,9 +350,10 @@ def _run_initialization_case(job):
 def _update_initialization_summary(rows):
     latest = list(_latest_initializations(rows).values())
     lines = ['# GNN-VNS-BR 原生可行初始化实验', '',
-             '仅运行 MRV 连续合并段与原生 TCP 反馈 Beam 初始化；不运行 VNS、教师算法或 GNN 训练。',
+             '仅运行 MRV 连续合并段 Beam 初始化与两层 Insertion/Move 局部修复；不运行 VNS、教师算法或 GNN 训练。',
              '配置：TCP_SCIENTIFIC_CONFIG_V1 / TCP_SCOPE_V1 / NATIVE_TCP_OPERATION_EVENT_V1。',
              'Beam=3，优先父焊缝=2，每状态原生候选上限=8；每例预算见 CSV。',
+             '旧的父焊缝优先级重构已替换。最多两个完整死锁根；每根第一层最多8次、第二层最多2×4次，总修复至多32次，计入原5000次/60秒。',
              '耗时包含数值工作空间构建和初始化，首次原生编译在计时前预热。',
              'TRAIN 复用 wag_vns_50.csv 的 50 个 layout_id 与 seed，仅读取选择字段。',
              'VALIDATION 按原子任务数与 layout_id 排序分十个等频层，每层取十个固定分位数；seed=20261129。',
@@ -375,6 +378,17 @@ def _update_initialization_summary(rows):
                                f'范围 [{min(successful):.6f}, {max(successful):.6f}]s；'
                                f'原生调用中位 {median(int(row["native_evaluations"]) for row in selected):g} 次。'])
     lines.extend(cmax_lines)
+    recovered = [row for row in latest if row['split'] == 'train' and row['status'] == 'FEASIBLE'
+                 and row.get('repair_operation')]
+    reused = [row for row in latest if row['split'] == 'train' and row['status'] == 'FEASIBLE'
+              and not row.get('repair_evaluations')]
+    lines.extend(['', '## 局部修复记录', '',
+        f'原有成功记录复用 {len(reused)} 例；本轮通过局部修复恢复 {len(recovered)} 例。',
+        f'纯Insertion恢复 {sum("MOVE" not in row["repair_operation"] for row in recovered)} 例；'
+        f'纯Move恢复 {sum("INSERTION" not in row["repair_operation"] for row in recovered)} 例；'
+        f'两类操作组合恢复 {sum("MOVE" in row["repair_operation"] and "INSERTION" in row["repair_operation"] for row in recovered)} 例。',
+        '修复成功仍属于初始化内部，不运行主算法后续GNN/VNS。CSV新增两个尾列，历史数据行及其原字段保持原样。',
+        'pending仅为下一项尚未提交的操作，不代表已识别出冲突因果对。'])
     lines.extend(['', '## 逐例失败', '', '| split | layout_id | seed | 状态 | 原子覆盖 | 直接原因 |',
                   '|---|---|---:|---|---:|---|'])
     failed = [row for row in latest if row['status'] != 'FEASIBLE']
