@@ -966,9 +966,9 @@ from mrta_reference.tcp_scheduler import tcp_event_arrays, numeric_parameters
 
 @njit
 def _priority_arrays(routes, travel, processing, points, parameters, fixed_directions=None, pair_status=None,
-                     diagnostic=None):
+                     diagnostic=None, native_code=None):
     if len(parameters) > 6:
-        return tcp_event_arrays(routes, travel, processing, points, parameters, fixed_directions)
+        return tcp_event_arrays(routes, travel, processing, points, parameters, fixed_directions, native_code)
     return _legacy_priority_arrays(routes, travel, processing, points, parameters,
                                    fixed_directions, pair_status, diagnostic)
 

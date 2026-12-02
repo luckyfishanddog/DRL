@@ -80,6 +80,7 @@ class State:
     operations: list
     evaluation_status: ScheduleStatus | None = None
     native_trace: np.ndarray | None = None
+    native_code: int | None = None
 
     @property
     def feasible(self):
@@ -404,37 +405,52 @@ class FixedWorkspace:
         return costs, loads
 
     def evaluate(self, routes, bits):
+        return self._evaluate(routes, bits, partial=False)
+
+    def evaluate_partial(self, routes, bits):
+        """Evaluate a legal prefix with the same, single native dispatch call."""
+        return self._evaluate(routes, bits, partial=True)
+
+    def _evaluate(self, routes, bits, *, partial):
+        # Validate before consulting the cache: a cached prefix is not a
+        # complete solution merely because its native schedule was feasible.
+        try:
+            (self.validate_partial if partial else self.validate)(routes, bits)
+        except (ValueError, IndexError, TypeError):
+            return State(routes, bits, math.inf, np.zeros(4), np.zeros(4), np.zeros(4),
+                         [np.empty((0, 9)) for _ in range(4)], ScheduleStatus.INFEASIBLE)
         key = (self.config, self.numeric.scope, route_identity(routes, bits))
         if key in self._evaluated:
             return self._evaluated[key]
         w = self.numeric
-        try:
-            self.validate(routes, bits)
-        except (ValueError, IndexError):
-            result = State(routes, bits, math.inf, np.zeros(4), np.zeros(4), np.zeros(4),
-                           [np.empty((0, 9)) for _ in range(4)], ScheduleStatus.INFEASIBLE)
-            self._evaluated[key] = result
-            return result
         trace = None
+        native_code = np.full(1, -1, np.int64)
         if self.diagnose and not self.config.tcp_constraints:
             trace = np.empty((8,len(NATIVE_DIAGNOSTIC_FIELDS)))
             # Do not supply pair_status: that would change the original early
             # return and cause an unvisited rail to be evaluated after failure.
             value,vectors,operations,completion = _priority_arrays(
                 routes,w.travel,w.processing,w.points,w.parameters,bits,diagnostic=trace)
+        elif self.config.tcp_constraints:
+            value,vectors,operations,completion = _priority_arrays(
+                routes,w.travel,w.processing,w.points,w.parameters,bits,native_code=native_code)
         else:
             value,vectors,operations,completion = _priority_arrays(
                 routes,w.travel,w.processing,w.points,w.parameters,bits)
         self.evaluations += 1
         costs, loads = self.costs(routes, vectors)
         status = ScheduleStatus.FEASIBLE if math.isfinite(value) else ScheduleStatus.DEADLOCK
-        if self.config.tcp_constraints and math.isinf(value) and not any(len(ops) for ops in operations):
-            status = ScheduleStatus.INFEASIBLE
+        if self.config.tcp_constraints:
+            status = {0: ScheduleStatus.FEASIBLE, 1: ScheduleStatus.INFEASIBLE,
+                      2: ScheduleStatus.DEADLOCK}.get(int(native_code[0]), ScheduleStatus.NUMERIC_FAILURE)
+            if native_code[0] == 0 and not math.isfinite(value):
+                status = ScheduleStatus.NUMERIC_FAILURE
         if (math.isnan(value) or not np.isfinite(costs).all() or not np.isfinite(completion).all()
                 or any(not np.isfinite(ops).all() for ops in operations)):
             status = ScheduleStatus.NUMERIC_FAILURE
         result = State([r.copy() for r in routes], [d.copy() for d in vectors], float(value),
-                       completion,costs,loads,operations,status,trace)
+                       completion,costs,loads,operations,status,trace,
+                       int(native_code[0]) if self.config.tcp_constraints else None)
         self._evaluated[key] = result
         return result
 
@@ -505,7 +521,7 @@ class FixedWorkspace:
             cross_rail_initial_conflict=stage==4,cross_rail_operation_conflict=stage==5,
             cross_rail_wait_conflict=stage==5 and 4 in (root.get('blocked_operation_kind'),root.get('blocker_operation_kind')))
 
-    def validate(self, routes, bits):
+    def validate_partial(self, routes, bits):
         w = self.numeric
         if len(routes) != 4 or len(bits) != 4:
             raise ValueError('exactly four routes and direction vectors are required')
@@ -519,12 +535,344 @@ class FixedWorkspace:
                 raise ValueError('robot reachability violation')
             for node in routes[r]:
                 coverage[w.fixed_starts[node]:w.fixed_stops[node]] += 1
-        if np.any(coverage != 1):
-            raise ValueError('fixed atoms must be covered exactly once')
+        if np.any(coverage > 1):
+            raise ValueError('fixed atoms cannot be covered more than once')
         merged, ds = _merge_fixed_arrays(routes, bits, w.fixed_starts, w.fixed_stops, w.fixed_lookup)
         if any(not np.array_equal(a, b) for a, b in zip(routes, merged)):
             raise ValueError('contiguous owned atoms have not been merged')
         return True
+
+    def validate(self, routes, bits):
+        self.validate_partial(routes, bits)
+        w = self.numeric
+        if sum(int(w.fixed_stops[n] - w.fixed_starts[n]) for route in routes for n in route) != len(w.atomic_nodes):
+            raise ValueError('fixed atoms must be covered exactly once')
+        return True
+
+    def _initial_coverage(self, state):
+        w = self.numeric
+        return sum(int(w.fixed_stops[n] - w.fixed_starts[n]) for row in state.routes for n in row)
+
+    def _initial_pending(self, state):
+        """Read the next uncommitted operation from this call's native arrays."""
+        pending = []
+        for robot, route in enumerate(state.routes):
+            committed = int(np.count_nonzero(state.operations[robot][:, 8] != 4))
+            if committed >= 4 * len(route) - 1:
+                continue
+            job = 0 if committed < 3 else 1 + (committed - 3) // 4
+            kind = committed + 1 if committed < 3 else (committed - 3) % 4
+            pending.append((robot, int(route[job]), kind))
+        return pending
+
+    def _initial_rail_overlap(self, routes):
+        # A ranking hint only. Native dispatch alone decides feasibility.
+        # Retaining a low-interaction lane avoids committing both same-rail
+        # robots to overlapping longitudinal regions early in construction.
+        risk = 0.
+        for left in (0, 2):
+            if len(routes[left]) and len(routes[left + 1]):
+                a = self.numeric.points[routes[left], :, 0]
+                b = self.numeric.points[routes[left + 1], :, 0]
+                risk += max(0., float(a.max() + self.config.same_rail_sd - b.min()))
+        # Shared-band tasks with a choice of rail should stay with interacting
+        # jobs when possible. Splitting nearby jobs across rails introduces DD
+        # conflicts even when each rail uses only one robot.
+        upper = np.concatenate((routes[0], routes[1]))
+        lower = np.concatenate((routes[2], routes[3]))
+        if len(upper) and len(lower):
+            a, b = self.numeric.points[upper], self.numeric.points[lower]
+            gap = np.maximum(a.min(axis=1)[:, None, :] - b.max(axis=1)[None, :, :],
+                             b.min(axis=1)[None, :, :] - a.max(axis=1)[:, None, :])
+            risk += self.config.opposing_rail_dd * int(np.count_nonzero(
+                (gap[:, :, 0] <= self.config.opposing_rail_dd)
+                & (gap[:, :, 1] < self.config.opposing_rail_dd)))
+        return risk
+
+    def _initial_extensions(self, state, parent_candidates=2, candidate_limit=8):
+        """Append complete owned runs, with both directions of each choice.
+
+        The next run on a parent must use a different owner. Therefore no
+        future append can cause canonical merging to rewrite a prefix node.
+        """
+        w = self.numeric
+        owners = np.full(len(w.atomic_nodes), -1, np.int64)
+        for r, row in enumerate(state.routes):
+            for n in row:
+                owners[w.fixed_starts[n]:w.fixed_stops[n]] = r
+        fronts = []
+        for pi in range(len(w.parents)):
+            atoms = w.atomic_nodes[w.parent_index[w.atomic_nodes] == pi]
+            if not len(atoms):
+                continue
+            lo, stop = int(w.fixed_starts[atoms[0]]), int(w.fixed_stops[atoms[-1]])
+            while lo < stop and owners[lo] >= 0:
+                lo += 1
+            if lo == stop:
+                continue
+            n = int(w.atomic_nodes[lo])
+            # Geometric interaction is a cheap count, not a feasibility test.
+            delta = np.abs(self.centers[w.atomic_nodes] - self.centers[n])
+            interaction = int(np.count_nonzero((delta[:, 0] <= self.config.same_rail_sd)
+                                               & (delta[:, 1] <= self.config.opposing_rail_dd)))
+            previous = int(owners[lo - 1]) if lo and int(w.parent_index[w.atomic_nodes[lo - 1]]) == pi else -1
+            available = sum(bool(w.eligible[n, robot]) for robot in range(4) if robot != previous)
+            fronts.append((available, -interaction, -float(w.processing[n]), pi, lo, stop))
+        fronts.sort()
+        selected_fronts = fronts[:1]
+        if fronts and parent_candidates > 1:
+            # Keep the first strict MRV choice. The other bounded slot uses
+            # the current native prefix to avoid activating a nearby second
+            # rail first: early DD conflicts otherwise destroy every feasible
+            # lane before most mandatory tasks have even been considered.
+            def entry_risk(front):
+                _, _, _, pi, lo, stop = front
+                options = []
+                for robot in range(4):
+                    if lo and int(w.parent_index[w.atomic_nodes[lo - 1]]) == pi and owners[lo - 1] == robot:
+                        continue
+                    node = -1
+                    for hi in range(lo + 1, stop + 1):
+                        candidate = int(w.fixed_lookup[lo, hi])
+                        if candidate < 0 or not w.eligible[candidate, robot]:
+                            break
+                        node = candidate
+                    if node >= 0:
+                        proposed = list(state.routes)
+                        proposed[robot] = np.append(proposed[robot], node).astype(np.int64)
+                        options.append((self._initial_rail_overlap(proposed),
+                                        not bool(len(state.routes[robot]))))
+                return (min(options) if options else (math.inf, True), front)
+            peers = [front for front in fronts[1:] if front[0] == fronts[0][0]]
+            if peers:
+                hints = getattr(self, '_initial_priority_parents', ())
+                hinted = [front for front in peers if front[3] in hints]
+                selected_fronts.append(min(hinted or peers, key=entry_risk))
+            selected_fronts.extend(front for front in fronts if front not in selected_fronts
+                                   and len(selected_fronts) < parent_candidates)
+        choices = []
+        for _, _, _, pi, lo, stop in selected_fronts:
+            previous = int(owners[lo - 1]) if lo and int(w.parent_index[w.atomic_nodes[lo - 1]]) == pi else -1
+            for r in range(4):
+                if r == previous:
+                    continue
+                legal = []
+                for hi in range(lo + 1, stop + 1):
+                    n = int(w.fixed_lookup[lo, hi])
+                    if n < 0 or not w.eligible[n, r]:
+                        break
+                    if hi < stop and not any(w.eligible[w.atomic_nodes[hi], s] for s in range(4) if s != r):
+                        continue
+                    legal.append((hi, n))
+                if not legal:
+                    continue
+                # Prefer the maximal legal owned run; also allow a boundary
+                # at the next change of eligibility, or a balanced half run.
+                selected = [legal[-1]]
+                midpoint = (lo + legal[-1][0]) // 2
+                if midpoint > lo and (midpoint, int(w.fixed_lookup[lo, midpoint])) in legal:
+                    selected.append((midpoint, int(w.fixed_lookup[lo, midpoint])))
+                for hi, n in selected:
+                    scores = []
+                    proposed = list(state.routes)
+                    proposed[r] = np.append(proposed[r], n).astype(np.int64)
+                    risk = self._initial_rail_overlap(proposed)
+                    for bit in (0, 1):
+                        travel = (float(w.travel[state.routes[r][-1], n, state.bits[r][-1], bit])
+                                  if len(state.routes[r]) else 0.)
+                        costs = state.costs.copy()
+                        costs[r] += travel + w.processing[n]
+                        scores.append((risk, float(max(costs)) + .05 * float(costs.sum()), travel, bit))
+                    choices.append((min(scores)[:3], -(hi-lo), pi, r, n))
+        choices.sort(key=lambda item: item[:4])
+        # Preserve maximal runs and both MRV parents before cost truncation.
+        # Otherwise all shorter halves can crowd out every maximal run.
+        chosen = []
+        slots = max(1, candidate_limit // 2)
+        for front in selected_fronts:
+            options = [x for x in choices if x[2] == front[3]]
+            if options and len(chosen) < slots:
+                chosen.append(min(options, key=lambda x: (x[1], x[0], x[3])))
+        for item in sorted(choices, key=lambda x: (x[1], x[0], x[2], x[3])):
+            if item not in chosen and len(chosen) < slots:
+                chosen.append(item)
+        result = []
+        for _, _, pi, r, n in chosen:
+            for bit in (0, 1):
+                routes, bits = list(state.routes), list(state.bits)
+                routes[r] = np.append(routes[r], n).astype(np.int64)
+                bits[r] = np.append(bits[r], bit).astype(np.int64)
+                result.append((routes, bits))
+        return result[:candidate_limit]
+
+    def _select_initial_beam(self, states, beam_width=3):
+        """Keep a deadlock lane: suffix priorities can change after append."""
+        unique = {route_identity(s.routes, s.bits): s for s in states}
+        feasible = [s for s in unique.values() if s.feasible]
+        deadlocked = [s for s in unique.values() if s.status is ScheduleStatus.DEADLOCK]
+        total = len(self.numeric.atomic_nodes)
+        hints = getattr(self, '_initial_priority_parents', ())
+        def feedback_coverage(s):
+            return sum(int(self.numeric.fixed_stops[n] - self.numeric.fixed_starts[n])
+                       for route in s.routes for n in route if int(self.numeric.parent_index[n]) in hints)
+        def feasible_key(s):
+            covered = self._initial_coverage(s)
+            remaining = np.ones(total, np.bool_)
+            for route in s.routes:
+                for n in route:
+                    remaining[self.numeric.fixed_starts[n]:self.numeric.fixed_stops[n]] = False
+            # Actual uncovered weld length is a conservative remaining-load
+            # bound, without charging an extra SETUP/POST for every atom.
+            work = float(self.lengths[self.numeric.atomic_nodes[remaining]].sum() / self.config.weld_speed)
+            return (max(float(max(s.costs)), (float(s.loads.sum()) + work) / 4.),
+                    -covered, s.value / max(1, covered))
+        def deadlock_key(s):
+            covered = self._initial_coverage(s)
+            posts = sum(int(np.count_nonzero(ops[:, 8] == 3)) for ops in s.operations)
+            completed = sum(int(self.numeric.fixed_stops[int(op[7])] - self.numeric.fixed_starts[int(op[7])])
+                            for ops in s.operations for op in ops if op[8] == 3)
+            operations = sum(len(ops) for ops in s.operations)
+            return (-feedback_coverage(s), -completed, -posts, -operations, -covered, float(max(s.costs)))
+        feasible.sort(key=feasible_key)
+        deadlocked.sort(key=deadlock_key)
+        selected = []
+        if feasible:
+            selected.append(min(feasible, key=lambda s: (-feedback_coverage(s),
+                                                        self._initial_rail_overlap(s.routes), feasible_key(s))))
+        reserve = int(bool(deadlocked) and beam_width > 1)
+        for state in feasible:
+            if len(selected) >= beam_width - reserve:
+                break
+            if all(state is not old for old in selected):
+                selected.append(state)
+        return selected + deadlocked[:beam_width - len(selected)]
+
+    def initialize_feasible(self, rng, deadline=None, *, max_evaluations=5000,
+                            beam_width=3, parent_candidates=2, candidate_limit=8):
+        """MRV segment beam construction, independent of GNN and VNS moves."""
+        if min(max_evaluations, beam_width, parent_candidates, candidate_limit) < 1:
+            raise ValueError('initialization budgets must be positive')
+        started = time.perf_counter()
+        deadline = min(deadline if deadline is not None else started + 60., started + 60.)
+        base_calls = self.evaluations
+        stats = dict(method='MRV_SEGMENT_NATIVE_BEAM', status='DEADLOCK', failure_reason='',
+                     covered_atoms=0, completed_posts=0, native_evaluations=0,
+                     initial_conflict_evaluations=0, deadlock_evaluations=0,
+                     numeric_failure_evaluations=0, structural_invalid_evaluations=0,
+                     deadlock_prefixes_retained=0, beam_width=beam_width,
+                     parent_candidates=parent_candidates, candidate_limit=candidate_limit,
+                     max_evaluations=max_evaluations)
+        self.initialization = stats
+        empty = [np.empty(0, np.int64) for _ in range(4)]
+        root = State(empty, [x.copy() for x in empty], 0., np.zeros(4), np.zeros(4), np.zeros(4),
+                     [np.empty((0, 9)) for _ in range(4)], ScheduleStatus.FEASIBLE, native_code=0)
+        beam, seen = [root], set()
+        total = len(self.numeric.atomic_nodes)
+        if not total:
+            return self.evaluate(root.routes, root.bits)
+        best_failure = None
+        while beam and time.perf_counter() < deadline and self.evaluations - base_calls < max_evaluations:
+            expanded = []
+            for prefix in beam:
+                for routes, bits in self._initial_extensions(prefix, parent_candidates, candidate_limit):
+                    if time.perf_counter() >= deadline or self.evaluations - base_calls >= max_evaluations:
+                        break
+                    key = route_identity(routes, bits)
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    previous_calls = self.evaluations
+                    state = self.evaluate_partial(routes, bits)
+                    coverage = self._initial_coverage(state)
+                    def failure_progress(s):
+                        return (self._initial_coverage(s), s.status is ScheduleStatus.DEADLOCK,
+                                sum(int(np.count_nonzero(ops[:, 8] == 3)) for ops in s.operations))
+                    if best_failure is None or failure_progress(state) > failure_progress(best_failure):
+                        best_failure = state
+                    stats['covered_atoms'] = max(stats['covered_atoms'], coverage)
+                    stats['completed_posts'] = max(stats['completed_posts'], sum(
+                        int(np.count_nonzero(ops[:, 8] == 3)) for ops in state.operations))
+                    fresh = int(self.evaluations > previous_calls)
+                    if state.status is ScheduleStatus.NUMERIC_FAILURE:
+                        stats['numeric_failure_evaluations'] += fresh
+                    elif state.native_code == 1:
+                        stats['initial_conflict_evaluations'] += fresh
+                    elif state.status is ScheduleStatus.INFEASIBLE:
+                        stats['structural_invalid_evaluations'] += 1
+                    elif state.status is ScheduleStatus.DEADLOCK:
+                        stats['deadlock_evaluations'] += fresh
+                        if coverage < total:
+                            expanded.append(state)
+                    elif state.feasible:
+                        if coverage == total:
+                            self.validate(state.routes, state.bits)
+                            stats.update(status='FEASIBLE', failure_reason='', covered_atoms=total,
+                                         native_evaluations=self.evaluations-base_calls,
+                                         runtime_s=time.perf_counter()-started)
+                            self.initial_candidates = [state]
+                            return state
+                        expanded.append(state)
+            beam = self._select_initial_beam(expanded, beam_width)
+            stats['deadlock_prefixes_retained'] += sum(s.status is ScheduleStatus.DEADLOCK for s in beam)
+        reason = ('TIME_LIMIT' if time.perf_counter() >= deadline else
+                  'EVALUATION_LIMIT' if self.evaluations-base_calls >= max_evaluations else 'BEAM_EXHAUSTED')
+        witness = dict(failure_native_code=None, failure_coverage=0, failure_posts=0,
+                       failure_pending='', failure_state_status='DEADLOCK')
+        if best_failure is not None:
+            witness.update(failure_native_code=best_failure.native_code,
+                failure_coverage=self._initial_coverage(best_failure),
+                failure_posts=sum(int(np.count_nonzero(ops[:, 8] == 3)) for ops in best_failure.operations),
+                failure_pending=', '.join(f'R{r+1}:{("MOVE", "SETUP", "WELD", "POST")[kind]}:{self.numeric.ids[node]}'
+                                          for r, node, kind in self._initial_pending(best_failure)),
+                failure_state_status=best_failure.status.value)
+        # One feedback-directed reconstruction can spend the unused original
+        # budget. Promote the actual blocked job's parent among MRV peers;
+        # this changes route construction before its tail becomes trapped.
+        # There is no completed-route move, extra scheduler, or random start.
+        hints = tuple(dict.fromkeys(int(self.numeric.parent_index[node])
+                                    for _, node, _ in self._initial_pending(best_failure))) if best_failure is not None else ()
+        if (reason == 'BEAM_EXHAUSTED' and hints
+                and not getattr(self, '_initial_priority_parents', ())):
+            used = self.evaluations - base_calls
+            self._initial_priority_parents = hints
+            try:
+                result = self.initialize_feasible(rng, deadline, max_evaluations=max_evaluations-used,
+                    beam_width=beam_width, parent_candidates=parent_candidates, candidate_limit=candidate_limit)
+                retry = self.initialization
+            finally:
+                self._initial_priority_parents = ()
+            for key in ('initial_conflict_evaluations', 'deadlock_evaluations', 'numeric_failure_evaluations',
+                        'structural_invalid_evaluations', 'deadlock_prefixes_retained'):
+                retry[key] += stats[key]
+            retry.update(native_evaluations=self.evaluations-base_calls, max_evaluations=max_evaluations,
+                         runtime_s=time.perf_counter()-started, feedback_reconstructions=1)
+            retry['covered_atoms'] = max(retry['covered_atoms'], stats['covered_atoms'])
+            retry['completed_posts'] = max(retry['completed_posts'], stats['completed_posts'])
+            if result is None:
+                def witness_progress(record):
+                    return (record.get('failure_coverage', 0), record.get('failure_native_code') == 2,
+                            record.get('failure_posts', 0))
+                if witness_progress(witness) > witness_progress(retry):
+                    retry.update(witness)
+                retry['status'] = retry['failure_state_status']
+                if retry['status'] == 'FEASIBLE':
+                    # A feasible incomplete prefix is not initializer success.
+                    retry['status'] = 'DEADLOCK'
+                stop = retry['failure_reason'].split(';', 1)[0]
+                retry['failure_reason'] = (f'{stop}; native_code={retry["failure_native_code"]}; '
+                    f'covered={retry["failure_coverage"]}/{total}; pending={retry["failure_pending"]}; '
+                    'feedback_reconstruction=1; witness=best_coverage_then_deadlock_then_posts')
+            return result
+        status = witness['failure_state_status']
+        if status == 'FEASIBLE':
+            status = 'DEADLOCK'
+        reason += (f'; native_code={witness["failure_native_code"]}; covered={witness["failure_coverage"]}/{total}; '
+                   f'pending={witness["failure_pending"]}')
+        stats.update(witness)
+        stats.update(status=status, failure_reason=reason, native_evaluations=self.evaluations-base_calls,
+                     runtime_s=time.perf_counter()-started)
+        self.initial_candidates = []
+        return None
 
     def _construct_initial(self, source, rng):
         """Four small construction sources on the unchanged fixed atoms."""
@@ -1147,10 +1495,10 @@ def run_gnn_vns_br(taskset, model, *, seed, settings=BRConfig(), config=Scientif
     if diagnose:
         options['diagnose'] = True
     workspace = FixedWorkspace(taskset,config,**options)
-    current = workspace.initialize(rng, settings, deadline, model)
-    if current is None:
-        raise RuntimeError('initialization did not produce a complete fixed-task state')
-    best = current if current.feasible else None
+    current = workspace.initialize_feasible(rng, deadline)
+    if current is None or current.status is not ScheduleStatus.FEASIBLE:
+        raise RuntimeError(f'FEASIBLE initialization failed: {workspace.initialization}')
+    best = current
     initial_value = current.value
     rounds = accepted = shakes = encodings = 0
     generated_by_move = [0] * 6
@@ -1191,9 +1539,7 @@ def run_gnn_vns_br(taskset, model, *, seed, settings=BRConfig(), config=Scientif
                 evaluated[i] = candidate
                 evaluated_by_move[move - 1] += 1
                 feasible_by_move[move - 1] += int(candidate.feasible)
-                # Infeasible states are used only to seek a first feasible one.
-                # They never replace a feasible current or global incumbent.
-                if candidate.feasible and (not current.feasible or candidate.value < current.value - 1.e-7):
+                if candidate.feasible and candidate.value < current.value - 1.e-7:
                     if winner is None or candidate.value < winner.value:
                         winner = candidate
                         winner_move = move
@@ -1231,13 +1577,6 @@ def run_gnn_vns_br(taskset, model, *, seed, settings=BRConfig(), config=Scientif
             if shaken is not None:
                 break
         if shaken is None:
-            # A bounded fresh greedy state is an initialization fallback only
-            # when no native-feasible incumbent has ever been found.
-            if best is None:
-                current = workspace.initialize(rng, settings, deadline, model)
-                if current is not None and current.feasible:
-                    best = current
-                continue
             break
         current = shaken
         if best is None or current.value < best.value:

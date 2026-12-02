@@ -442,11 +442,16 @@ def _templates(route, bits, points, processing, parameters):
 
 
 @njit
-def tcp_event_arrays(routes, travel, processing, points, parameters, fixed_directions=None):
+def tcp_event_arrays(routes, travel, processing, points, parameters, fixed_directions=None,
+                     native_code=None):
     directions = (tcp_select_directions(routes, travel, points, parameters) if fixed_directions is None
                   else [bits.copy() for bits in fixed_directions])
     templates = [_templates(routes[r], directions[r], points, processing, parameters) for r in range(4)]
     value, operations, completion, code = tcp_dispatch_templates(templates, parameters)
+    if native_code is not None:
+        # Optional output preserves the four-array interface and the exact
+        # result of this single dispatch, including zero-operation deadlocks.
+        native_code[0] = code
     return value, directions, operations, completion
 
 
