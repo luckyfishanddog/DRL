@@ -97,7 +97,7 @@ def read_rows(method, *, include_earlier_adapters=False, historical=False, direc
     return rows
 
 
-def append_row(method, row, *, directory=None, fieldnames=None):
+def append_row(method, row, *, directory=None, fieldnames=None, allow_shards=False):
     fieldnames=FIELDS if fieldnames is None else fieldnames
     directory = RESULTS if directory is None else Path(directory)
     paths = result_paths(method, directory)
@@ -130,7 +130,7 @@ def append_row(method, row, *, directory=None, fieldnames=None):
     writer.writerow(row)
     text = buffer.getvalue()
     if (path.stat().st_size if path.exists() else 0)+len(text.encode('utf-8')) >= LIMIT:
-        if directory not in (TEACHER_RESULTS,PAIR_RESULTS):
+        if directory not in (TEACHER_RESULTS,PAIR_RESULTS) and not allow_shards:
             raise ValueError(f'result file would exceed 100MB: {path}')
         number = int(path.stem.rsplit('_',1)[1])+1 if path.stem != method else 2
         if number > 999:

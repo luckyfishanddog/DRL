@@ -336,6 +336,76 @@ def _build_supervision_serial(*, seed=20261126, states_per_source=2, settings=BR
     return examples, stats
 
 
+
+def build_k2_supervision(name, taskset, teacher, *, seed=20261126,
+                         settings=BRConfig(), normalization=FeatureConfig(), states_per_teacher=2):
+    """Only the saved HGA-K2 state and bounded M1--M6 perturbations are sources."""
+    expected=json.loads(teacher['parameters'])
+    if (teacher.get('init_mode')!='original' or expected.get('vnd_tcp_candidate_cap')!=2
+        or teacher.get('teacher')!='HGA-K2' or int(teacher.get('seed',0))!=20261129):
+        raise ValueError('this supervision accepts only original-initialized HGA-K2 teachers')
+    stats=dict(layout_id=name,teacher_route_available=0,states=0,pairs=0,FEASIBLE=0,
+        DEADLOCK=0,INFEASIBLE=0,NUMERIC_FAILURE=0,structural_actions_masked=0,
+        native_evaluations=0,teacher_restore_evaluations=0,candidate_native_evaluations=0)
+    payload=teacher.get('solution')
+    if not payload or payload in ('null',''):
+        stats['route_missing']=True
+        return [],stats
+    workspace=FixedWorkspace(taskset,CONFIG,normalization=normalization)
+    # One necessary state restoration supplies the operation timeline for graph feedback.
+    current=workspace.restore(json.loads(payload) if isinstance(payload,str) else payload)
+    stats['teacher_restore_evaluations']=workspace.evaluations
+    if current.feasible!=bool(int(teacher['final_feasible'])) or (current.feasible and not math.isclose(
+            current.value,float(teacher['native_cmax_s']),rel_tol=1.e-9,abs_tol=1.e-8)):
+        raise ValueError('restored teacher disagrees with its saved native result')
+    stats['teacher_route_available']=1
+    rng=random.Random(seed);examples=[];seen=set()
+    for _ in range(states_per_teacher):
+        identity=tuple((tuple(r),tuple(d)) for r,d in zip(current.routes,current.bits))
+        if identity in seen or current.status is ScheduleStatus.NUMERIC_FAILURE:
+            break
+        seen.add(identity)
+        actions=[]
+        for action in candidate_actions(workspace,current,settings,rng):
+            try:
+                workspace.validate(action.routes,action.bits)
+            except (ValueError,IndexError):
+                stats['structural_actions_masked']+=1
+                continue
+            actions.append(action)
+        if not actions:break
+        before=workspace.evaluations
+        outcomes=[workspace.evaluate(action.routes,action.bits) for action in actions]
+        stats['candidate_native_evaluations']+=workspace.evaluations-before
+        labels=torch.tensor([1. if state.status is ScheduleStatus.FEASIBLE else
+            -1. if state.status is ScheduleStatus.NUMERIC_FAILURE else 0. for state in outcomes])
+        for state in outcomes:stats[state.status.value]+=1
+        pairs=ranking_pairs(outcomes,rng,feasible_only=True)
+        if (labels>=0).any():
+            examples.append((name,local_graph(workspace,current,actions),pairs,labels,
+                dict(status=[state.status.value for state in outcomes],
+                     native_cmax_s=[state.value if state.feasible else None for state in outcomes])))
+            stats['states']+=1;stats['pairs']+=len(pairs)
+        usable=[state for state in outcomes if state.status is not ScheduleStatus.NUMERIC_FAILURE]
+        if not usable:break
+        current=rng.choice(usable)
+    stats['native_evaluations']=workspace.evaluations
+    return examples,stats
+
+
+def pack_k2_examples(examples):
+    packed=_pack_label_examples([example[:3] for example in examples])
+    return [(*record,example[3].detach().cpu().numpy().copy(),example[4] if len(example)>4 else {})
+            for record,example in zip(packed,examples)]
+
+
+def unpack_k2_examples(packed):
+    triples=_unpack_label_examples([record[:3] for record in packed])
+    return [(*triple,torch.from_numpy(record[3]) if isinstance(record[3],np.ndarray) else record[3])
+            for triple,record in zip(triples,packed)]
+
+
+
 @contextmanager
 def _torch_threads(count):
     if count < 1:
@@ -703,7 +773,8 @@ def load_model(dataset='original', variant='full_gnn', *, checkpoint=None, path=
     depth = checkpoint.get('gat_layers',2)
     if gat_layers is not None and depth != gat_layers:
         raise ValueError(f'checkpoint depth {depth} differs from requested GAT-{gat_layers}')
-    model = make_ranker(variant,normalization=FeatureConfig(**checkpoint['normalization']),gat_layers=depth)
+    model = make_ranker(variant,normalization=FeatureConfig(**checkpoint['normalization']),gat_layers=depth,
+                        with_feasibility=checkpoint.get('with_feasibility',False))
     model.load_state_dict(checkpoint['models'][variant] if dataset == 'scale1000' else checkpoint['model'])
     model.eval(); model.trained = True
     return model, checkpoint

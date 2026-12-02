@@ -200,7 +200,8 @@ class SparseGATLayer(nn.Module):
 class BottleneckGAT(nn.Module):
     """A shared 1..4-layer encoder and the unchanged scalar ranking head."""
 
-    def __init__(self, hidden=64, heads=4, *, use_edge_features=True, normalization=FeatureConfig(), gat_layers=2):
+    def __init__(self, hidden=64, heads=4, *, use_edge_features=True, normalization=FeatureConfig(), gat_layers=2,
+                 with_feasibility=False):
         super().__init__()
         if type(gat_layers) is not int or gat_layers not in (1,2,3,4):
             raise ValueError('GAT depth must be 1, 2, 3 or 4')
@@ -216,6 +217,8 @@ class BottleneckGAT(nn.Module):
         self.scorer = nn.Sequential(
             nn.Linear(4 * hidden + len(ACTION_FEATURES), hidden), nn.ELU(),
             nn.Linear(hidden, 1))
+        # Opt-in only: old checkpoints keep exactly their original state keys.
+        self.feasibility = nn.Linear(4 * hidden + len(ACTION_FEATURES), 1) if with_feasibility else None
 
     def encode(self, graph):
         if graph.normalization != self.normalization:
@@ -231,13 +234,22 @@ class BottleneckGAT(nn.Module):
             h = F.elu(getattr(self,f'layer{index}')(h,graph.edges,graph.relations,edge_attr))
         return h
 
-    def score(self, graph, embedding):
+    def action_context(self, graph, embedding):
         members, groups = graph.action_members
         involved = embedding.new_zeros((len(graph.action_features) * 4, embedding.shape[1]))
         involved.index_add_(0, groups, embedding[members])
         counts = torch.bincount(groups, minlength=len(involved)).clamp_min(1)
         involved = (involved / counts[:, None]).reshape(len(graph.action_features), 4 * embedding.shape[1])
-        return self.scorer(torch.cat((involved, graph.action_features), dim=1)).squeeze(-1)
+        return torch.cat((involved, graph.action_features), dim=1)
+
+    def score(self, graph, embedding):
+        return self.scorer(self.action_context(graph,embedding)).squeeze(-1)
+
+    def predictions(self, graph):
+        if self.feasibility is None:
+            raise ValueError('this checkpoint has no feasibility head')
+        context = self.action_context(graph,self.encode(graph))
+        return self.scorer(context).squeeze(-1), self.feasibility(context).squeeze(-1)
 
     def forward(self, graph):
         return self.score(graph, self.encode(graph))
@@ -261,13 +273,16 @@ class ActionMLP(nn.Module):
 MODEL_VARIANTS = ('full_gnn', 'no_edge_gnn', 'action_mlp')
 
 
-def make_ranker(variant='full_gnn', *, normalization=FeatureConfig(), gat_layers=2):
+def make_ranker(variant='full_gnn', *, normalization=FeatureConfig(), gat_layers=2, with_feasibility=False):
     if variant != 'full_gnn' and gat_layers != 2:
         raise ValueError('depth experiments only support full_gnn')
     if variant == 'action_mlp':
+        if with_feasibility:
+            raise ValueError('joint feasibility training uses full_gnn')
         return ActionMLP(normalization=normalization)
     if variant in ('full_gnn', 'no_edge_gnn'):
-        return BottleneckGAT(use_edge_features=variant == 'full_gnn',normalization=normalization,gat_layers=gat_layers)
+        return BottleneckGAT(use_edge_features=variant == 'full_gnn',normalization=normalization,
+                             gat_layers=gat_layers,with_feasibility=with_feasibility)
     raise ValueError(f'unknown ranking model: {variant}')
 
 
@@ -933,7 +948,7 @@ def local_graph(workspace, state, actions):
         torch.from_numpy(feedback), norm)
 
 
-def ranking_pairs(values, rng, limit=256):
+def ranking_pairs(values, rng, limit=256, *, feasible_only=False):
     """Only FEASIBLE values have numeric order; failure states have no Cmax.
 
     State inputs also carry structural INFEASIBLE and NUMERIC_FAILURE status.
@@ -949,6 +964,7 @@ def ranking_pairs(values, rng, limit=256):
     values = scalars
     possible = [(i, j) for i in range(len(values)) for j in range(i + 1, len(values))
                 if not (math.isnan(values[i]) or math.isnan(values[j]))
+                and (not feasible_only or (math.isfinite(values[i]) and math.isfinite(values[j])))
                 and (math.isfinite(values[i]) or math.isfinite(values[j]))
                 and not (math.isfinite(values[i]) and math.isfinite(values[j])
                          and abs(values[i] - values[j]) <= 1.e-7)]
@@ -1013,6 +1029,109 @@ def train_ranker(examples, *, seed=20261126, epochs=24, learning_rate=3.e-4,
                        feature_names=NODE_FEATURES, robot_feature_names=ROBOT_FEATURES,
                        edge_relations=EDGE_RELATIONS, normalization=asdict(normalization),
                        action_feature_names=ACTION_FEATURES)
+
+
+
+def joint_supervision_loss(model, graph, pairs, labels, positive_weight=1.):
+    """Numeric failures are masked; Cmax ranks only two feasible actions."""
+    scores,logits=model.predictions(graph)
+    labels=labels.to(dtype=logits.dtype)
+    if labels.shape!=logits.shape or not torch.isin(labels,labels.new_tensor([-1.,0.,1.])).all():
+        raise ValueError('feasibility labels must be aligned -1/0/1 action labels')
+    if len(pairs) and not (labels[pairs]==1).all():
+        raise ValueError('Cmax ranking pairs must contain two FEASIBLE candidates')
+    mask=labels>=0
+    feasibility=(F.binary_cross_entropy_with_logits(logits[mask],labels[mask],
+        pos_weight=logits.new_tensor(positive_weight)) if mask.any() else logits.sum()*0.)
+    ranking=(F.softplus(scores[pairs[:,1]]-scores[pairs[:,0]]).mean()
+             if len(pairs) else scores.sum()*0.)
+    total=feasibility+ranking
+    if not torch.isfinite(scores).all() or not torch.isfinite(logits).all() or not torch.isfinite(total):
+        raise FloatingPointError('non-finite joint TRAIN prediction/loss')
+    return total,feasibility,ranking,scores,logits
+
+
+def train_feasibility_ranker(examples, *, layout_ids, seed=20261126, epochs=24,
+                             learning_rate=3.e-4, progress=print, epoch_callback=None):
+    """The existing two-layer GAT, with one extra linear action-feasibility head."""
+    if epochs<1 or not examples:
+        raise ValueError('positive epochs and nonempty HGA-K2 supervision are required')
+    layouts=sorted(layout_ids)
+    if len(layouts)!=len(set(layouts)) or not {example[0] for example in examples}<=set(layouts):
+        raise ValueError('invalid complete TRAIN layout cohort')
+    holdout=set(layouts[::5])
+    training=[e for e in examples if e[0] not in holdout]
+    held=[e for e in examples if e[0] in holdout]
+    if not training or not held:
+        raise ValueError('training and internal holdout must both contain usable action labels')
+    normalization=examples[0][1].normalization
+    if any(graph.normalization!=normalization for _,graph,_,_ in examples):
+        raise ValueError('all graphs must share the saved TRAIN normalization')
+    positive=sum(int((labels==1).sum()) for _,_,_,labels in training)
+    negative=sum(int((labels==0).sum()) for _,_,_,labels in training)
+    weight=negative/positive if positive and negative else 1.
+    torch.manual_seed(seed);rng=random.Random(seed)
+    model=make_ranker('full_gnn',normalization=normalization,gat_layers=2,with_feasibility=True)
+    optimizer=torch.optim.Adam(model.parameters(),lr=learning_rate)
+    best_loss,best_state,best_epoch=math.inf,None,0
+    history=[]
+    def accumulate(records,scores,logits,pairs,labels):
+        mask=labels>=0
+        predicted=logits>=0;actual=labels==1
+        records['tp']+=int((predicted & actual & mask).sum())
+        records['fp']+=int((predicted & ~actual & mask).sum())
+        records['tn']+=int((~predicted & ~actual & mask).sum())
+        records['fn']+=int((~predicted & actual & mask).sum())
+        records['pairs']+=len(pairs)
+        records['correct']+=int((scores[pairs[:,0]]>scores[pairs[:,1]]).sum()) if len(pairs) else 0
+    for epoch in range(1,epochs+1):
+        model.train();rng.shuffle(training)
+        totals=[];feasibility_losses=[];ranking_losses=[];gradient_norms=[]
+        for _,graph,pairs,labels in training:
+            loss,feasibility,ranking,_,_=joint_supervision_loss(model,graph,pairs,labels,weight)
+            optimizer.zero_grad();loss.backward()
+            gradient_norms.append(float(nn.utils.clip_grad_norm_(model.parameters(),5.,error_if_nonfinite=True)))
+            optimizer.step()
+            totals.append(float(loss.detach()));feasibility_losses.append(float(feasibility.detach()))
+            ranking_losses.append(float(ranking.detach()))
+        model.eval()
+        held_total=[];held_feasibility=[];held_ranking=[]
+        statistics=dict(tp=0,fp=0,tn=0,fn=0,pairs=0,correct=0)
+        with torch.no_grad():
+            for _,graph,pairs,labels in held:
+                loss,feasibility,ranking,scores,logits=joint_supervision_loss(model,graph,pairs,labels,weight)
+                held_total.append(float(loss));held_feasibility.append(float(feasibility));held_ranking.append(float(ranking))
+                accumulate(statistics,scores,logits,pairs,labels)
+        count=sum(statistics[k] for k in ('tp','fp','tn','fn'))
+        if not count:
+            raise ValueError('internal holdout has no nonnumeric feasibility labels')
+        criterion=float(np.mean(held_total))
+        if criterion<best_loss:
+            best_loss,best_epoch,best_state=criterion,epoch,copy.deepcopy(model.state_dict())
+        precision=statistics['tp']/max(1,statistics['tp']+statistics['fp'])
+        recall=statistics['tp']/max(1,statistics['tp']+statistics['fn'])
+        record=dict(epoch=epoch,train_loss=float(np.mean(totals)),
+            train_feasibility_loss=float(np.mean(feasibility_losses)),train_rank_loss=float(np.mean(ranking_losses)),
+            held_train_loss=criterion,held_feasibility_loss=float(np.mean(held_feasibility)),
+            held_rank_loss=float(np.mean(held_ranking)),
+            held_feasibility_accuracy=(statistics['tp']+statistics['tn'])/count,
+            held_precision=precision,held_recall=recall,held_f1=2*precision*recall/max(1.e-12,precision+recall),
+            held_pair_accuracy=statistics['correct']/statistics['pairs'] if statistics['pairs'] else None,
+            held_label_count=count,held_pair_count=statistics['pairs'],
+            max_gradient_norm=max(gradient_norms))
+        history.append(record)
+        if epoch_callback is not None:epoch_callback(record)
+        if progress is not None:progress('BR_K2_EPOCH',record)
+    model.load_state_dict(best_state);model.eval();model.trained=True
+    return model,dict(variant='full_gnn',gat_layers=2,with_feasibility=True,
+        selected_epoch=best_epoch,history=history,epochs=epochs,seed=seed,learning_rate=learning_rate,
+        parameters=sum(p.numel() for p in model.parameters()),positive_weight=weight,
+        training_positive_labels=positive,training_negative_labels=negative,
+        train_layouts=sorted(set(layouts)-holdout),held_train_layouts=sorted(holdout),
+        labelled_train_layouts=sorted({e[0] for e in training}),labelled_held_train_layouts=sorted({e[0] for e in held}),
+        feature_names=NODE_FEATURES,robot_feature_names=ROBOT_FEATURES,edge_relations=EDGE_RELATIONS,
+        normalization=asdict(normalization),action_feature_names=ACTION_FEATURES)
+
 
 
 def run_gnn_vns_br(taskset, model, *, seed, settings=BRConfig(), config=ScientificConfig(), progress=None, diagnose=False):

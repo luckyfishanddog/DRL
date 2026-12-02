@@ -1,5 +1,218 @@
 from __future__ import annotations
 
+import pytest
+
+
+@pytest.fixture(scope="module")
+def k2_training_modules():
+    import importlib.util
+    from pathlib import Path
+    import torch
+    torch.set_num_threads(1)
+    path=Path(__file__).resolve().parents[1]/"scripts/run_hga_k2_0p5m_train.py"
+    spec=importlib.util.spec_from_file_location("k2_training_pipeline_test",path)
+    pipeline=importlib.util.module_from_spec(spec);spec.loader.exec_module(pipeline)
+    training,search=pipeline.learning_modules()
+    return pipeline,training,search
+
+
+def _k2_small_graph(search):
+    import torch
+    nodes=torch.zeros((5,12));nodes[0,0]=1.;nodes[1:,1]=1.
+    for r in range(4):nodes[r+1,r+2]=1.
+    edges=[(i,i) for i in range(5)]+[(0,r) for r in range(1,5)]+[(r,0) for r in range(1,5)]
+    groups=torch.tensor([[0,1,1,2],[0,2,1,2],[0,3,2,3]],dtype=torch.long)
+    return search.LocalGraph(nodes,torch.tensor(edges,dtype=torch.long).T,
+        torch.tensor([0]*5+[1]*8),torch.tensor([[0.,0.,0.,0.]]*5+[[1.,1.,.1,.2]]*8),
+        groups,torch.zeros((3,16)),torch.stack((groups.flatten(),torch.arange(12))),
+        ("a",),("p",),(0,),torch.ones(4,dtype=torch.bool),search.FeatureConfig())
+
+
+def _k2_tiny_teacher(pipeline):
+    from mrta_reference.model import ParentWeld
+    parents=(ParentWeld("a",(1.,10.),(2.,10.)),ParentWeld("b",(18.,10.),(19.,10.)),
+             ParentWeld("c",(1.,2.),(2.,2.)),ParentWeld("d",(18.,2.),(19.,2.)))
+    taskset=pipeline.base.generate_taskset(parents,pipeline.CONFIG)
+    routes={r:[taskset.tasks[r].task_id] for r in range(4)}
+    solution=pipeline.experiment.canonicalize(taskset.parents,taskset.patterns,routes,pipeline.CONFIG,scope=pipeline.SCOPE)
+    directions=((0,),(0,),(0,),(0,))
+    item=dict(name="tiny",geometry_seed=1,atoms=len(taskset.tasks),taskset=taskset)
+    return item,solution,directions
+
+
+def test_k2_training_actual_3000_train_and_old_250_join(k2_training_modules):
+    pipeline,_,_=k2_training_modules
+    items=pipeline.load_inputs()
+    assert len(items)==len({item["name"] for item in items})==3000
+    audit=pipeline.old_route_audit(items)
+    assert audit["selected"]==audit["matched"]==len(audit["missing_route_ids"])==250
+    assert audit["missing_route_recomputation_authorized"] is True
+    assert pipeline.TRAIN.stat().st_size<100000000
+
+
+def test_k2_training_teacher_serializes_original_k2_without_extra_schedule(monkeypatch,k2_training_modules):
+    from types import SimpleNamespace
+    pipeline,_,_=k2_training_modules
+    item,solution,directions=_k2_tiny_teacher(pipeline);calls=[]
+    result=SimpleNamespace(solution=solution,directions=directions,schedule=SimpleNamespace(feasible=True,cmax=123.),
+        iterations=200000,termination_reason="ITERATION_LIMIT",certifier_calls=0,
+        actual_runtime=10.,initialization_time=2.,search_time=8.,reference_calls=200060,
+        accounting=dict(tcp_gi_candidate_evaluations=0,vnd_native_candidate_evaluations=2,vnd_unique_calls=2),
+        tcp_diagnostics=dict(terminal_failure=None,initialization_feasible=False,
+            initialization=dict(native_evaluations=60,initial_tcp_conflict=30,dispatch_deadlock=30,feasible=0,numeric_failure=0),
+            search=dict(native_evaluations=200000,initial_tcp_conflict=100000,dispatch_deadlock=99999,feasible=1,numeric_failure=0)))
+    def execute(parents,config,settings,**kwargs):
+        assert settings is pipeline.SETTINGS and settings.vnd_tcp_candidate_cap==2
+        assert settings.max_iterations==200000 and (settings.mu,settings.lambda_size,settings.alpha)==(20,10,20)
+        calls.append(kwargs);return result
+    monkeypatch.setattr(pipeline.base,"run_adapted_hga",execute)
+    monkeypatch.setattr(pipeline.base,"peak_working_set_mb",lambda:500.)
+    row=pipeline.teacher_job(item,{})
+    assert pipeline.valid_teacher(row,item) and row["route_available"]==1
+    assert len(calls)==1 and calls[0]["init_mode"]=="original" and not calls[0]["initialization_only"]
+    assert calls[0]["certify"] is False and calls[0]["checkpoints"]==()
+    restored,bits=pipeline.experiment.restore_solution(item["taskset"],row)
+    assert bits==directions and restored.routes==solution.routes
+
+
+def test_k2_training_complete_teacher_resume_does_not_run_again(monkeypatch,k2_training_modules):
+    pipeline,_,_=k2_training_modules
+    item,_,_=_k2_tiny_teacher(pipeline)
+    monkeypatch.setattr(pipeline,"read_teachers",lambda items:{item["name"]:{"worker_peak_rss_mb":"500"}})
+    monkeypatch.setattr(pipeline,"write_summary",lambda *args,**kwargs:None)
+    monkeypatch.setattr(pipeline.base,"resource_info",lambda workers:dict(cpu_workers=1,memory_budget_mb=2048.))
+    class Pool:
+        def __init__(self,**kwargs):pass
+        def submit(self,*args,**kwargs):pytest.fail("completed teacher was recomputed")
+        def shutdown(self,**kwargs):pass
+    monkeypatch.setattr(pipeline,"ProcessPoolExecutor",Pool)
+    assert pipeline.teachers_stage([item],1)
+
+
+def test_k2_training_feasible_only_pairs_keep_legacy_behavior(k2_training_modules):
+    import math,random
+    _,_,search=k2_training_modules
+    values=[10.,math.inf,12.,math.nan,math.inf]
+    pairs=search.ranking_pairs(values,random.Random(1),feasible_only=True)
+    assert pairs.tolist()==[[0,2]]
+    assert len(search.ranking_pairs(values,random.Random(1)))>len(pairs)
+
+
+def test_k2_training_dimensions_and_legacy_checkpoint_load(k2_training_modules):
+    from pathlib import Path
+    pipeline,training,search=k2_training_modules
+    assert (len(search.NODE_FEATURES),len(search.ROBOT_FEATURES),len(search.EDGE_FEATURES),
+            len(search.ACTION_FEATURES),len(search.EDGE_RELATIONS))==(12,12,4,16,7)
+    old=search.make_ranker();new=search.make_ranker(with_feasibility=True)
+    assert set(new.state_dict())-set(old.state_dict())=={"feasibility.weight","feasibility.bias"}
+    assert sum(p.numel() for p in new.parameters())-sum(p.numel() for p in old.parameters())==273
+    restored,_=training.load_model("scale1000",path=pipeline.ROOT/"models/gnn_vns_br_atomic_16d_scale3000.pt")
+    assert restored.feasibility is None and restored.gat_layers==2
+
+
+def test_k2_training_numeric_mask_and_no_deadlock_quality_ranking(k2_training_modules):
+    import torch
+    _,_,search=k2_training_modules
+    graph=_k2_small_graph(search);model=search.make_ranker(with_feasibility=True)
+    labels=torch.tensor([1.,0.,-1.]);pairs=torch.empty((0,2),dtype=torch.long)
+    loss,feasibility,rank,scores,logits=search.joint_supervision_loss(model,graph,pairs,labels,2.)
+    expected=torch.nn.functional.binary_cross_entropy_with_logits(logits[:2],labels[:2],pos_weight=torch.tensor(2.))
+    assert torch.allclose(feasibility,expected) and rank.item()==0
+    logits.retain_grad();loss.backward()
+    assert logits.grad[2]==0
+    with pytest.raises(ValueError,match="two FEASIBLE"):
+        search.joint_supervision_loss(model,graph,torch.tensor([[0,1]]),labels)
+
+
+def test_k2_training_joint_training_split_checkpoint_and_reload(monkeypatch,tmp_path,k2_training_modules):
+    from dataclasses import asdict
+    import torch
+    pipeline,training,search=k2_training_modules
+    graph=_k2_small_graph(search)
+    names=[f"layout_{i:04d}" for i in range(3000)]
+    examples=[(name,graph,torch.tensor([[0,2]]),torch.tensor([1.,0.,1.])) for name in names[:10]]
+    model,record=search.train_feasibility_ranker(examples,layout_ids=names,epochs=2,progress=None)
+    assert len(record["train_layouts"])==2400 and len(record["held_train_layouts"])==600
+    assert not set(record["train_layouts"]) & set(record["held_train_layouts"])
+    assert record["epochs"]==2 and len(record["history"])==2 and record["parameters"]>0
+    checkpoint=dict(training=dict(epochs=2),learning={"full_gnn":record},
+        models={"full_gnn":model.state_dict()},gat_layers=2,with_feasibility=True,
+        normalization=asdict(graph.normalization),settings=asdict(search.BRConfig()),
+        node_features=search.NODE_FEATURES,robot_features=search.ROBOT_FEATURES,
+        edge_features=search.EDGE_FEATURES,edge_relations=search.EDGE_RELATIONS,
+        action_features=search.ACTION_FEATURES)
+    monkeypatch.setattr(training,"ROOT",tmp_path)
+    path=tmp_path/"joint.pt"
+    training._save_training_checkpoint(path,checkpoint,model.state_dict(),examples[0][:3])
+    restored,_=training.load_model("scale1000",path=path)
+    with torch.no_grad():scores,logits=restored.predictions(graph)
+    assert torch.isfinite(scores).all() and torch.isfinite(logits).all()
+    assert path.stat().st_size<100000000
+
+
+def test_k2_training_pt_data_roundtrip_and_resume_metadata(tmp_path,k2_training_modules):
+    from dataclasses import asdict
+    import torch
+    pipeline,training,search=k2_training_modules
+    graph=_k2_small_graph(search);item,_,_=_k2_tiny_teacher(pipeline)
+    examples=[("tiny",graph,torch.tensor([[0,2]]),torch.tensor([1.,0.,1.]),
+               dict(status=["FEASIBLE","DEADLOCK","FEASIBLE"],native_cmax_s=[10.,None,12.]))]
+    record=dict(layout_id="tiny",geometry_seed=1,atomic_task_count=4,
+                examples=training.pack_k2_examples(examples),stats={})
+    stored=pipeline.stored_record(record)
+    data=dict(teacher="HGA-K2",layout_ids=["tiny"],records=[stored],normalization=asdict(graph.normalization),
+        teacher_parameters=asdict(pipeline.SETTINGS),candidate_settings=asdict(search.BRConfig()),
+        training_seed=pipeline.TRAINING_SEED)
+    path=tmp_path/"labels_001.pt";torch.save(data,path)
+    loaded=pipeline.read_label_batch(path,[item],asdict(graph.normalization))
+    assert loaded["records"][0]["examples"][0]["outcomes"]["native_cmax_s"][1] is None
+    assert loaded["records"][0]["examples"][0]["graph"]["nodes"].shape[1]==12
+    assert pipeline.read_label_batch(path,[item],asdict(graph.normalization)) is not None
+
+
+def test_k2_training_csv_shards_and_torn_tail(monkeypatch,tmp_path,k2_training_modules):
+    pipeline,_,_=k2_training_modules
+    monkeypatch.setattr(pipeline.experiment,"LIMIT",500)
+    for i in range(3):
+        pipeline.experiment.append_row("teachers",dict(name=str(i),payload="a"*190),
+            directory=tmp_path,fieldnames=("name","payload"),allow_shards=True)
+    paths=pipeline.experiment.result_paths("teachers",tmp_path)
+    assert len(paths)==2 and all(path.stat().st_size<500 for path in paths)
+    with paths[-1].open("ab") as f:f.write(b"broken")
+    pipeline.experiment.append_row("teachers",dict(name="3",payload="a"),
+        directory=tmp_path,fieldnames=("name","payload"),allow_shards=True)
+    rows=[row for path in paths for row in pipeline.read_csv(path)]
+    assert [row["name"] for row in rows]==["0","1","2","3"]
+
+
+def test_k2_training_actual_native_labels_reuse_workspace_cache(monkeypatch,k2_training_modules):
+    import json
+    from dataclasses import asdict
+    pipeline,training,search=k2_training_modules
+    item,solution,directions=_k2_tiny_teacher(pipeline)
+    payload=pipeline.experiment.solution_record(solution,directions,pipeline.CONFIG)
+    workspace=search.FixedWorkspace(item["taskset"],pipeline.CONFIG)
+    teacher_state=workspace.restore(payload)
+    assert teacher_state.feasible
+    row=dict(teacher="HGA-K2",init_mode="original",seed=20261129,
+        parameters=json.dumps(asdict(pipeline.SETTINGS)),solution=json.dumps(payload),
+        final_feasible=1,native_cmax_s=teacher_state.value)
+    monkeypatch.setattr(training,"FixedWorkspace",lambda *args,**kwargs:workspace)
+    monkeypatch.setattr(workspace,"initialize",lambda *args,**kwargs:pytest.fail("greedy was used as a teacher source"))
+    examples,stats=training.build_k2_supervision("tiny",item["taskset"],row,states_per_teacher=2)
+    assert examples and stats["states"]<=2
+    assert workspace.evaluations==len(workspace._evaluated)
+    assert stats["native_evaluations"]==workspace.evaluations
+    for _,graph,pairs,labels,truth in examples:
+        assert graph.nodes.shape[1]==12 and graph.edge_attr.shape[1]==4 and graph.action_features.shape[1]==16
+        assert (labels[pairs]==1).all()
+        assert all(value is None for status,value in zip(truth["status"],truth["native_cmax_s"]) if status!="FEASIBLE")
+        for index,(src,dst) in enumerate(graph.edges.T.tolist()):
+            if int(graph.relations[index])==1 and src<len(item["taskset"].tasks):
+                assert graph.edge_attr[index,0]==float(workspace.numeric.eligible[workspace.atom_nodes[src],dst-len(item["taskset"].tasks)])
+
+
+
 from mrta_baselines.common import (
     BaselineBestEvent,
     BaselineStatus,
@@ -9,6 +222,94 @@ from mrta_baselines.common import (
 from mrta_reference.model import ParentWeld, Route, ScientificConfig, SplitKind, SplitPattern
 from mrta_reference.scope import FORMAL_SCOPE_V1_1
 from mrta_reference.solution import canonicalize
+
+
+
+def test_k2_training_failed_teacher_missing_route_is_explicit_and_not_a_greedy_source(monkeypatch,k2_training_modules):
+    from types import SimpleNamespace
+    from dataclasses import asdict
+    import json
+    pipeline,training,_=k2_training_modules
+    item,_,_=_k2_tiny_teacher(pipeline)
+    result=SimpleNamespace(solution=None,directions=None,schedule=None,
+        iterations=200000,termination_reason="ITERATION_LIMIT",certifier_calls=0,
+        actual_runtime=10.,initialization_time=2.,search_time=8.,reference_calls=200060,
+        accounting=dict(tcp_gi_candidate_evaluations=0,vnd_native_candidate_evaluations=2,vnd_unique_calls=2),
+        tcp_diagnostics=dict(terminal_failure=dict(reason="dispatch_deadlock"),initialization_feasible=False,
+            initialization=dict(native_evaluations=60),search=dict(native_evaluations=200000)))
+    monkeypatch.setattr(pipeline.base,"run_adapted_hga",lambda *args,**kwargs:result)
+    monkeypatch.setattr(pipeline.base,"peak_working_set_mb",lambda:500.)
+    row=pipeline.teacher_job(item,{})
+    assert pipeline.valid_teacher(row,item)
+    assert row["status"]=="DEADLOCK" and row["native_cmax_s"]=="" and row["route_available"]==0
+    monkeypatch.setattr(training,"FixedWorkspace",lambda *args,**kwargs:pytest.fail("missing route invented a teacher"))
+    examples,stats=training.build_k2_supervision("tiny",item["taskset"],row)
+    assert not examples and stats["route_missing"] is True
+
+
+def test_k2_training_structural_invalid_is_masked_before_tcp_negative_label(monkeypatch,k2_training_modules):
+    from types import SimpleNamespace
+    from dataclasses import asdict
+    import json,numpy as np
+    from mrta_reference.model import ScheduleStatus
+    pipeline,training,search=k2_training_modules
+    item,_,_=_k2_tiny_teacher(pipeline)
+    current=SimpleNamespace(routes=[np.array([0])]+[np.empty(0,dtype=np.int64) for _ in range(3)],
+        bits=[np.array([0])]+[np.empty(0,dtype=np.int64) for _ in range(3)],
+        feasible=True,value=10.,status=ScheduleStatus.FEASIBLE)
+    calls=[]
+    class Workspace:
+        evaluations=0
+        def restore(self,payload):self.evaluations=1;return current
+        def validate(self,routes,bits):
+            if routes==["bad"]:raise ValueError("ineligible")
+        def evaluate(self,routes,bits):
+            calls.append(routes);self.evaluations+=1
+            return SimpleNamespace(feasible=False,value=float("inf"),status=ScheduleStatus.INFEASIBLE)
+    workspace=Workspace()
+    bad=SimpleNamespace(routes=["bad"],bits=[])
+    good=SimpleNamespace(routes=["good"],bits=[])
+    graph=_k2_small_graph(search)
+    graph.action_features=graph.action_features[:1];graph.action_nodes=graph.action_nodes[:1]
+    graph.action_members=graph.action_members[:,:4]
+    monkeypatch.setattr(training,"FixedWorkspace",lambda *args,**kwargs:workspace)
+    monkeypatch.setattr(training,"candidate_actions",lambda *args:[bad,good])
+    monkeypatch.setattr(training,"local_graph",lambda *args:graph)
+    teacher=dict(teacher="HGA-K2",init_mode="original",seed=20261129,
+        parameters=json.dumps(asdict(pipeline.SETTINGS)),solution="{}",final_feasible=1,native_cmax_s=10.)
+    examples,stats=training.build_k2_supervision("tiny",item["taskset"],teacher,states_per_teacher=1)
+    assert calls==[["good"]] and stats["structural_actions_masked"]==1
+    assert stats["INFEASIBLE"]==1 and examples[0][3].tolist()==[0.]
+    assert examples[0][4]["native_cmax_s"]==[None]
+
+
+
+def test_k2_training_controller_checkpoint_is_consumable_by_existing_run_one(monkeypatch,tmp_path,k2_training_modules):
+    from dataclasses import asdict
+    import torch
+    pipeline,training,search=k2_training_modules
+    graph=_k2_small_graph(search);names=[f"layout_{i:04d}" for i in range(3000)]
+    examples=[(name,graph,torch.tensor([[0,2]]),torch.tensor([1.,0.,1.])) for name in names[:10]]
+    records=[dict(layout_id=name,examples=[1],stats=dict(states=1,pairs=1,FEASIBLE=2,DEADLOCK=1)) for name in names[:10]]
+    items=[dict(name=name) for name in names]
+    monkeypatch.setattr(pipeline,"label_data",lambda cohort:(examples,records,asdict(graph.normalization)))
+    monkeypatch.setattr(pipeline,"MODEL",tmp_path/"joint.pt")
+    monkeypatch.setattr(pipeline,"RESULTS",tmp_path)
+    monkeypatch.setattr(training,"ROOT",tmp_path)
+    checkpoint=pipeline.train_stage(items,1)
+    assert checkpoint["training"]["total_offline_s"]==checkpoint["training"]["training_s"]
+    assert checkpoint["training"]["epochs"]==24
+    model,_=training.load_model("scale1000",path=pipeline.MODEL)
+    item,solution,bits=_k2_tiny_teacher(pipeline)
+    workspace=search.FixedWorkspace(item["taskset"],pipeline.CONFIG)
+    state=workspace.restore(pipeline.experiment.solution_record(solution,bits,pipeline.CONFIG))
+    calls=workspace.evaluations
+    monkeypatch.setattr(training,"run_gnn_vns_br",lambda *args,**kwargs:(workspace,state,dict(rounds=0,termination_reason="TEST")))
+    row=training.run_one("train","tiny",item["taskset"],20261129,model=model,
+                         checkpoint=checkpoint,dataset="scale1000",source="test")
+    assert row["status"]=="FEASIBLE" and workspace.evaluations==calls
+    monkeypatch.setattr(pipeline,"label_data",lambda *args:pytest.fail("completed model was retrained"))
+    assert pipeline.train_stage(items,1)["teacher"]=="HGA-K2"
 
 
 def _constraint_runner(monkeypatch):
