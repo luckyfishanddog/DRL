@@ -464,7 +464,7 @@ def test_k2_training_structural_invalid_is_masked_before_tcp_negative_label(monk
     item,_,_=_k2_tiny_teacher(pipeline)
     current=SimpleNamespace(routes=[np.array([0])]+[np.empty(0,dtype=np.int64) for _ in range(3)],
         bits=[np.array([0])]+[np.empty(0,dtype=np.int64) for _ in range(3)],
-        feasible=True,value=10.,status=ScheduleStatus.FEASIBLE)
+        feasible=True,value=10.,status=ScheduleStatus.FEASIBLE,native_code=0)
     calls=[]
     class Workspace:
         evaluations=0
@@ -473,7 +473,7 @@ def test_k2_training_structural_invalid_is_masked_before_tcp_negative_label(monk
             if routes==["bad"]:raise ValueError("ineligible")
         def evaluate(self,routes,bits):
             calls.append(routes);self.evaluations+=1
-            return SimpleNamespace(feasible=False,value=float("inf"),status=ScheduleStatus.INFEASIBLE)
+            return SimpleNamespace(feasible=False,value=float("inf"),status=ScheduleStatus.INFEASIBLE,native_code=1)
     workspace=Workspace()
     bad=SimpleNamespace(routes=["bad"],bits=[])
     good=SimpleNamespace(routes=["good"],bits=[])

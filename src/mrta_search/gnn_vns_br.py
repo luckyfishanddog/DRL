@@ -59,6 +59,9 @@ class BRConfig:
     initial_attempts: int = 6
     time_limit: float = 180.0
     temperature: float = 1.0
+    initialization_mode: str = 'first_feasible'
+    source_robots: int = 1
+    uncertainty_sampling: bool = True
 
     def __post_init__(self):
         if min(self.alpha, self.anchors, self.candidates, self.top_k,
@@ -68,6 +71,10 @@ class BRConfig:
             raise ValueError('invalid perturbation or time budget')
         if not 0 < self.temperature < math.inf:
             raise ValueError('temperature must be finite and positive')
+        if self.initialization_mode not in ('first_feasible', 'best_of_k'):
+            raise ValueError('unknown initialization mode')
+        if self.source_robots not in (1, 2):
+            raise ValueError('source_robots must be one or two')
 
 
 @dataclass
@@ -796,25 +803,31 @@ class FixedWorkspace:
                 break
         return None
 
-    def initialize_feasible(self, rng, deadline=None, *, max_evaluations=32):
-        """First feasible complete greedy start, with at most 16 repair calls."""
+    def initialize_feasible(self, rng, deadline=None, *, max_evaluations=32, mode='first_feasible'):
+        """Six bounded complete constructions, optionally retaining the best native Cmax."""
         if max_evaluations < 1:
             raise ValueError('initialization evaluation budget must be positive')
+        if mode not in ('first_feasible', 'best_of_k'):
+            raise ValueError('unknown initialization mode')
         max_evaluations = min(32, max_evaluations)
         started = time.perf_counter()
         deadline = min(deadline if deadline is not None else started + 5., started + 5.)
         base_calls = self.evaluations
-        stats = dict(method='COMPLETE_GREEDY_FIRST_FEASIBLE', status='DEADLOCK', failure_reason='',
+        stats = dict(method=('COMPLETE_GREEDY_FIRST_FEASIBLE' if mode == 'first_feasible'
+                             else 'COMPLETE_GREEDY_BEST_OF_K'), mode=mode, status='DEADLOCK', failure_reason='',
                      attempted_sources=[], construction_attempts=0, construction_s=0.,
                      construction_evaluations=0, covered_atoms=0, completed_posts=0,
                      native_evaluations=0, max_evaluations=max_evaluations,
                      initial_conflict_evaluations=0, deadlock_evaluations=0,
                      numeric_failure_evaluations=0, structural_invalid_evaluations=0,
-                     repair_roots=0, repair_evaluations=0, repair_operation='', repair_depth=0)
+                     repair_roots=0, repair_evaluations=0, repair_operation='', repair_depth=0,
+                     distinct_candidates=0, feasible_candidates=0, first_feasible_cmax_s=None,
+                     first_feasible_native_cmax_s=None,
+                     initial_native_cmax_s=None)
         self.initialization = stats
         self.initial_candidates = []
         self._initial_repair_roots = []
-        failures, seeds = [], set()
+        failures, seeds, identities, feasible = [], set(), set(), []
         best_failure, best_source, last_error = None, '', ''
         sources = ('restricted_first', 'load_travel', 'spatial', 'randomized_insertion',
                    'randomized_insertion', 'randomized_insertion')
@@ -836,9 +849,10 @@ class FixedWorkspace:
             self.validate(state.routes, state.bits)
             stats.update(status='FEASIBLE', failure_reason='', source=source,
                          covered_atoms=len(self.numeric.atomic_nodes),
+                         initial_native_cmax_s=state.value,
                          native_evaluations=self.evaluations-base_calls,
                          runtime_s=time.perf_counter()-started)
-            self.initial_candidates = [state]
+            self.initial_candidates = sorted((item[0] for item in feasible), key=lambda item: item.value) or [state]
             return state
 
         for attempt, source in enumerate(sources):
@@ -869,14 +883,24 @@ class FixedWorkspace:
                 stats['construction_s'] += time.perf_counter()-tick
             if time.perf_counter() >= deadline:
                 break
+            identity = route_identity(routes, bits)
+            if identity in identities:
+                continue
+            identities.add(identity)
+            stats['distinct_candidates'] = len(identities)
             previous = self.evaluations
             state = self.evaluate(routes, bits)
             fresh = self.evaluations-previous
             stats['construction_evaluations'] += fresh
             if accepted(state):
-                if time.perf_counter() < deadline:
+                feasible.append((state, label))
+                stats['feasible_candidates'] = len(feasible)
+                if stats['first_feasible_cmax_s'] is None:
+                    stats['first_feasible_cmax_s'] = state.value
+                    stats['first_feasible_native_cmax_s'] = state.value
+                if mode == 'first_feasible':
                     return success(state, label)
-                break
+                continue
             remember(state, label)
             if state.native_code == 1:
                 stats['initial_conflict_evaluations'] += fresh
@@ -898,6 +922,9 @@ class FixedWorkspace:
             # the remaining root can use the unspent shared repair budget.
             failures = ([initial[0], blocked[0]] if initial and blocked else (blocked or initial)[:2])
 
+        if feasible:
+            return success(*min(feasible, key=lambda item: item[0].value))
+
         self._initial_repair_roots = [state for state, _ in failures]
         for index, (state, source) in enumerate(failures):
             remaining = min(max_evaluations-(self.evaluations-base_calls), 16-stats['repair_evaluations'])
@@ -905,7 +932,11 @@ class FixedWorkspace:
                 break
             allowance = max(1, remaining // (len(failures)-index))
             repaired = self._repair_deadlocked_initial_state(state, deadline, max_evaluations=allowance)
-            if repaired is not None and accepted(repaired) and time.perf_counter() < deadline:
+            if repaired is not None and accepted(repaired):
+                feasible.append((repaired, source))
+                stats['feasible_candidates'] = 1
+                stats['first_feasible_cmax_s'] = repaired.value
+                stats['first_feasible_native_cmax_s'] = repaired.value
                 return success(repaired, source)
             remember(self._initial_repair_witness, source)
 
@@ -1171,13 +1202,45 @@ class FixedWorkspace:
 
 
 def candidate_actions(workspace, state, settings, rng):
+    """Share each M1--M6 budget between the actual two latest finishing robots.
+
+    Each source receives half the bounded proposal/array-construction budget.
+    Interleaving their per-neighborhood streams also keeps a score tie from
+    consistently hiding the second source behind the first source's anchors.
+    """
+    if settings.source_robots == 1:
+        return _source_candidate_actions(workspace, state, settings, rng, state.bottleneck)
+    if not state.feasible:
+        return []
+    sources = sorted(range(4), key=lambda r: (-float(state.completion[r]), r))[:2]
+    streams = []
+    for ordinal, source in enumerate(sources):
+        budget = settings.candidates // 2 + int(ordinal < settings.candidates % 2)
+        streams.append(_source_candidate_actions(workspace, state,
+            replace(settings, candidates=max(1, budget)), rng, source) if budget else [])
+    output = []
+    for move in range(1, 7):
+        groups = [[action for action in stream if action.move == move] for stream in streams]
+        seen = set()
+        for index in range(max(map(len, groups), default=0)):
+            for group in groups:
+                if index >= len(group):
+                    continue
+                action = group[index]
+                identity = route_identity(action.routes, action.bits)
+                if identity not in seen:
+                    seen.add(identity)
+                    output.append(action)
+    return output
+
+
+def _source_candidate_actions(workspace, state, settings, rng, heavy):
     """Bounded round-robin budgets across neighborhoods, robots and anchors.
 
     Directed travel orders each robot's local neighbors. A low route-cost
     proxy never removes a proposal before GNN scoring and native evaluation.
     """
     w = workspace.numeric
-    heavy = state.bottleneck
     route = state.routes[heavy]
     if not len(route):
         return []
@@ -1488,7 +1551,8 @@ def joint_supervision_loss(model, graph, pairs, labels, positive_weight=1.):
 
 
 def train_feasibility_ranker(examples, *, layout_ids, seed=20261126, epochs=24,
-                             learning_rate=3.e-4, progress=print, epoch_callback=None, gat_layers=2):
+                             learning_rate=3.e-4, progress=print, epoch_callback=None, gat_layers=2,
+                             initial_model=None):
     """The shared GAT and action-feasibility head, with selectable encoder depth."""
     if epochs<1 or not examples:
         raise ValueError('positive epochs and nonempty HGA-K2 supervision are required')
@@ -1507,7 +1571,15 @@ def train_feasibility_ranker(examples, *, layout_ids, seed=20261126, epochs=24,
     negative=sum(int((labels==0).sum()) for _,_,_,labels in training)
     weight=negative/positive if positive and negative else 1.
     torch.manual_seed(seed);rng=random.Random(seed)
-    model=make_ranker('full_gnn',normalization=normalization,gat_layers=gat_layers,with_feasibility=True)
+    if initial_model is not None:
+        if (not isinstance(initial_model, BottleneckGAT) or
+                initial_model.normalization != normalization or
+                initial_model.gat_layers != gat_layers or
+                initial_model.feasibility is None):
+            raise ValueError('incremental training requires the matching GAT and feasibility head')
+        model=initial_model
+    else:
+        model=make_ranker('full_gnn',normalization=normalization,gat_layers=gat_layers,with_feasibility=True)
     optimizer=torch.optim.Adam(model.parameters(),lr=learning_rate)
     best_loss,best_state,best_epoch=math.inf,None,0
     history=[]
@@ -1520,6 +1592,23 @@ def train_feasibility_ranker(examples, *, layout_ids, seed=20261126, epochs=24,
         records['fn']+=int((~predicted & actual & mask).sum())
         records['pairs']+=len(pairs)
         records['correct']+=int((scores[pairs[:,0]]>scores[pairs[:,1]]).sum()) if len(pairs) else 0
+    initial_metrics=None
+    if initial_model is not None:
+        model.eval()
+        initial_total=[];initial_feasibility=[];initial_ranking=[]
+        initial_statistics=dict(tp=0,fp=0,tn=0,fn=0,pairs=0,correct=0)
+        with torch.no_grad():
+            for _,graph,pairs,labels in held:
+                loss,feasibility,ranking,scores,logits=joint_supervision_loss(model,graph,pairs,labels,weight)
+                initial_total.append(float(loss));initial_feasibility.append(float(feasibility))
+                initial_ranking.append(float(ranking))
+                accumulate(initial_statistics,scores,logits,pairs,labels)
+        initial_metrics=dict(held_train_loss=float(np.mean(initial_total)),
+            held_feasibility_loss=float(np.mean(initial_feasibility)),
+            held_rank_loss=float(np.mean(initial_ranking)),
+            held_pair_accuracy=(initial_statistics['correct']/initial_statistics['pairs']
+                                if initial_statistics['pairs'] else None),
+            held_pair_count=initial_statistics['pairs'])
     for epoch in range(1,epochs+1):
         model.train();rng.shuffle(training)
         totals=[];feasibility_losses=[];ranking_losses=[];gradient_norms=[]
@@ -1561,6 +1650,7 @@ def train_feasibility_ranker(examples, *, layout_ids, seed=20261126, epochs=24,
     model.load_state_dict(best_state);model.eval();model.trained=True
     return model,dict(variant='full_gnn',gat_layers=gat_layers,with_feasibility=True,
         selected_epoch=best_epoch,history=history,epochs=epochs,seed=seed,learning_rate=learning_rate,
+        incremental=initial_model is not None,initial_held_metrics=initial_metrics,
         parameters=sum(p.numel() for p in model.parameters()),positive_weight=weight,
         training_positive_labels=positive,training_negative_labels=negative,
         train_layouts=sorted(set(layouts)-holdout),held_train_layouts=sorted(holdout),
@@ -1570,7 +1660,8 @@ def train_feasibility_ranker(examples, *, layout_ids, seed=20261126, epochs=24,
 
 
 
-def run_gnn_vns_br(taskset, model, *, seed, settings=BRConfig(), config=ScientificConfig(), progress=None, diagnose=False):
+def run_gnn_vns_br(taskset, model, *, seed, settings=BRConfig(), config=ScientificConfig(), progress=None,
+                   diagnose=False, state_callback=None):
     """Independent initialization, bottleneck VNS and bounded guided shaking.
 
     Returns the best native-feasible state with its cached native timeline.
@@ -1583,13 +1674,22 @@ def run_gnn_vns_br(taskset, model, *, seed, settings=BRConfig(), config=Scientif
     if diagnose:
         options['diagnose'] = True
     workspace = FixedWorkspace(taskset,config,**options)
-    current = workspace.initialize_feasible(rng, min(deadline, started + 5.))
+    initialization_options = (dict(mode=settings.initialization_mode)
+                              if settings.initialization_mode != 'first_feasible' else {})
+    current = workspace.initialize_feasible(rng, min(deadline, started + 5.), **initialization_options)
     if (current is None or current.status is not ScheduleStatus.FEASIBLE or
             current.native_code != 0 or not math.isfinite(current.value)):
         raise RuntimeError(f'FEASIBLE initialization failed: {workspace.initialization}')
     workspace.validate(current.routes, current.bits)
     best = current
     initial_value = current.value
+    def feasible(state):
+        return (state.status is ScheduleStatus.FEASIBLE and state.native_code == 0
+                and math.isfinite(state.value))
+    def visited(state, event):
+        if state_callback is not None and feasible(state):
+            state_callback(workspace, state, event)
+    visited(current, 'initial')
     rounds = accepted = shakes = encodings = 0
     generated_by_move = [0] * 6
     evaluated_by_move = [0] * 6
@@ -1602,6 +1702,9 @@ def run_gnn_vns_br(taskset, model, *, seed, settings=BRConfig(), config=Scientif
     while rounds < settings.max_rounds and time.perf_counter() < deadline:
         actions = candidate_actions(workspace, current, settings, rng)
         if not actions:
+            visited(current, 'stagnation')
+            break
+        if time.perf_counter() >= deadline:
             break
         for action in actions:
             generated_by_move[action.move - 1] += 1
@@ -1620,7 +1723,8 @@ def run_gnn_vns_br(taskset, model, *, seed, settings=BRConfig(), config=Scientif
         for move in range(1, 7):
             indices = [i for i, a in enumerate(actions) if a.move == move]
             selected = ranked_action_indices(scores, indices, settings.top_k, rng,
-                uncertainty=uncertainty, temperature=settings.temperature)
+                uncertainty=uncertainty if settings.uncertainty_sampling else None,
+                temperature=settings.temperature)
             for i in selected:
                 if time.perf_counter() >= deadline:
                     break
@@ -1628,8 +1732,8 @@ def run_gnn_vns_br(taskset, model, *, seed, settings=BRConfig(), config=Scientif
                 candidate = workspace.evaluate(action.routes, action.bits)
                 evaluated[i] = candidate
                 evaluated_by_move[move - 1] += 1
-                feasible_by_move[move - 1] += int(candidate.feasible)
-                if candidate.feasible and candidate.value < current.value - 1.e-7:
+                feasible_by_move[move - 1] += int(feasible(candidate))
+                if feasible(candidate) and candidate.value < current.value - 1.e-7:
                     if winner is None or candidate.value < winner.value:
                         winner = candidate
                         winner_move = move
@@ -1640,11 +1744,13 @@ def run_gnn_vns_br(taskset, model, *, seed, settings=BRConfig(), config=Scientif
             accepted_by_move[winner_move - 1] += 1
             if best is None or current.value < best.value:
                 best = current
+            visited(current, 'improvement')
         rounds += 1
         if progress is not None:
             progress(rounds, best.value if best else None, workspace.evaluations)
         if improved:
             continue
+        visited(current, 'stagnation')
         if shakes >= settings.perturbations:
             break
         shakes += 1
@@ -1655,14 +1761,15 @@ def run_gnn_vns_br(taskset, model, *, seed, settings=BRConfig(), config=Scientif
         for families in ((5, 6), (1, 2)):
             large = [i for i, a in enumerate(actions) if a.move in families]
             selected = ranked_action_indices(scores, large, settings.top_k, rng,
-                uncertainty=uncertainty, temperature=settings.temperature)
+                uncertainty=uncertainty if settings.uncertainty_sampling else None,
+                temperature=settings.temperature)
             for i in selected:
                 if time.perf_counter() >= deadline:
                     break
                 candidate = evaluated.get(i)
                 if candidate is None:
                     candidate = workspace.evaluate(actions[i].routes, actions[i].bits)
-                if candidate.feasible:
+                if feasible(candidate):
                     shaken = candidate; break
             if shaken is not None:
                 break
@@ -1671,6 +1778,7 @@ def run_gnn_vns_br(taskset, model, *, seed, settings=BRConfig(), config=Scientif
         current = shaken
         if best is None or current.value < best.value:
             best = current
+        visited(current, 'perturbation')
     result = best if best is not None else current
     workspace.validate(result.routes, result.bits)
     return workspace, result, dict(

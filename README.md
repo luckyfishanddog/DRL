@@ -1,5 +1,17 @@
 # 双滑轨四机器人焊缝分配与排序
 
+## 本地初始化、双机器人邻域与轨迹微调 Pilot
+
+在 DRL 下使用 `D:\pybullet_test\.venv\Scripts\python.exe -B -u -X utf8 scripts/run_gnn_vns_br.py pilot-all`。
+入口复用现有0.5m数据和HGA-K2教师，固定选择30个TRAIN及20个VALIDATION；`--pilot-check-only`只读打印选择。
+分阶段支持 `pilot-data`、`pilot-train`、`pilot-validate`、`pilot-summary`，按已保存layout/方案续跑。
+同一初始化入口保留First Feasible并支持Best-of-6，均最多5秒/32次原生评价。
+扩展配置为alpha12、anchors16、每邻域共享60候选、实际完工时间最高的两个源机器人、严格Top-5、最多5次扰动；每例总上限20秒。
+每个TRAIN最多保存5个不同的完整可行教师/初始化/实际搜索状态，训练与推理共用候选生成器。原GAT-2权重增量微调12轮、lr=1e-4，按完整layout划分24/6内部留出。
+结果仅写 `results/tcp_event_v1/gnn_local_pilot/{results.csv,summary.md,trajectory_supervision.pt}` 及 `models/tcp_event_v1/gnn_vns_br_trajectory_pilot.pt`，均小于100MB。
+Baseline直接复用历史GAT-2验证，原上限180秒且没有初始Cmax，不能冒充严格20秒同预算消融；新四方案统一20秒。实验完成数量和结论以本地Pilot汇总为准。
+不重跑3000个教师、75个旧标签分片或GAT深度实验，不使用TEST，不启动HPC。
+
 ## 当前阶段：HGA-K2 0.5m GAT深度与500例独立验证
 
 唯一教师为已完成的HGA-K2：3000例、75个持久化标签分片，5个无路线TRAIN保留。现有GAT-2直接复用，只新增GAT-1/3/4；hidden=64、heads=4、联合BCE+Pairwise、seed=20261126、24轮、2400/600按layout_id划分不变。
