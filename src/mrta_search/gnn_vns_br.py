@@ -1488,8 +1488,8 @@ def joint_supervision_loss(model, graph, pairs, labels, positive_weight=1.):
 
 
 def train_feasibility_ranker(examples, *, layout_ids, seed=20261126, epochs=24,
-                             learning_rate=3.e-4, progress=print, epoch_callback=None):
-    """The existing two-layer GAT, with one extra linear action-feasibility head."""
+                             learning_rate=3.e-4, progress=print, epoch_callback=None, gat_layers=2):
+    """The shared GAT and action-feasibility head, with selectable encoder depth."""
     if epochs<1 or not examples:
         raise ValueError('positive epochs and nonempty HGA-K2 supervision are required')
     layouts=sorted(layout_ids)
@@ -1507,7 +1507,7 @@ def train_feasibility_ranker(examples, *, layout_ids, seed=20261126, epochs=24,
     negative=sum(int((labels==0).sum()) for _,_,_,labels in training)
     weight=negative/positive if positive and negative else 1.
     torch.manual_seed(seed);rng=random.Random(seed)
-    model=make_ranker('full_gnn',normalization=normalization,gat_layers=2,with_feasibility=True)
+    model=make_ranker('full_gnn',normalization=normalization,gat_layers=gat_layers,with_feasibility=True)
     optimizer=torch.optim.Adam(model.parameters(),lr=learning_rate)
     best_loss,best_state,best_epoch=math.inf,None,0
     history=[]
@@ -1559,7 +1559,7 @@ def train_feasibility_ranker(examples, *, layout_ids, seed=20261126, epochs=24,
         if epoch_callback is not None:epoch_callback(record)
         if progress is not None:progress('BR_K2_EPOCH',record)
     model.load_state_dict(best_state);model.eval();model.trained=True
-    return model,dict(variant='full_gnn',gat_layers=2,with_feasibility=True,
+    return model,dict(variant='full_gnn',gat_layers=gat_layers,with_feasibility=True,
         selected_epoch=best_epoch,history=history,epochs=epochs,seed=seed,learning_rate=learning_rate,
         parameters=sum(p.numel() for p in model.parameters()),positive_weight=weight,
         training_positive_labels=positive,training_negative_labels=negative,

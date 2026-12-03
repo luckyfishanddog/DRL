@@ -1191,122 +1191,14 @@ def test_br_feedback_valid_masks_partial_times_and_changes_robot_embeddings():
     assert model.feedback_embedding.weight.grad.abs().sum()>0
 
 
-def test_br_selected_train_layouts_validate_before_any_native_label_work(monkeypatch):
-    import importlib
-    from pathlib import Path
-    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1]/'scripts'))
-    runner=importlib.import_module('run_gnn_vns_br')
-    a,b,c=object(),object(),object()
-    monkeypatch.setattr(runner,'training_tasksets',lambda dataset:iter([('train_A',a),('train_B',b),('train_C',c)]))
-    assert list(runner.selected_training_tasksets('scale1000',['train_C','train_A']))==[('train_C',c),('train_A',a)]
-    monkeypatch.setattr(runner,'fit_training_normalization',lambda *a:runner.FeatureConfig())
-    def forbidden(*a,**k):raise AssertionError('invalid selection reached teachers/scheduling')
-    monkeypatch.setattr(runner,'read_baselines',forbidden);monkeypatch.setattr(runner,'FixedWorkspace',forbidden)
-    for layouts in (['train_A','train_A'],[],['validation_A'],['test_A'],['absent']):
-        with pytest.raises(ValueError):runner.build_supervision(dataset='scale1000',layouts=layouts)
 
 
-def test_br_teachers_require_native_cmax_complete_routes_and_train_status(monkeypatch):
-    import importlib,json
-    from pathlib import Path
-    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1]/'scripts'))
-    runner=importlib.import_module('run_gnn_vns_br')
-    solution=json.dumps(dict(routes=[['a'],[],[],[]],directions=[[0],[],[],[]]))
-    valid=dict(split='train',layout_id='train_A',status='FEASIBLE',termination_reason='ITERATION_LIMIT',iterations='500',
-               native_cmax_s='100',cmax_s='999',solution=solution,diagnostic=json.dumps(dict(
-                   evaluation_policy=runner.EXPERIMENT_SCOPE.reference_scheduler_policy_id,
-                   scientific_parameters=runner.CONFIG.scientific_mapping())))
-    rows=[valid,dict(valid,native_cmax_s='200',cmax_s='1')]
-    rows.extend(dict(valid,native_cmax_s=value) for value in ('','nan','inf','bad','0','-1'))
-    rows.extend([dict(valid,status='DEADLOCK'),dict(valid,termination_reason='ERROR'),
-                 dict(valid,split='validation',solution='do not parse'),dict(valid,split='test'),
-                 dict(valid,solution='{}'),dict(valid,solution=json.dumps(dict(routes=[['a']],directions=[[0]])))])
-    monkeypatch.setattr(runner,'read_baselines',lambda method,**k:
-                        [dict(row,iterations='200000' if method=='hga' else row['iterations']) for row in rows])
-    teachers=runner.read_training_teachers(['train_A'])
-    assert len(teachers)==2 and all(float(row['native_cmax_s'])==100 for row in teachers.values())
 
 
-@pytest.mark.parametrize('extra,expected', [([], (56,56)),
-    (['--label-workers','2','--train-threads','8'], (2,8)), (['--workers','2'], (2,56))])
-def test_br_train_cli_passes_explicit_layout_selection(monkeypatch,extra,expected):
-    import importlib,sys
-    from pathlib import Path
-    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1]/'scripts'))
-    runner=importlib.import_module('run_gnn_vns_br');observed=[]
-    monkeypatch.setattr(sys,'argv',['run_gnn_vns_br.py','train','--dataset','scale1000','--layouts','train_A','train_B',*extra])
-    monkeypatch.setattr(runner,'train',lambda args:observed.append(args))
-    runner.main()
-    assert observed[0].layouts==['train_A','train_B'] and observed[0].variant=='full_gnn'
-    assert (observed[0].label_workers,observed[0].train_threads)==expected
 
 
-def test_br_parallel_supervision_matches_serial_samples_and_native_counts(monkeypatch):
-    import importlib,json
-    from dataclasses import fields
-    from pathlib import Path
-    import torch
-    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1]/'scripts'))
-    runner=importlib.import_module('run_gnn_vns_br')
-    w,state=_br_fixed_fixture()
-    tasksets=[(name,w.taskset) for name in ('train_B','train_A','train_D','train_C')]
-    payload=json.dumps(runner.solution_record(w.solution(state),state.bits))
-    teachers={(name,method):dict(solution=payload) for name,_ in tasksets for method in ('wag_vns','hga')}
-    reads=[]
-    def read(layouts):
-        reads.append(layouts)
-        return teachers
-    monkeypatch.setattr(runner,'read_training_teachers',read)
-    options=dict(seed=20261126,states_per_source=2,settings=runner.BRConfig(candidates=3,anchors=2,initial_attempts=1),
-                 normalization=w.normalization,tasksets=tasksets,progress=None)
-    serial,serial_stats=runner.build_supervision(**options,label_workers=1)
-    parallel,parallel_stats=runner.build_supervision(**options,label_workers=2)
-    assert reads==[None,None]
-    assert len(parallel)==len(serial)>0
-    assert parallel_stats['layouts']==[name for name,_ in tasksets]
-    assert {name for name,_,_ in parallel}=={name for name,_ in tasksets}
-    assert len(parallel_stats['label_worker_pids'])==2
-    assert parallel_stats['label_worker_threads']==[dict(numba=1,torch=1)]
-    for (name,a,pa),(other,b,pb) in zip(serial,parallel):
-        assert name==other and torch.equal(pa,pb)
-        for field in fields(a):
-            av,bv=getattr(a,field.name),getattr(b,field.name)
-            if isinstance(av,torch.Tensor):assert torch.equal(av,bv),field.name
-            else:assert av==bv,field.name
-    for key in ('states','candidate_labels','pairs','native_evaluations','candidate_native_evaluations',
-                'feasible_labels','deadlock_labels','state_sources','teacher_solutions_by_method'):
-        assert serial_stats[key]==parallel_stats[key],key
 
 
-def test_br_parallel_label_failure_cancels_queue_and_restores_training_threads(monkeypatch):
-    import importlib
-    from concurrent.futures import Future
-    from pathlib import Path
-    import torch
-    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1]/'scripts'))
-    runner=importlib.import_module('run_gnn_vns_br')
-    monkeypatch.setattr(runner,'read_training_teachers',lambda layouts:{})
-    queued=Future();closed=[]
-    class Pool:
-        def __init__(self,**kwargs):self.calls=0
-        def submit(self,*args):
-            self.calls+=1
-            if self.calls==1:
-                failed=Future();failed.set_exception(RuntimeError('native label failed'))
-                return failed
-            return queued
-        def shutdown(self,**kwargs):closed.append(kwargs)
-    monkeypatch.setattr(runner,'ProcessPoolExecutor',Pool)
-    with pytest.raises(RuntimeError,match='TRAIN label generation failed for train_A: native label failed'):
-        runner.build_supervision(tasksets=[('train_A',None),('train_B',None)],
-            normalization=runner.FeatureConfig(),label_workers=2,progress=None)
-    assert queued.cancelled() and closed==[dict(wait=True,cancel_futures=True)]
-    previous=torch.get_num_threads()
-    with pytest.raises(RuntimeError,match='optimizer failed'):
-        with runner._torch_threads(56):
-            assert torch.get_num_threads()==56
-            raise RuntimeError('optimizer failed')
-    assert torch.get_num_threads()==previous
 
 
 def test_br_cpu_56_threads_supports_finite_optimizer_step(monkeypatch):
@@ -1398,34 +1290,6 @@ def test_br_global_best_improvement_and_shaking_preserve_best(monkeypatch,initia
     if shakes:assert record['perturbations']==1
 
 
-def test_br_supervision_uses_online_budgets_greedy_states_and_train_only(monkeypatch):
-    import importlib
-    import json
-    from pathlib import Path
-    from mrta_search.gnn_vns_br import BRConfig,candidate_actions,local_graph
-    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1]/'scripts'))
-    runner=importlib.import_module('run_gnn_vns_br')
-    w,state=_br_fixed_fixture()
-    payload=runner.solution_record(w.solution(state),state.bits)
-    teacher=dict(split='train',layout_id='train_A',status='FEASIBLE',termination_reason='ITERATION_LIMIT',iterations='500',
-                 native_cmax_s='100',solution=json.dumps(payload))
-    forbidden=dict(teacher,split='validation',layout_id='validation_A',solution='must not parse')
-    test=dict(teacher,split='test',layout_id='test_A',solution='must not parse')
-    monkeypatch.setattr(runner,'iter_tasksets',lambda split,dataset='original':
-        iter([('train_A',w.taskset)]) if split=='train' else (_ for _ in ()).throw(AssertionError('non-TRAIN read')))
-    monkeypatch.setattr(runner,'read_baselines',lambda method,**kwargs:
-                        [dict(row,iterations='200000' if method=='hga' else '500') for row in (teacher,forbidden,test)])
-    observed=[]
-    def generate(workspace,current,settings,rng):
-        observed.append((settings.alpha,settings.anchors,settings.candidates))
-        return candidate_actions(workspace,current,settings,rng)
-    monkeypatch.setattr(runner,'candidate_actions',generate)
-    examples,stats=runner.build_supervision(seed=4,states_per_source=1,progress=lambda *a:None)
-    assert examples and observed and set(observed)=={(8,12,40)}
-    assert stats['layouts']==['train_A'] and stats['greedy_initializations']==1
-    assert all(name=='train_A' and graph.nodes.shape[1]==12 and graph.edge_attr.shape[1]==4
-               for name,graph,pairs in examples)
-    assert stats['candidate_parameters']==runner.asdict(BRConfig())
 
 
 def test_br_three_rankers_mask_edges_and_mlp_ignores_the_graph():
@@ -1487,60 +1351,8 @@ def test_br_scale_training_reuses_existing_primary_keys_without_repeating_layout
     assert list(runner.training_tasksets('scale1000'))==[('train_01',original),('scale_train_0002',new)]
 
 
-def test_br_validation_pairs_only_matching_feasible_runs_and_stops_test_on_failure(monkeypatch):
-    import importlib,json
-    from pathlib import Path
-    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1]/'scripts'))
-    runner=importlib.import_module('run_gnn_vns_br')
-    names=[f'validation_{i:02d}' for i in range(1,11)]
-    baseline=[dict(split='validation',layout_id=name,seed=str(seed),status='FEASIBLE',
-                   cmax_s='100',runtime_s='10',termination_reason='ITERATION_LIMIT')
-              for name in names for seed in runner.SEEDS]
-    monkeypatch.setattr(runner,'read_baselines',lambda method:baseline)
-    monkeypatch.setattr(runner,'iter_tasksets',lambda split:iter((name,None) for name in names))
-    rows=[]
-    for i,base in enumerate(baseline):
-        for variant in runner.MODEL_VARIANTS:
-            failed=variant=='full_gnn' and i<2
-            rows.append(dict(base,dataset='original',trial='main',variant=variant,
-                status='DEADLOCK' if failed else 'FEASIBLE',cmax_s='' if failed else '99',
-                native_cmax_s='99',runtime_s='1',iterations='4',
-                diagnostic=json.dumps(dict(native_feasible=True,initial_native_cmax_s=100,accepted=1))))
-    admission=runner.validation_admission(rows)
-    assert admission['ready_for_test'] and admission['summary']['runs']==30
-    assert admission['summary']['feasible']==28 and admission['paired']['wag_vns']['pairs']==28
-    assert admission['summary']['failures']=={'DEADLOCK':2}
-    assert admission['paired']['wag_vns']['median_relative_cmax']==pytest.approx(-.01)
-    rows[6]['status']='DEADLOCK';rows[6]['cmax_s']=''
-    assert not runner.validation_admission(rows)['ready_for_test']
-    monkeypatch.setattr(runner,'read_results',lambda dataset:rows)
-    monkeypatch.setattr(runner,'update_scale_report',lambda **kwargs:None)
-    def forbidden(*a,**kw):raise AssertionError('TEST must not load a model before admission')
-    monkeypatch.setattr(runner,'load_model',forbidden)
-    runner.run_experiment('test')
 
 
-def test_br_resume_skips_complete_native_rows_with_multiple_evaluations(monkeypatch):
-    import importlib
-    from pathlib import Path
-    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1]/'scripts'))
-    runner=importlib.import_module('run_gnn_vns_br')
-    w,_=_br_fixed_fixture()
-    rows=[]
-    for source in ('original','scale1000'):
-        for variant in (runner.MODEL_VARIANTS if source=='original' else ('full_gnn',)):
-            for seed in (runner.SEEDS if source=='original' else runner.SEEDS[:1]):
-                rows.append(dict(dataset=source,split='validation',layout_id='toy',seed=str(seed),variant=variant,
-                    trial='main',coordination_calls='42',solution='saved',status='DEADLOCK'))
-    monkeypatch.setattr(runner,'read_results',lambda *a:rows)
-    monkeypatch.setattr(runner,'load_model',lambda *a,**k:(object(),{}))
-    monkeypatch.setattr(runner,'iter_tasksets',lambda *a:[('toy',w.taskset)])
-    monkeypatch.setattr(runner,'update_scale_report',lambda **k:None)
-    monkeypatch.setattr(runner,'validation_admission',lambda rows:{'ready_for_test':False})
-    def forbidden(*a,**k):raise AssertionError('completed native record was rerun or written again')
-    monkeypatch.setattr(runner,'run_one',forbidden)
-    monkeypatch.setattr(runner,'append_result',forbidden)
-    runner.run_experiment('validation')
 
 
 def test_br_result_resume_discards_only_the_interrupted_csv_tail(monkeypatch):
@@ -1584,35 +1396,9 @@ def _depth_runner(monkeypatch, *, historical=False):
         monkeypatch.setattr(runner,'SCIENCE_VERSION','native_priority')
         monkeypatch.setattr(runner,'CONFIG',ScientificConfig())
         monkeypatch.setattr(runner,'EXPERIMENT_SCOPE',FORMAL_SCOPE_V2)
-        for field,name in (('WEIGHTS','gnn_vns_br_atomic_16d.pt'),('SCALE_WEIGHTS','gnn_vns_br_atomic_16d_scale3000.pt')):
-            monkeypatch.setattr(runner,field,runner.ROOT/'models'/name)
-        monkeypatch.setattr(runner,'DEPTH_CSV',runner.ROOT/'results/native_priority/gnn_depth_sensitivity_validation.csv')
-        monkeypatch.setattr(runner,'DEADLOCK_CSV',runner.ROOT/'results/native_priority/gnn_deadlock_diagnosis.csv')
     return runner
 
 
-def test_br_depth_old_two_layer_checkpoint_and_exact_legacy_forward(monkeypatch):
-    import torch
-    import torch.nn.functional as F
-    from mrta_reference.model import ScientificConfig
-    from mrta_search.gnn_vns_br import BRConfig,FixedWorkspace,candidate_actions,local_graph
-    import random
-    runner=_depth_runner(monkeypatch);torch.set_num_threads(1)
-    model,checkpoint=runner.load_model('scale1000','full_gnn')
-    assert model.gat_layers==2 and len(model.state_dict())==len(checkpoint['models']['full_gnn'])
-    assert set(model.state_dict())==set(checkpoint['models']['full_gnn'])
-    assert sum(p.numel() for p in model.parameters())==27993
-    old,state=_br_fixed_fixture()
-    w=FixedWorkspace(old.taskset,ScientificConfig(),normalization=model.normalization)
-    state=w.evaluate(state.routes,state.bits)
-    graph=local_graph(w,state,candidate_actions(w,state,BRConfig(candidates=3),random.Random(4)))
-    with torch.inference_mode():
-        x=torch.where(graph.nodes[:,1:2].bool(),model.robot_projection(graph.nodes),model.task_projection(graph.nodes))
-        feedback=torch.zeros_like(x)
-        feedback[graph.nodes[:,1].bool()]=model.feedback_embedding(graph.feedback_valid.long())
-        h=F.elu(model.layer1(F.elu(x+feedback),graph.edges,graph.relations,graph.edge_attr))
-        legacy=model.score(graph,F.elu(model.layer2(h,graph.edges,graph.relations,graph.edge_attr)))
-        assert torch.equal(model(graph),legacy)
 
 
 @pytest.mark.parametrize('depth,parameters',[(1,23661),(3,32325),(4,36657)])
@@ -1646,190 +1432,20 @@ def test_br_depth_forward_backward_checkpoint_roundtrip(monkeypatch,tmp_path,dep
         runner.load_model('scale1000','full_gnn',path=path,gat_layers=2)
 
 
-def test_br_depth_training_shares_labels_skips_two_and_preserves_completed_models(monkeypatch,tmp_path):
-    from copy import deepcopy
-    from types import SimpleNamespace
-    import torch
-    runner=_depth_runner(monkeypatch);torch.set_num_threads(1)
-    _,reference=runner.load_model('scale1000','full_gnn')
-    names=reference['training']['data']['layouts'];tasksets=[(name,None) for name in names]
-    examples=[(name,None,None) for name in names]
-    monkeypatch.setattr(runner,'ROOT',tmp_path)
-    monkeypatch.setattr(runner,'SCALE_WEIGHTS',tmp_path/'model.pt')
-    saved={2:reference};builds=[];trained=[];fail=[True]
-    monkeypatch.setattr(runner,'load_model',lambda *a,**k:(None,saved[k['gat_layers']]))
-    monkeypatch.setattr(runner,'scale3000_tasksets',lambda:(tasksets,set(names[:40])))
-    monkeypatch.setattr(runner,'check_training_teachers',lambda *a:{})
-    def labels(**kwargs):
-        assert kwargs['tasksets'] is tasksets and kwargs['label_workers']==56
-        builds.append(kwargs)
-        return examples,deepcopy(reference['training']['data'])
-    monkeypatch.setattr(runner,'build_supervision',labels)
-    class Model:
-        def state_dict(self):return {}
-    def train(samples,**kwargs):
-        assert samples is examples and torch.get_num_threads()==56
-        assert kwargs['seed']==20261126 and kwargs['epochs']==24 and kwargs['variant']=='full_gnn'
-        depth=kwargs['gat_layers'];trained.append(depth)
-        if depth==3 and fail[0]:
-            fail[0]=False
-            raise KeyboardInterrupt()
-        return Model(),deepcopy(reference['learning']['full_gnn'])
-    monkeypatch.setattr(runner,'train_ranker',train)
-    def save(path,checkpoint,*a,**kwargs):
-        depth=kwargs['gat_layers'];saved[depth]=checkpoint
-        path.write_bytes(b'completed')
-    monkeypatch.setattr(runner,'_save_training_checkpoint',save)
-    args=SimpleNamespace(dataset='scale1000',layouts=None,weights=None,variant='full_gnn',depths=None,
-        epochs=24,training_seed=20261126,label_workers=56,train_threads=56)
-    with pytest.raises(KeyboardInterrupt):runner.depth_train(args)
-    assert runner.depth_weights(1).read_bytes()==b'completed'
-    assert not runner.depth_weights(3).exists() and torch.get_num_threads()==1
-    runner.depth_train(args)
-    runner.depth_train(args)
-    assert trained==[1,3,3,4] and len(builds)==2 and set(saved)=={1,2,3,4}
-    assert all(saved[d]['gat_layers']==d for d in (1,3,4))
 
 
-def test_br_depth_validation_reads_only_actual_500_scale_layouts(monkeypatch):
-    runner=_depth_runner(monkeypatch);original=runner.iter_tasksets;reads=[]
-    def read(split,dataset):
-        assert (split,dataset)==('validation','scale1000')
-        reads.append((split,dataset))
-        return original(split,dataset)
-    monkeypatch.setattr(runner,'iter_tasksets',read)
-    rows=runner.depth_validation_tasksets()
-    assert len(rows)==len({name for name,_ in rows})==500
-    assert reads==[('validation','scale1000')]
 
 
-def test_br_depth_validation_case_uses_run_one_native_field_and_paired_seed(monkeypatch):
-    runner=_depth_runner(monkeypatch);calls=[]
-    checkpoint={'learning':{'full_gnn':{'selected_epoch':23}}}
-    def run(split,name,taskset,seed,**kwargs):
-        assert split=='validation' and seed==20261110 and kwargs['source']=='scale1000'
-        assert kwargs['dataset']=='scale1000' and kwargs['variant']=='full_gnn'
-        calls.append((name,seed))
-        return dict(native_cmax_s=100.,cmax_s=999.,status='FEASIBLE',runtime_s=1.,
-                    coordination_calls=7,iterations=2,termination_reason='ROUND_LIMIT')
-    monkeypatch.setattr(runner,'run_one',run)
-    for depth in (1,2,3,4):
-        row=runner._depth_validation_case((depth,'validation_A',None,20261110),None,checkpoint)
-        assert row['cmax_s']==row['native_cmax_s']==100. and row['gat_layers']==depth
-        assert runner._complete_depth_result(row)
-    assert calls==[('validation_A',20261110)]*4
-    def broken(*a,**kwargs):raise RuntimeError('native failed')
-    monkeypatch.setattr(runner,'run_one',broken)
-    error=runner._depth_validation_case((1,'validation_A',None,20261110),None,checkpoint)
-    assert error['status']=='ERROR' and error['cmax_s'] is None and not runner._complete_depth_result(error)
 
 
-def _depth_csv_row(depth,name,value=100.,status='FEASIBLE'):
-    return dict(gat_layers=depth,split='validation',layout_id=name,seed=20261110,status=status,
-        cmax_s=value if status=='FEASIBLE' else None,native_cmax_s=value if status=='FEASIBLE' else None,
-        runtime_s=2.,coordination_calls=10,rounds=3,termination_reason='ROUND_LIMIT',selected_epoch=23,error='')
 
 
-def test_br_depth_validation_parallel_append_partial_tail_retry_and_resume(monkeypatch,tmp_path):
-    import csv
-    from concurrent.futures import Future
-    from types import SimpleNamespace
-    runner=_depth_runner(monkeypatch);names=[f'validation_{i}' for i in range(500)]
-    path=tmp_path/'depth.csv';monkeypatch.setattr(runner,'DEPTH_CSV',path)
-    missing={(1,names[-1]),(3,names[-1])}
-    with path.open('w',encoding='utf-8',newline='') as stream:
-        writer=csv.DictWriter(stream,fieldnames=runner.DEPTH_FIELDS);writer.writeheader()
-        writer.writerows(_depth_csv_row(d,n) for n in names for d in (1,2,3,4) if (d,n) not in missing)
-    with path.open('ab') as stream:stream.write(b'1,validation,incomplete')
-    monkeypatch.setattr(runner,'depth_validation_tasksets',lambda:[(n,None) for n in names])
-    models={d:(None,{'learning':{'full_gnn':{'selected_epoch':23}}}) for d in (1,2,3,4)}
-    monkeypatch.setattr(runner,'_load_depth_validation_models',lambda:models)
-    def forbidden(*a,**kwargs):raise AssertionError('depth validation reached labels/training/legacy experiments')
-    for name in ('validation_admission','run_experiment','train_ranker','build_supervision','read_training_teachers'):
-        monkeypatch.setattr(runner,name,forbidden)
-    def case(item,*args):
-        depth,name,_,seed=item
-        assert seed==20261110
-        return _depth_csv_row(depth,name)
-    monkeypatch.setattr(runner,'_depth_validation_case',case)
-    pool_sizes=[]
-    class Pool:
-        def __init__(self,**kwargs):
-            assert kwargs['initializer'] is runner._initialize_depth_validation_worker
-            pool_sizes.append(kwargs['max_workers'])
-        def submit(self,fn,item):
-            assert fn is runner._depth_validation_job
-            future=Future()
-            if item[0]==1:future.set_exception(RuntimeError('worker interrupted'))
-            else:future.set_result(case(item))
-            return future
-        def shutdown(self,**kwargs):assert kwargs==dict(wait=True,cancel_futures=True)
-    monkeypatch.setattr(runner,'ProcessPoolExecutor',Pool)
-    args=SimpleNamespace(dataset='scale1000',layouts=None,weights=None,variant='full_gnn',seed=20261110,
-                         depths=None,label_workers=56)
-    with pytest.raises(RuntimeError,match='incomplete'):runner.depth_validation(args)
-    summaries=runner.depth_validation(args)
-    saved=path.read_bytes()
-    runner.depth_validation(args)
-    assert path.read_bytes()==saved and pool_sizes==[2]
-    rows=runner.read_results(path=path)
-    assert len(rows)==2001 and sum(row['status']=='ERROR' for row in rows)==1
-    assert len(runner._completed_depth_results(rows,set(names),20261110))==2000
-    assert all(row['completed_layouts']==500 and row['feasible_rate']==1. for row in summaries)
-    assert saved.count(b'gat_layers,split,layout_id')==1 and b'incomplete' not in saved
 
 
-def test_br_depth_paired_summary_excludes_failures_and_bootstraps_layouts(monkeypatch):
-    runner=_depth_runner(monkeypatch)
-    rows=[_depth_csv_row(2,'a',100.),_depth_csv_row(2,'b',100.),_depth_csv_row(2,'c',100.),
-          _depth_csv_row(2,'d',status='DEADLOCK'),_depth_csv_row(1,'a',90.),
-          _depth_csv_row(1,'b',100.),_depth_csv_row(1,'c',110.),_depth_csv_row(1,'d',1.)]
-    completed=runner._completed_depth_results(rows,set('abcd'),20261110)
-    summaries=runner.summarize_depth_validation(completed,set('abcd'),20261110)
-    a,b=summaries[:2]
-    assert a['feasible']==4 and b['feasible']==3 and b['feasible_rate']==.75
-    assert a['common_feasible_with_gat2']==3 and (a['wins'],a['ties'],a['losses'])==(1,1,1)
-    assert a['median_relative_cmax_change_pct']==0.
-    assert a['median_relative_cmax_change_bootstrap95_pct']==[-10.,10.]
-    assert b['median_relative_cmax_change_bootstrap95_pct']==[0.,0.]
-    assert summaries[2]['median_relative_cmax_change_bootstrap95_pct'] is None
-    assert runner._bootstrap_median_interval([-10.,0.,10.])==[-10.,10.]
 
 
-def test_br_depth_real_windows_workers_run_native_toy_search(monkeypatch,tmp_path):
-    from copy import deepcopy
-    from concurrent.futures import ProcessPoolExecutor
-    import torch
-    runner=_depth_runner(monkeypatch);torch.set_num_threads(1)
-    _,reference=runner.load_model('scale1000','full_gnn')
-    paths={}
-    for depth in (1,2,3,4):
-        # Temporary loading/search fixtures; no new experimental model is trained.
-        checkpoint=deepcopy(reference)
-        checkpoint['gat_layers']=depth
-        if depth!=2:
-            checkpoint['models']['full_gnn']=runner.make_ranker(
-                gat_layers=depth,normalization=runner.FeatureConfig(**reference['normalization'])).state_dict()
-        path=tmp_path/f'gat{depth}.pt';torch.save(checkpoint,path);paths[depth]=str(path)
-    w,_=_br_fixed_fixture()
-    with ProcessPoolExecutor(max_workers=2,initializer=runner._initialize_depth_validation_worker,initargs=(paths,)) as pool:
-        futures=[pool.submit(runner._depth_validation_job,(d,'validation_toy',w.taskset,20261110)) for d in (1,4)]
-        rows=[future.result(timeout=120) for future in futures]
-    assert [row['gat_layers'] for row in rows]==[1,4]
-    assert all(runner._complete_depth_result(row) and row['seed']==20261110 for row in rows)
-    assert all(row['cmax_s']==row['native_cmax_s'] for row in rows)
 
 
-@pytest.mark.parametrize('stage,extra',[('depth-train',['--depths','1','3','4']),('depth-validation',['--workers','56'])])
-def test_br_depth_cli_defaults_and_dispatch(monkeypatch,stage,extra):
-    import sys
-    runner=_depth_runner(monkeypatch);observed=[]
-    monkeypatch.setattr(sys,'argv',['run_gnn_vns_br.py',stage,*extra])
-    monkeypatch.setattr(runner,stage.replace('-','_'),lambda args:observed.append(args))
-    runner.main()
-    args=observed[0]
-    assert args.label_workers==args.train_threads==56 and args.training_seed==20261126
-    assert args.seed==20261110 and args.dataset=='scale1000' and args.epochs==24
 
 
 def test_br_depth_rejects_other_depths_and_non_full_rankers():
@@ -1870,158 +1486,15 @@ def test_deadlock_diagnostic_cached_trace_and_run_one_do_not_reschedule(monkeypa
     assert w.evaluations==1 and calls==[1]
 
 
-def test_deadlock_diagnosis_selects_four_depth_547_cases_and_rejects_duplicates(monkeypatch):
-    runner=_depth_runner(monkeypatch,historical=True)
-    original,tasksets=runner.deadlock_diagnosis_targets()
-    assert len(original)==len(tasksets)==547
-    assert set(original)=={(depth,name,20261110) for depth,name,_ in tasksets}
-    assert {d:sum(key[0]==d for key in original) for d in (1,2,3,4)}=={1:138,2:136,3:139,4:134}
-    assert len({key[1] for key in original})==140
-    assert all(row['status']=='DEADLOCK' and int(row['gat_layers']) in (1,2,3,4) and row['split']=='validation'
-               and int(row['seed'])==20261110 for row in original.values())
-    rows=runner.read_results(path=runner.DEPTH_CSV)
-    duplicate=next(iter(original.values()))
-    monkeypatch.setattr(runner,'read_results',lambda **kw:[*rows,duplicate])
-    with pytest.raises(ValueError,match='duplicate original'):runner.deadlock_diagnosis_targets()
-    monkeypatch.setattr(runner,'read_results',lambda **kw:[r for r in rows if r is not duplicate and
-        not (r['layout_id']==duplicate['layout_id'] and r['status']=='DEADLOCK' and r['gat_layers']==duplicate['gat_layers'])])
-    with pytest.raises(ValueError,match='per-depth DEADLOCK counts'):runner.deadlock_diagnosis_targets()
 
 
-def _diagnostic_test_row(runner,name,status='DEADLOCK',depth=2):
-    import json
-    row=dict.fromkeys(runner.DEADLOCK_FIELDS,'')
-    row.update(layout_id=name,gat_layers=depth,split='validation',seed=20261110,original_status='DEADLOCK',
-        reproduced_status=status,reproduction_result='REPRODUCED' if status=='DEADLOCK' else 'REPRODUCTION_MISMATCH',
-        upper_pair_status=1,lower_pair_status=1,failure_stage='CROSS_RAIL_OPERATION' if status=='DEADLOCK' else 'REPRODUCTION_MISMATCH',
-        failure_reason='TCP',runtime_s=1.,original_rounds=4,rounds=4,original_coordination_calls=10,
-        coordination_calls=10,search_counters_match=True,termination_reason='LOCAL_OPTIMUM',selected_epoch=23)
-    row.update({key:False for key in runner.DEADLOCK_FLAGS})
-    if status=='DEADLOCK':row['cross_rail_operation_conflict']=True
-    for name in runner.DEADLOCK_EVENTS:row[f'{name}_failure']=json.dumps({'status':'NOT_ATTEMPTED'})
-    return row
 
 
-def test_deadlock_diagnosis_mismatch_is_excluded_from_reason_counts(monkeypatch):
-    import json
-    runner=_depth_runner(monkeypatch)
-    native=dict(available=True,pair_status=[1,1],failure_stage='NONE',has_wait_conflict=True,
-                wait_conflict_tcp=True,events={},final_failure={})
-    def run(*a,**kwargs):
-        assert kwargs['diagnose'] is True and a[0]=='validation' and a[3]==20261110
-        return dict(status='FEASIBLE',diagnostic=json.dumps({'native_failure':native}),runtime_s=1.,
-                    iterations=4,coordination_calls=10,termination_reason='LOCAL_OPTIMUM')
-    monkeypatch.setattr(runner,'run_one',run)
-    source=dict(status='DEADLOCK',rounds='4',coordination_calls='10')
-    row=runner._deadlock_diagnosis_case((2,'validation_A',None,source,20261110),None,
-                                      {'learning':{'full_gnn':{'selected_epoch':23}}})
-    assert row['reproduction_result']=='REPRODUCTION_MISMATCH' and row['reproduced_status']=='FEASIBLE'
-    assert not row['has_wait_conflict'] and not row['wait_conflict_tcp']
-    summary=runner.summarize_deadlock_diagnoses({(2,'validation_A',20261110):row},{(2,'validation_A',20261110):source})
-    assert summary['reproduced_feasible']==1 and summary['reproduced_deadlocks']==0
-    assert summary['has_wait_conflict']==summary['cross_rail_operation_conflict']==0
 
 
-def test_deadlock_diagnosis_csv_retries_errors_and_resumes_by_layout(monkeypatch,tmp_path):
-    import csv
-    from concurrent.futures import Future
-    from types import SimpleNamespace
-    runner=_depth_runner(monkeypatch,historical=True)
-    sources,_=runner.deadlock_diagnosis_targets()
-    common=sorted({key[1] for key in sources if all((d,key[1],20261110) in sources for d in (1,2,3,4))})[0]
-    missing={(1,common,20261110),(3,common,20261110)}
-    path=tmp_path/'diagnosis.csv';monkeypatch.setattr(runner,'DEADLOCK_CSV',path)
-    with path.open('w',encoding='utf-8',newline='') as stream:
-        writer=csv.DictWriter(stream,fieldnames=runner.DEADLOCK_FIELDS);writer.writeheader()
-        writer.writerows(_diagnostic_test_row(runner,n,depth=d) for d,n,seed in sources if (d,n,seed) not in missing)
-    with path.open('ab') as stream:stream.write(b'validation,partial')
-    monkeypatch.setattr(runner,'deadlock_diagnosis_targets',lambda depths:(sources,[(d,n,None) for d,n,s in sources]))
-    monkeypatch.setattr(runner,'_load_depth_validation_models',lambda:{d:(None,{}) for d in (1,2,3,4)})
-    def forbidden(*a,**kw):raise AssertionError('diagnosis reached training or full validation')
-    for key in ('train_ranker','build_supervision','depth_validation','run_experiment','validation_admission'):
-        monkeypatch.setattr(runner,key,forbidden)
-    pool_sizes=[]
-    class Pool:
-        def __init__(self,**kw):
-            assert kw['initializer'] is runner._initialize_deadlock_worker
-            pool_sizes.append(kw['max_workers'])
-        def submit(self,fn,item):
-            assert fn is runner._deadlock_diagnosis_job
-            future=Future()
-            if item[0]==1:future.set_exception(RuntimeError('worker failed'))
-            else:future.set_result(_diagnostic_test_row(runner,item[1],depth=item[0]))
-            return future
-        def shutdown(self,**kw):assert kw==dict(wait=True,cancel_futures=True)
-    monkeypatch.setattr(runner,'ProcessPoolExecutor',Pool)
-    monkeypatch.setattr(runner,'_deadlock_diagnosis_case',lambda item,*a:_diagnostic_test_row(runner,item[1],'FEASIBLE',depth=item[0]))
-    args=SimpleNamespace(dataset='scale1000',depth=None,seed=20261110,depths=None,layouts=None,weights=None,
-                         variant='full_gnn',label_workers=56)
-    with pytest.raises(RuntimeError,match='incomplete'):runner.deadlock_diagnose(args)
-    summary=runner.deadlock_diagnose(args)
-    assert summary['completed']==547 and summary['reproduced_deadlocks']==546 and summary['reproduced_feasible']==1
-    assert summary['common_original_deadlock_layouts']==134
-    saved=path.read_bytes();runner.deadlock_diagnose(args)
-    assert path.read_bytes()==saved and pool_sizes==[2]
-    rows=runner.read_results(path=path)
-    assert len(rows)==548 and len(runner._completed_deadlock_diagnoses(rows,sources.keys()))==547
-    assert sum(row['reproduction_result']=='ERROR' for row in rows)==1
-    assert saved.count(b'layout_id,gat_layers,split,seed')==1 and b'partial' not in saved
-    with pytest.raises(ValueError,match='duplicate completed'):
-        runner._completed_deadlock_diagnoses([*rows,rows[0]],sources.keys())
 
 
-def test_deadlock_diagnostic_real_feasible_and_deadlock_smoke_preserves_search(monkeypatch):
-    import json
-    import numpy as np
-    import torch
-    from mrta_search import gnn_vns_br as br
-    runner=_depth_runner(monkeypatch,historical=True);torch.set_num_threads(1)
-    models=runner._load_depth_validation_models()
-    rows=runner.read_results(path=runner.DEPTH_CSV)
-    deadsets=[{r['layout_id'] for r in rows if int(r['gat_layers'])==d and r['status']=='DEADLOCK'} for d in (1,2,3,4)]
-    common=sorted(set.intersection(*deadsets))[0]
-    selected=[next(r for r in rows if int(r['gat_layers'])==2 and r['status']=='FEASIBLE')]
-    selected += [next(r for r in rows if int(r['gat_layers'])==d and r['layout_id']==common) for d in (1,2,3,4)]
-    tasksets=dict(runner.depth_validation_tasksets())
-    for row in selected:
-        model,checkpoint=models[int(row['gat_layers'])]
-        ts=tasksets[row['layout_id']]
-        options=dict(seed=20261110,settings=br.BRConfig(**checkpoint['settings']),config=runner.CONFIG)
-        plain,a,record_a=br.run_gnn_vns_br(ts,model,**options)
-        traced,b,record_b=br.run_gnn_vns_br(ts,model,**options,diagnose=True)
-        assert a.status==b.status and a.value==b.value
-        assert all(np.array_equal(x,y) for x,y in zip(a.routes,b.routes))
-        assert all(np.array_equal(x,y) for x,y in zip(a.bits,b.bits))
-        assert all(np.array_equal(x,y) for x,y in zip(a.operations,b.operations))
-        assert np.array_equal(a.completion,b.completion)
-        assert plain.evaluations==traced.evaluations and record_a['rounds']==record_b['rounds']
-        detail=traced.diagnostic_record(b)
-        assert detail['available']
-        json.dumps(detail,allow_nan=False)
-        print('DEADLOCK_SMOKE',row['layout_id'],row['status'],b.status.value,detail['failure_stage'],traced.evaluations)
 
 
-def test_deadlock_diagnosis_real_windows_worker_initialization(monkeypatch):
-    from concurrent.futures import ProcessPoolExecutor
-    import torch
-    runner=_depth_runner(monkeypatch,historical=True);torch.set_num_threads(1)
-    w,_=_br_fixed_fixture()
-    source=dict(status='DEADLOCK',rounds='0',coordination_calls='1')
-    items=[(d,f'diagnostic_toy_{d}',w.taskset,source,20261110) for d in (1,4)]
-    with ProcessPoolExecutor(max_workers=2,initializer=runner._initialize_deadlock_worker,
-                             initargs=({d:str(runner.depth_weights(d)) for d in (1,2,3,4)},)) as pool:
-        futures=[pool.submit(runner._deadlock_diagnosis_job,item) for item in items]
-        rows=[f.result(timeout=150) for f in futures]
-    assert {(r['gat_layers'],r['layout_id']) for r in rows}=={(item[0],item[1]) for item in items}
-    assert all(r['reproduction_result'] in ('REPRODUCED','REPRODUCTION_MISMATCH') for r in rows)
-    assert all(int(r['coordination_calls'])>0 for r in rows)
 
 
-def test_deadlock_diagnosis_cli_defaults(monkeypatch):
-    import sys
-    runner=_depth_runner(monkeypatch);observed=[]
-    monkeypatch.setattr(sys,'argv',['run_gnn_vns_br.py','deadlock-diagnose'])
-    monkeypatch.setattr(runner,'deadlock_diagnose',lambda args:observed.append(args))
-    runner.main()
-    args=observed[0]
-    assert args.depth is None and args.depths is None and args.seed==20261110 and args.label_workers==56 and args.dataset=='scale1000'

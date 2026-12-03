@@ -40,6 +40,209 @@ def _k2_tiny_teacher(pipeline):
     return item,solution,directions
 
 
+@pytest.mark.parametrize("depth",(1,2,3,4))
+def test_k2_depth_joint_training_preserves_split_and_only_changes_encoder(k2_training_modules,depth):
+    import torch
+    _,_,search=k2_training_modules
+    graph=_k2_small_graph(search);names=[f"layout_{i:04d}" for i in range(3000)]
+    examples=[(name,graph,torch.tensor([[0,2]]),torch.tensor([1.,0.,1.])) for name in names[:2]]
+    model,learning=search.train_feasibility_ranker(examples,layout_ids=names,epochs=2,gat_layers=depth,progress=None)
+    assert model.gat_layers==learning["gat_layers"]==depth and model.feasibility is not None
+    assert len(learning["train_layouts"])==2400 and len(learning["held_train_layouts"])==600
+    assert not set(learning["train_layouts"])&set(learning["held_train_layouts"])
+    assert learning["seed"]==20261126 and learning["learning_rate"]==3.e-4
+    assert learning["positive_weight"]==.5
+    assert all(p.grad is not None and torch.isfinite(p.grad).all() for p in model.parameters())
+
+
+def test_k2_depth_actual_validation_and_existing_gat2_are_reused(k2_training_modules):
+    pipeline,_,search=k2_training_modules
+    items=pipeline.validation_inputs()
+    assert len(items)==len({item["name"] for item in items})==500
+    model,checkpoint=pipeline.load_depth_model(2)
+    assert model.gat_layers==2 and checkpoint["teacher"]=="HGA-K2" and checkpoint["with_feasibility"]
+    assert checkpoint["dataset"]=="scale1000_0p5m" and checkpoint["training"]["epochs"]==24
+    assert sum(p.numel() for p in model.parameters())==28266
+    assert pipeline.base.resource_info(56)["cpu_workers"]<=56
+    with pytest.raises(ValueError):pipeline.base.resource_info(57)
+
+
+def test_k2_depth_generic_loader_accepts_current_default_checkpoint(k2_training_modules):
+    pipeline,training,_=k2_training_modules
+    model,record=training.load_model(path=pipeline.MODEL)
+    assert model.gat_layers==2 and model.feasibility is not None and record["teacher"]=="HGA-K2"
+
+
+def test_k2_depth_train_only_134_persisted_labels_once_and_resume(monkeypatch,tmp_path,k2_training_modules):
+    from dataclasses import asdict
+    import torch
+    pipeline,training,search=k2_training_modules
+    monkeypatch.setattr(pipeline,"MODEL",tmp_path/"models/k2.pt")
+    monkeypatch.setattr(pipeline,"VALIDATION_RESULTS",tmp_path/"results")
+    monkeypatch.setattr(training,"ROOT",tmp_path)
+    monkeypatch.setattr(pipeline.base,"resource_info",lambda threads:dict(cpu_workers=1))
+    names=[f"layout_{i:04d}" for i in range(3000)];items=[dict(name=name) for name in names]
+    graph=_k2_small_graph(search)
+    examples=[(name,graph,torch.tensor([[0,2]]),torch.tensor([1.,0.,1.])) for name in names[:2]]
+    model,learning=search.train_feasibility_ranker(examples,layout_ids=names,epochs=24,progress=None)
+    checkpoint=dict(teacher="HGA-K2",dataset="scale1000_0p5m",teacher_parameters=asdict(pipeline.SETTINGS),
+        training=dict(seed=20261126,epochs=24,training_s=.25,total_offline_s=.25),
+        models={"full_gnn":model.state_dict()},learning={"full_gnn":learning},gat_layers=2,with_feasibility=True,
+        normalization=asdict(graph.normalization),settings=asdict(search.BRConfig()),node_features=search.NODE_FEATURES,
+        robot_features=search.ROBOT_FEATURES,edge_features=search.EDGE_FEATURES,edge_relations=search.EDGE_RELATIONS,
+        action_features=search.ACTION_FEATURES)
+    training._save_training_checkpoint(pipeline.MODEL,checkpoint,model.state_dict(),examples[0][:3])
+    before=pipeline.MODEL.read_bytes();reads=[];depths=[]
+    monkeypatch.setattr(pipeline,"label_data",lambda items:(reads.append(len(items)) or examples,[],asdict(graph.normalization)))
+    def forbidden(*args,**kwargs):pytest.fail("completed teacher or labels regenerated")
+    monkeypatch.setattr(pipeline,"teachers_stage",forbidden);monkeypatch.setattr(pipeline,"labels_stage",forbidden)
+    original=search.train_feasibility_ranker
+    def train(*args,**kwargs):depths.append(kwargs["gat_layers"]);return original(*args,**kwargs)
+    monkeypatch.setattr(search,"train_feasibility_ranker",train)
+    pipeline.train_depths_stage(items,56);pipeline.train_depths_stage(items,56)
+    assert depths==[1,3,4] and reads==[3000] and pipeline.MODEL.read_bytes()==before
+    assert {int(row["gat_layers"]) for row in pipeline.experiment_rows("training_depths")}=={1,2,3,4}
+    for depth in (1,3,4):
+        restored,record=pipeline.load_depth_model(depth,checkpoint)
+        assert restored.gat_layers==depth and record["training"]["epochs"]==24
+
+
+def test_k2_depth_validation_metadata_failures_and_iteration_budget(k2_training_modules):
+    pipeline,_,_=k2_training_modules;item,_,_=_k2_tiny_teacher(pipeline)
+    row=pipeline.validation_row(item,0,{})
+    row.update(status="FEASIBLE",iterations=200000,termination_reason="ITERATION_LIMIT",runtime_s=1.,native_cmax_s=10.)
+    assert pipeline.complete_validation_row(row,item,0)
+    assert not pipeline.complete_validation_row({**row,"iterations":199999},item,0)
+    assert not pipeline.complete_validation_row({**row,"geometry_seed":999},item,0)
+    for status in ("DEADLOCK","INFEASIBLE","NUMERIC_FAILURE"):
+        assert pipeline.complete_validation_row({**row,"status":status,"native_cmax_s":""},item,0)
+        assert not pipeline.complete_validation_row({**row,"status":status},item,0)
+    error={**row,"status":"ERROR","termination_reason":"ERROR","iterations":0,"native_cmax_s":"","error":"exception"}
+    assert pipeline.complete_validation_row(error,item,0)
+    assert not pipeline.complete_validation_row({**error,"termination_reason":"INCOMPLETE"},item,0)
+
+
+def test_k2_depth_validation_parallel_interrupt_error_retention_and_resume(monkeypatch,tmp_path,k2_training_modules):
+    from concurrent.futures import Future
+    pipeline,_,_=k2_training_modules
+    monkeypatch.setattr(pipeline,"VALIDATION_RESULTS",tmp_path)
+    monkeypatch.setattr(pipeline,"validation_summary",lambda items:None)
+    monkeypatch.setattr(pipeline.base,"resource_info",lambda workers:dict(cpu_workers=2,memory_budget_mb=4096.))
+    items=[dict(name=name,geometry_seed=index,atoms=4) for index,name in enumerate(("a","b"))]
+    submissions=[];interrupted=[False]
+    class InterruptOnce(Future):
+        def result(self,*args,**kwargs):
+            if not interrupted[0]:interrupted[0]=True;raise KeyboardInterrupt
+            return super().result(*args,**kwargs)
+    class Pool:
+        def __init__(self,**kwargs):assert kwargs["max_workers"]==2
+        def submit(self,fn,job):
+            item,depth,environment=job;submissions.append((depth,item["name"]))
+            row=pipeline.validation_row(item,depth,environment)
+            row.update(status="DEADLOCK",iterations=2,termination_reason="TIME_LIMIT",runtime_s=1.,worker_peak_rss_mb=500.)
+            future=InterruptOnce()
+            if depth==4 and item["name"]=="b":future.set_exception(RuntimeError("worker error"))
+            else:future.set_result(row)
+            return future
+        def shutdown(self,**kwargs):pass
+    monkeypatch.setattr(pipeline,"ProcessPoolExecutor",Pool)
+    assert not pipeline.validation_phase(items,"gnn",56)
+    assert len(pipeline.completed_validation(items,"gnn"))==2
+    with (tmp_path/"gnn_depths.csv").open("ab") as f:f.write(b'partial,unfinished')
+    assert pipeline.validation_phase(items,"gnn",56)
+    assert pipeline.validation_phase(items,"gnn",56)
+    completed=pipeline.completed_validation(items,"gnn")
+    assert len(completed)==8 and len(submissions)==len(set(submissions))==8
+    assert completed[4,"b"]["status"]=="ERROR" and completed[4,"b"]["native_cmax_s"]==""
+
+
+def test_k2_depth_hga_history_requires_saved_science_and_cap(monkeypatch,tmp_path,k2_training_modules):
+    from dataclasses import asdict
+    pipeline,_,_=k2_training_modules
+    monkeypatch.setattr(pipeline,"RESULTS",tmp_path/"teachers")
+    monkeypatch.setattr(pipeline,"VALIDATION_RESULTS",tmp_path/"validation")
+    items=[dict(name=name,geometry_seed=index,atoms=4) for index,name in enumerate(("matching","legacy","missing_science"))]
+    rows=[]
+    for item in items:
+        row=pipeline.validation_row(item,0,{})
+        row.update(init_mode="original",status="FEASIBLE",iterations=200000,termination_reason="ITERATION_LIMIT",native_cmax_s=10.)
+        if item["name"]=="legacy":row["parameters"]=pipeline.base.json_text({**asdict(pipeline.SETTINGS),"vnd_tcp_candidate_cap":None})
+        if item["name"]=="missing_science":row["scientific_parameters"]=""
+        rows.append(row)
+    for row in rows:pipeline.experiment.append_row("old",row,directory=tmp_path,fieldnames=(*pipeline.VALIDATION_FIELDS,"init_mode"))
+    completed={};pipeline.reuse_hga_validation_history(items,completed)
+    assert set(completed)=={(0,"matching")}
+
+
+def test_k2_depth_cmax_pairing_excludes_failed_and_unmatched_layouts(k2_training_modules):
+    pipeline,_,_=k2_training_modules
+    rows=[dict(layout_id="a",status="FEASIBLE",native_cmax_s=90.,runtime_s=2.),
+        dict(layout_id="b",status="FEASIBLE",native_cmax_s=100.,runtime_s=3.),
+        dict(layout_id="c",status="DEADLOCK",native_cmax_s="",runtime_s=1.),
+        dict(layout_id="d",status="ERROR",native_cmax_s="",runtime_s=1.)]
+    base={"a":dict(status="FEASIBLE",native_cmax_s=100.),"b":dict(status="DEADLOCK",native_cmax_s="")}
+    result=pipeline.validation_metrics(rows,base)
+    assert result["completed"]==4 and result["feasible"]==2 and result["deadlock"]==result["errors"]==1
+    assert result["common"]==result["wins"]==1 and result["ties"]==result["losses"]==0
+    assert result["gap_pct"]==pytest.approx(-10.) and result["cmax_mean"]==95.
+
+
+def test_k2_depth_gnn_case_uses_existing_runner_and_cached_final_schedule(monkeypatch,k2_training_modules):
+    pipeline,training,search=k2_training_modules
+    item,_,_=_k2_tiny_teacher(pipeline)
+    model=search.make_ranker(with_feasibility=True)
+    checkpoint=dict(learning={"full_gnn":dict(selected_epoch=24)})
+    monkeypatch.setattr(pipeline,"_VALIDATION_MODELS",{2:(model,checkpoint)},raising=False)
+    calls=[]
+    def execute(split,name,taskset,seed,**options):
+        calls.append((split,name,taskset,seed,options))
+        return dict(status="FEASIBLE",iterations=3,termination_reason="MAX_ROUNDS",runtime_s=2.,native_cmax_s=10.,
+            coordination_calls=7,diagnostic=pipeline.base.json_text(dict(selected_epoch=24,final_scheduler_extra_calls=0)))
+    monkeypatch.setattr(training,"run_one",execute)
+    row=pipeline.validation_job((item,2,{}))
+    assert pipeline.complete_validation_row(row,item,2) and row["native_evaluations"]==7
+    assert len(calls)==1 and calls[0][:4]==("validation","tiny",item["taskset"],20261129)
+    assert "time_limit" not in calls[0][4] and "diagnose" not in calls[0][4]
+
+
+def test_k2_depth_real_windows_workers_load_hpc_model_and_run_tiny_native_case(monkeypatch,k2_training_modules):
+    import importlib
+    from concurrent.futures import ProcessPoolExecutor
+    from pathlib import Path
+    pipeline,_,_=k2_training_modules
+    project=pipeline.ROOT.parent/"DRL_HPC_TRAIN_PACKAGE/project"
+    monkeypatch.syspath_prepend(str(project/"scripts"))
+    runner=importlib.import_module("run_hga_k2_0p5m_train")
+    assert Path(runner.__file__).resolve()==(project/"scripts/run_hga_k2_0p5m_train.py").resolve()
+    item,_,_=_k2_tiny_teacher(runner)
+    jobs=[({**item,"name":f"toy_validation_{i}"},2,{}) for i in range(2)]
+    with ProcessPoolExecutor(max_workers=2,initializer=runner.validation_worker_init,
+            initargs=("gnn",{2:str(runner.MODEL)})) as pool:
+        futures=[pool.submit(runner.validation_job,job) for job in jobs]
+        rows=[future.result(timeout=180) for future in futures]
+    assert all(row["status"]=="FEASIBLE" and row["native_evaluations"]>0 for row in rows),[(r["status"],r["error"]) for r in rows]
+    assert all(runner.complete_validation_row(row,job[0],2) for row,job in zip(rows,jobs))
+    assert all(row["seed"]==20261129 for row in rows)
+
+
+def test_k2_depth_worker_startup_failure_is_not_a_completed_layout(monkeypatch,tmp_path,k2_training_modules):
+    from concurrent.futures import Future
+    from concurrent.futures.process import BrokenProcessPool
+    pipeline,_,_=k2_training_modules
+    monkeypatch.setattr(pipeline,"VALIDATION_RESULTS",tmp_path)
+    monkeypatch.setattr(pipeline,"validation_summary",lambda items:None)
+    monkeypatch.setattr(pipeline.base,"resource_info",lambda workers:dict(cpu_workers=1,memory_budget_mb=2048.))
+    class Pool:
+        def __init__(self,**kwargs):pass
+        def submit(self,*args):
+            future=Future();future.set_exception(BrokenProcessPool("initializer failed"));return future
+        def shutdown(self,**kwargs):pass
+    monkeypatch.setattr(pipeline,"ProcessPoolExecutor",Pool)
+    item=dict(name="not_executed",geometry_seed=1,atoms=4)
+    with pytest.raises(BrokenProcessPool):pipeline.validation_phase([item],"gnn",56)
+    assert pipeline.completed_validation([item],"gnn")=={}
+
+
 def test_k2_training_actual_3000_train_and_old_250_join(k2_training_modules):
     pipeline,_,_=k2_training_modules
     items=pipeline.load_inputs()
@@ -106,7 +309,12 @@ def test_k2_training_dimensions_and_legacy_checkpoint_load(k2_training_modules):
     old=search.make_ranker();new=search.make_ranker(with_feasibility=True)
     assert set(new.state_dict())-set(old.state_dict())=={"feasibility.weight","feasibility.bias"}
     assert sum(p.numel() for p in new.parameters())-sum(p.numel() for p in old.parameters())==273
-    restored,_=training.load_model("scale1000",path=pipeline.ROOT/"models/gnn_vns_br_atomic_16d_scale3000.pt")
+    from dataclasses import asdict
+    checkpoint=dict(gat_layers=2,training=dict(epochs=1),learning={"full_gnn":dict(selected_epoch=1)},
+        models={"full_gnn":old.state_dict()},normalization=asdict(search.FeatureConfig()),
+        settings=asdict(search.BRConfig()),node_features=search.NODE_FEATURES,robot_features=search.ROBOT_FEATURES,
+        edge_features=search.EDGE_FEATURES,edge_relations=search.EDGE_RELATIONS,action_features=search.ACTION_FEATURES)
+    restored,_=training.load_model("scale1000",checkpoint=checkpoint)
     assert restored.feasibility is None and restored.gat_layers==2
 
 
@@ -1218,103 +1426,14 @@ def test_scale_teacher_baseline_job_preserves_exact_native_configuration(monkeyp
         assert kw['candidate_evaluator'] is runner.priority_schedule and kw['fixed_taskset'] is ts
 
 
-def test_scale_teacher_gnn_reads_new_csv_and_best_native_teacher(monkeypatch,tmp_path):
-    import importlib
-    runner=_teacher_runner(monkeypatch);gnn=importlib.import_module('run_gnn_vns_br')
-    monkeypatch.setattr(runner,'HISTORICAL_RESULTS',tmp_path/'history')
-    monkeypatch.setattr(runner,'RESULTS',tmp_path/'recent')
-    monkeypatch.setattr(runner,'TEACHER_RESULTS',tmp_path/'new')
-    monkeypatch.setattr(gnn,'TEACHER_RESULTS',runner.TEACHER_RESULTS)
-    for method in ('wag_vns','hga'):
-        runner.append_row(method,_teacher_row(runner,method=method,value=100),directory=runner.HISTORICAL_RESULTS)
-        runner.append_row(method,_teacher_row(runner,method=method,value=80),directory=runner.TEACHER_RESULTS)
-        runner.append_row(method,dict(_teacher_row(runner,method=method,value=1),iterations=1),directory=runner.TEACHER_RESULTS)
-        runner.append_row(method,dict(_teacher_row(runner,'validation_A',method,value=1),split='validation'),directory=runner.TEACHER_RESULTS)
-    teachers=gnn.read_training_teachers()
-    assert len(teachers)==2 and {float(row['native_cmax_s']) for row in teachers.values()}=={80.}
 
 
-def test_scale_teacher_incomplete_coverage_stops_before_labels_and_training(monkeypatch,tmp_path):
-    import importlib
-    import pytest
-    from types import SimpleNamespace
-    runner=_teacher_runner(monkeypatch);gnn=importlib.import_module('run_gnn_vns_br')
-    rows,originals=_scale_teacher_fixture()
-    monkeypatch.setattr(gnn,'ROOT',tmp_path)
-    monkeypatch.setattr(gnn,'scale3000_tasksets',lambda:(rows,originals))
-    def coverage(method,targets):
-        missing=[sorted(targets)[0]]
-        return {},dict(method=method,missing=missing,duplicate_complete_keys=[],invalid_feasible_teachers=[])
-    monkeypatch.setattr(gnn,'teacher_coverage',coverage)
-    def forbidden(*a,**kw):raise AssertionError('missing coverage reached labels/training')
-    monkeypatch.setattr(gnn,'build_supervision',forbidden)
-    monkeypatch.setattr(gnn,'fit_training_normalization',forbidden)
-    monkeypatch.setattr(gnn,'train_ranker',forbidden)
-    args=SimpleNamespace(weights=tmp_path/'new.pt',dataset='scale1000',layouts=None)
-    with pytest.raises(ValueError,match='no labels/training started'):
-        gnn.train(args)
-    assert not args.weights.exists()
 
 
-def test_scale_teacher_full_training_passes_all_3000_and_accepts_complete_deadlocks(monkeypatch,tmp_path):
-    import importlib
-    import pytest
-    from types import SimpleNamespace
-    runner=_teacher_runner(monkeypatch);gnn=importlib.import_module('run_gnn_vns_br')
-    rows,originals=_scale_teacher_fixture()
-    monkeypatch.setattr(gnn,'ROOT',tmp_path)
-    monkeypatch.setattr(gnn,'scale3000_tasksets',lambda:(rows,originals))
-    def coverage(method,targets):
-        assert len(targets)==(3000 if method=='wag_vns' else 2000)
-        return {name:dict(status='DEADLOCK') for name in targets},dict(method=method,missing=[],duplicate_complete_keys=[])
-    monkeypatch.setattr(gnn,'teacher_coverage',coverage)
-    def normalization(dataset,*,tasksets):
-        assert dataset=='scale1000' and len(tasksets)==3000
-        return gnn.FeatureConfig()
-    monkeypatch.setattr(gnn,'fit_training_normalization',normalization)
-    def supervision(**kwargs):
-        assert kwargs['layouts'] is None and len(kwargs['tasksets'])==3000
-        assert kwargs['label_workers']==56
-        return [(name,None,None) for name,_ in kwargs['tasksets']],{}
-    monkeypatch.setattr(gnn,'build_supervision',supervision)
-    def train(examples,**kwargs):
-        import torch
-        assert torch.get_num_threads()==56
-        assert len(examples)==3000 and len({e[0] for e in examples})==3000
-        assert kwargs==dict(seed=20261126,epochs=24,variant='full_gnn')
-        raise RuntimeError('verified training call without executing training')
-    monkeypatch.setattr(gnn,'train_ranker',train)
-    args=SimpleNamespace(weights=tmp_path/'new.pt',dataset='scale1000',layouts=None,
-                         training_seed=20261126,epochs=24,variant='full_gnn',label_workers=56,train_threads=56)
-    with pytest.raises(RuntimeError,match='verified training call'):
-        gnn.train(args)
-    assert not args.weights.exists()
 
 
-def test_scale_teacher_gnn_existing_checkpoint_is_loaded_before_skipping(monkeypatch,tmp_path,capsys):
-    import importlib
-    from types import SimpleNamespace
-    _teacher_runner(monkeypatch);gnn=importlib.import_module('run_gnn_vns_br')
-    monkeypatch.setattr(gnn,'ROOT',tmp_path)
-    path=tmp_path/'existing.pt';path.write_bytes(b'existing model')
-    observed=[]
-    monkeypatch.setattr(gnn,'load_model',lambda dataset,variant,**kwargs:observed.append((dataset,variant,kwargs)))
-    gnn.train(SimpleNamespace(weights=path,dataset='scale1000',variant='full_gnn'))
-    assert observed==[('scale1000','full_gnn',dict(path=path))]
-    assert 'BR_TRAIN_ALREADY_SAVED' in capsys.readouterr().out
-    assert path.read_bytes()==b'existing model'
 
 
-def test_scale_teacher_gnn_interrupted_checkpoint_is_preserved_and_not_skipped(monkeypatch,tmp_path):
-    import importlib
-    import pytest
-    from types import SimpleNamespace
-    _teacher_runner(monkeypatch);gnn=importlib.import_module('run_gnn_vns_br')
-    monkeypatch.setattr(gnn,'ROOT',tmp_path)
-    path=tmp_path/'partial.pt';path.write_bytes(b'incomplete checkpoint')
-    with pytest.raises(ValueError,match='existing checkpoint is incomplete or invalid; file kept unchanged'):
-        gnn.train(SimpleNamespace(weights=path,dataset='scale1000',variant='full_gnn'))
-    assert path.read_bytes()==b'incomplete checkpoint'
 
 
 def test_scale_teacher_parallel_results_are_parent_written_and_errors_remain_retryable(monkeypatch):
@@ -1359,29 +1478,6 @@ def test_scale_teacher_cli_uses_56_workers_without_starting_solves(monkeypatch):
     assert observed==[(('wag_vns',),dict(workers=56,check_only=True))]
 
 
-def test_scale_teacher_gnn_requires_new_2000_coverage_after_old_1000_complete(monkeypatch,capsys):
-    import importlib
-    import json
-    import pytest
-    runner=_teacher_runner(monkeypatch);gnn=importlib.import_module('run_gnn_vns_br')
-    rows,originals=_scale_teacher_fixture()
-    ranked=sorted(rows,key=lambda item:(len(item[1].tasks),item[0]))
-    previous=set(originals)
-    for i in range(10):
-        group=[name for name,_ in ranked[i*300:(i+1)*300] if name not in originals]
-        previous.update(group[(2*k+1)*len(group)//192] for k in range(96))
-    assert len(previous)==1000
-    def coverage(method,targets):
-        done=set(targets) if method=='wag_vns' else previous
-        return {name:dict(status='DEADLOCK') for name in done},dict(method=method,target_layouts=len(targets),
-            complete_budget=len(done),missing=sorted(targets-done),duplicate_complete_keys=[])
-    monkeypatch.setattr(gnn,'teacher_coverage',coverage)
-    with pytest.raises(ValueError,match='no labels/training started'):
-        gnn.check_training_teachers(rows,originals)
-    summaries=[json.loads(line.split(' ',1)[1]) for line in capsys.readouterr().out.splitlines()
-               if line.startswith('BR_TEACHER_COVERAGE ')]
-    hga=next(s for s in summaries if s['method']=='hga')
-    assert hga['target_layouts']==2000 and hga['complete_budget']==1000 and len(hga['missing'])==1000
 
 
 def _solution():

@@ -73,8 +73,8 @@ def repair_tail(path):
 
 
 def cpu_limit(requested):
-    if not 1<=requested<=40:
-        raise ValueError('workers must be in 1..40')
+    if not 1<=requested<=56:
+        raise ValueError('workers must be in 1..56')
     return min(requested,os.cpu_count() or 1)
 
 
@@ -287,8 +287,8 @@ def select_layouts(history):
 
 def resource_info(requested):
     """Use the process allocation, not merely the machine-wide CPU count."""
-    if not 1 <= requested <= 40:
-        raise ValueError('workers must be in 1..40')
+    if not 1 <= requested <= 56:
+        raise ValueError('workers must be in 1..56')
     cpu_count = os.cpu_count() or 1
     affinity, cpu_model = cpu_count, platform.processor()
     available_mb = available_memory_mb()

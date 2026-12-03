@@ -1,9 +1,10 @@
-"""HGA-K2-only 0.5m TRAIN teachers, persisted action labels, and joint GNN training."""
+"""HGA-K2 0.5m teachers, persisted labels, GAT depth training and independent validation."""
 from __future__ import annotations
 
 import argparse
 from collections import Counter
 from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
+from concurrent.futures.process import BrokenProcessPool
 from contextlib import redirect_stdout
 from dataclasses import asdict
 import io
@@ -12,6 +13,7 @@ import math
 import os
 from pathlib import Path
 import signal
+from statistics import mean, median
 import sys
 import time
 
@@ -34,6 +36,8 @@ RESULTS=ROOT/"results/tcp_event_v1/hga_k2_0p5m_teachers"
 LABELS=ROOT/"data/gnn_rule_guided/hga_k2_0p5m"
 MODEL=ROOT/"models/tcp_event_v1/gnn_vns_br_hga_k2_0p5m.pt"
 SUMMARY=RESULTS/"summary.md"
+VALIDATION=TRAIN.with_name("validation.jsonl")
+VALIDATION_RESULTS=ROOT/"results/tcp_event_v1/hga_k2_0p5m_validation"
 LABEL_BATCH=40
 LIMIT=100000000
 TEACHER_FIELDS=("layout_id","geometry_seed","atomic_task_count","spacing_m","teacher",
@@ -46,12 +50,19 @@ TEACHER_FIELDS=("layout_id","geometry_seed","atomic_task_count","spacing_m","tea
 EPOCH_FIELDS=("epoch","train_loss","train_feasibility_loss","train_rank_loss","held_train_loss",
     "held_feasibility_loss","held_rank_loss","held_feasibility_accuracy","held_precision",
     "held_recall","held_f1","held_pair_accuracy","held_label_count","held_pair_count","max_gradient_norm")
+DEPTH_FIELDS=("gat_layers","best_epoch","train_loss","held_train_loss","held_feasibility_accuracy",
+    "held_precision","held_recall","held_f1","held_pair_accuracy","training_s","origin")
+VALIDATION_FIELDS=("method","gat_layers","split","layout_id","geometry_seed","spacing_m","atomic_task_count",
+    "seed","status","iterations","termination_reason","runtime_s","initialization_runtime_s","search_runtime_s",
+    "native_cmax_s","terminal_failure_reason","reference_calls","vnd_native_candidate_evaluations",
+    "native_evaluations","selected_epoch","parameters","scientific_configuration","scientific_parameters",
+    "evaluation_policy","scope_id","runtime_environment","worker_peak_rss_mb","error")
 
 
 def load_inputs(path=TRAIN,expected_count=3000):
     rows=[json.loads(line) for line in path.open(encoding="utf-8") if line.strip()]
     if len(rows)!=expected_count or len({row["layout_id"] for row in rows})!=expected_count:
-        raise ValueError("TRAIN count or unique layout IDs differ from 3000")
+        raise ValueError(f"{path.name}: expected {expected_count} distinct layouts")
     items=[]
     for raw in rows:
         base.check_spacing(raw,.5)
@@ -473,13 +484,364 @@ def write_summary(items,teachers=None,checkpoint=None):
     base.write_text(SUMMARY,"\n".join(lines)+"\n")
 
 
+def depth_model_path(depth):
+    if depth not in (1,2,3,4):raise ValueError("GAT depth must be 1..4")
+    return MODEL if depth==2 else MODEL.with_name(f"{MODEL.stem}_gat{depth}.pt")
+
+
+def load_depth_model(depth,reference=None):
+    training,search=learning_modules()
+    model,checkpoint=training.load_model("scale1000",path=depth_model_path(depth),gat_layers=depth)
+    learning=checkpoint["learning"]["full_gnn"]
+    if (checkpoint.get("teacher")!="HGA-K2" or checkpoint.get("dataset")!="scale1000_0p5m"
+        or checkpoint.get("teacher_parameters")!=asdict(SETTINGS) or not checkpoint.get("with_feasibility")
+        or checkpoint["training"].get("seed")!=TRAINING_SEED or checkpoint["training"].get("epochs")!=24
+        or learning.get("seed")!=TRAINING_SEED or learning.get("epochs")!=24
+        or learning.get("learning_rate")!=3.e-4 or checkpoint["settings"]!=asdict(search.BRConfig())):
+        raise ValueError(f"GAT-{depth} is not the prescribed HGA-K2 0.5m model; existing file preserved")
+    if reference is not None:
+        for key in ("normalization","settings","teacher_parameters","node_features","robot_features",
+                    "edge_features","edge_relations","action_features"):
+            if checkpoint[key]!=reference[key]:raise ValueError(f"GAT-{depth} differs from GAT-2: {key}")
+        for key in ("train_layouts","held_train_layouts","labelled_train_layouts","labelled_held_train_layouts",
+                    "positive_weight","training_positive_labels","training_negative_labels"):
+            if learning[key]!=reference["learning"]["full_gnn"][key]:
+                raise ValueError(f"GAT-{depth} uses different supervision: {key}")
+    return model,checkpoint
+
+
+def depth_training_row(depth,checkpoint):
+    learning=checkpoint["learning"]["full_gnn"]
+    best=next(row for row in learning["history"] if row["epoch"]==learning["selected_epoch"])
+    return dict(gat_layers=depth,best_epoch=learning["selected_epoch"],
+        **{key:best[key] for key in DEPTH_FIELDS if key in best},
+        training_s=checkpoint["training"]["training_s"],origin="reused_GAT2" if depth==2 else "trained_depth")
+
+
+def experiment_rows(stem):
+    return [row for path in experiment.result_paths(stem,VALIDATION_RESULTS) for row in read_csv(path)]
+
+
+def record_depth_training(depth,checkpoint):
+    if any(int(row["gat_layers"])==depth for row in experiment_rows("training_depths")):return
+    experiment.append_row("training_depths",depth_training_row(depth,checkpoint),directory=VALIDATION_RESULTS,
+        fieldnames=DEPTH_FIELDS,allow_shards=True)
+
+
+def train_depths_stage(items,threads):
+    _,reference=load_depth_model(2)
+    names=sorted(item["name"] for item in items)
+    learning=reference["learning"]["full_gnn"]
+    if (learning["train_layouts"]!=sorted(set(names)-set(names[::5]))
+        or learning["held_train_layouts"]!=names[::5]):raise ValueError("GAT-2 TRAIN cohort differs")
+    pending=[]
+    for depth in (2,1,3,4):
+        if depth_model_path(depth).exists():
+            _,checkpoint=load_depth_model(depth,reference)
+            record_depth_training(depth,checkpoint)
+            print("K2_GAT_MODEL_REUSED",depth,str(depth_model_path(depth)),flush=True)
+        else:pending.append(depth)
+    if not pending:return
+    examples,records,normalization=label_data(items)
+    if normalization!=reference["normalization"]:raise ValueError("saved TRAIN normalization differs from GAT-2")
+    training,search=learning_modules()
+    allocation=base.resource_info(threads);thread_count=allocation["cpu_workers"]
+    for depth in pending:
+        print("K2_GAT_TRAIN_START",depth,"threads",thread_count,flush=True)
+        started=time.perf_counter()
+        def report(record):
+            print("K2_GAT_EPOCH",depth,record["epoch"],record["train_loss"],record["held_train_loss"],flush=True)
+        with training._torch_threads(thread_count):
+            model,learning=search.train_feasibility_ranker(examples,layout_ids=names,seed=TRAINING_SEED,
+                epochs=24,learning_rate=3.e-4,gat_layers=depth,progress=None,epoch_callback=report)
+        seconds=time.perf_counter()-started
+        checkpoint={key:value for key,value in reference.items() if not key.startswith("inference_source_")}
+        checkpoint.update(gat_layers=depth,models={"full_gnn":model.state_dict()},learning={"full_gnn":learning},
+            training={**reference["training"],"training_s":seconds,"total_offline_s":seconds,
+                "training_threads":thread_count,"runtime_environment":allocation,
+                "offline_timing_scope":"GNN depth training; existing teacher and labels reused"})
+        training._save_training_checkpoint(depth_model_path(depth),checkpoint,model.state_dict(),examples[0][:3],gat_layers=depth)
+        _,checkpoint=load_depth_model(depth,reference)
+        record_depth_training(depth,checkpoint)
+        print("K2_GAT_TRAIN_DONE",depth,seconds,flush=True)
+
+
+def validation_inputs():
+    items=load_inputs(VALIDATION,expected_count=500)
+    train_rows=[json.loads(line) for line in TRAIN.open(encoding="utf-8") if line.strip()]
+    if {item["name"] for item in items}&{row["layout_id"] for row in train_rows}:
+        raise ValueError("independent VALIDATION overlaps TRAIN layout IDs")
+    if {item["geometry_seed"] for item in items}&{row["geometry_seed"] for row in train_rows}:
+        raise ValueError("independent VALIDATION repeats a TRAIN geometry seed")
+    return items
+
+
+def validation_row(item,depth,environment):
+    training,search=learning_modules() if depth else (None,None)
+    return dict.fromkeys(VALIDATION_FIELDS,"") | dict(method=f"GAT-{depth}" if depth else "HGA-K2",
+        gat_layers=depth or "",split="validation",layout_id=item["name"],geometry_seed=item["geometry_seed"],
+        spacing_m=.5,atomic_task_count=item["atoms"],seed=SEED,status="ERROR",iterations=0,
+        termination_reason="ERROR",runtime_s=0.,parameters=base.json_text(asdict(search.BRConfig() if depth else SETTINGS)),
+        scientific_configuration=CONFIG.configuration_id,scientific_parameters=base.json_text(CONFIG.scientific_mapping()),
+        scope_id=SCOPE.scope_id,evaluation_policy=SCOPE.reference_scheduler_policy_id,
+        runtime_environment=base.json_text(environment))
+
+
+def validation_worker_init(kind,paths):
+    base.worker_init()
+    global _VALIDATION_MODELS
+    _VALIDATION_MODELS={}
+    if kind=="gnn":
+        import torch
+        torch.set_num_threads(1);torch.set_num_interop_threads(1)
+        training,_=learning_modules()
+        for depth,path in paths.items():
+            _VALIDATION_MODELS[depth]=training.load_model("scale1000",path=Path(path),gat_layers=depth)
+        # Reuse the existing synthetic compiler warm-up. Otherwise a fresh
+        # process can spend the entire unchanged 5s initialization window
+        # compiling before it tries any VALIDATION route.
+        training._initialization_warmup()
+
+
+def validation_job(job):
+    item,depth,environment=job
+    row=validation_row(item,depth,environment);started=time.perf_counter()
+    try:
+        if not depth:
+            result=teacher_job(item,environment)
+            row.update({key:result[key] for key in VALIDATION_FIELDS if key in result})
+            if result["status"]=="INCOMPLETE":row["termination_reason"]="INCOMPLETE"
+            if result["status"]=="NO_FEASIBLE_AFTER_FULL_BUDGET":
+                if result["terminal_failure_reason"]=="numeric_failure":row["status"]="NUMERIC_FAILURE"
+                else:row.update(status="ERROR",termination_reason="ERROR",error="Unclassified terminal TCP failure: "+result["terminal_failure_reason"])
+        else:
+            training,_=learning_modules()
+            model,checkpoint=_VALIDATION_MODELS[depth]
+            with open(os.devnull,"w") as sink,redirect_stdout(sink):
+                result=training.run_one("validation",item["name"],item["taskset"],SEED,
+                    dataset="scale1000",source="scale1000_0p5m",model=model,checkpoint=checkpoint,
+                    trial="hga_k2_gat_depths")
+            detail=json.loads(result["diagnostic"])
+            row.update(status=result["status"],iterations=result["iterations"],termination_reason=result["termination_reason"],
+                runtime_s=result["runtime_s"],native_cmax_s=result["native_cmax_s"] if result["status"]=="FEASIBLE" else "",
+                native_evaluations=result["coordination_calls"],selected_epoch=detail["selected_epoch"],
+                terminal_failure_reason="" if result["status"]=="FEASIBLE" else result["status"],error="")
+    except Exception as error:
+        row.update(status="ERROR",termination_reason="ERROR",error=repr(error),runtime_s=time.perf_counter()-started,
+            native_cmax_s="")
+    row["worker_peak_rss_mb"]=base.peak_working_set_mb()
+    return row
+
+
+def complete_validation_row(row,item,depth):
+    try:
+        if any(str(row[key])!=str(value) for key,value in dict(layout_id=item["name"],geometry_seed=item["geometry_seed"],
+            atomic_task_count=item["atoms"],seed=SEED,split="validation",method=f"GAT-{depth}" if depth else "HGA-K2").items()):return False
+        expected=asdict(learning_modules()[1].BRConfig() if depth else SETTINGS)
+        if (float(row["spacing_m"])!=.5 or json.loads(row["parameters"])!=expected
+            or int(row.get("gat_layers") or 0)!=depth or row["scientific_configuration"]!=CONFIG.configuration_id
+            or json.loads(row["scientific_parameters"])!=CONFIG.scientific_mapping()
+            or row["scope_id"]!=SCOPE.scope_id or row["evaluation_policy"]!=SCOPE.reference_scheduler_policy_id
+            or not math.isfinite(float(row["runtime_s"])) or float(row["runtime_s"])<0):return False
+        if row["status"]=="ERROR":
+            return bool(row["error"]) and row["termination_reason"]=="ERROR" and not row["native_cmax_s"]
+        if row["status"] not in ("FEASIBLE","DEADLOCK","INFEASIBLE","NUMERIC_FAILURE"):return False
+        if not depth and (int(row["iterations"])!=200000 or row["termination_reason"]!="ITERATION_LIMIT"):return False
+        if depth and (int(row["iterations"])<0 or not row["termination_reason"]):return False
+        if row["status"]=="FEASIBLE":return math.isfinite(float(row["native_cmax_s"])) and float(row["native_cmax_s"])>0
+        return not row["native_cmax_s"]
+    except (KeyError,ValueError,TypeError,OverflowError):return False
+
+
+def completed_validation(items,kind):
+    by_name={item["name"]:item for item in items};completed={}
+    for row in experiment_rows("hga_k2" if kind=="hga" else "gnn_depths"):
+        name=row.get("layout_id")
+        try:depth=int(row.get("gat_layers") or 0)
+        except (TypeError,ValueError):continue
+        if name in by_name and depth in ((0,) if kind=="hga" else (1,2,3,4)) and complete_validation_row(row,by_name[name],depth):
+            completed[depth,name]=row
+    return completed
+
+
+def reuse_hga_validation_history(items,completed):
+    by_name={item["name"]:item for item in items}
+    for path in sorted(RESULTS.parent.rglob("*.csv")):
+        if path.is_relative_to(VALIDATION_RESULTS):continue
+        for old in read_csv(path):
+            name=old.get("layout_id")
+            if name not in by_name or (0,name) in completed or old.get("init_mode")!="original":continue
+            required=("geometry_seed","atomic_task_count","spacing_m","seed","parameters","scientific_parameters",
+                "scientific_configuration","scope_id","evaluation_policy","iterations","termination_reason","runtime_s","status")
+            if any(not old.get(key) for key in required):continue
+            try:cap=json.loads(old["parameters"]).get("vnd_tcp_candidate_cap")
+            except (ValueError,TypeError):continue
+            if cap!=2:continue
+            row=validation_row(by_name[name],0,{})
+            row.update({key:old[key] for key in VALIDATION_FIELDS if key in old})
+            row.update(method="HGA-K2",gat_layers="",split="validation")
+            if row["status"]=="NO_FEASIBLE_AFTER_FULL_BUDGET":
+                reason=old.get("terminal_failure_reason")
+                row["status"]="DEADLOCK" if reason=="dispatch_deadlock" else "INFEASIBLE" if reason=="initial_tcp_conflict" else row["status"]
+            if row["status"]!="ERROR" and complete_validation_row(row,by_name[name],0):
+                experiment.append_row("hga_k2",row,directory=VALIDATION_RESULTS,fieldnames=VALIDATION_FIELDS,allow_shards=True)
+                completed[0,name]=row
+                print("K2_VALIDATION_HISTORY_REUSED",name,str(path),flush=True)
+
+
+def validation_phase(items,kind,workers):
+    depths=(0,) if kind=="hga" else (1,2,3,4)
+    completed=completed_validation(items,kind)
+    if kind=="hga":reuse_hga_validation_history(items,completed)
+    pending=[(item,depth) for item in items for depth in depths if (depth,item["name"]) not in completed]
+    if not pending:
+        print("K2_VALIDATION_REUSED",kind,len(completed),flush=True);return True
+    environment=base.resource_info(workers)
+    environment["timing"]=("per-run wall time including initialization/search; excludes process startup and existing synthetic compiler warm-up"
+        if kind=="gnn" else "result.actual_runtime; cold JIT included in first job per worker")
+    peak=max((float(row["worker_peak_rss_mb"]) for row in completed.values() if row.get("worker_peak_rss_mb")),default=None)
+    chosen=base.worker_count(environment,peak);limit=chosen
+    paths={depth:str(depth_model_path(depth)) for depth in depths if depth}
+    print("K2_VALIDATION_START",kind,"pending",len(pending),"workers",chosen,base.json_text(environment),flush=True)
+    pool=ProcessPoolExecutor(max_workers=chosen,initializer=validation_worker_init,initargs=(kind,paths))
+    pending=iter(pending);active={};exhausted=False;stopping=False
+    try:
+        while not exhausted or active:
+            try:
+                while not exhausted and len(active)<chosen:
+                    item_depth=next(pending,None)
+                    if item_depth is None:exhausted=True;break
+                    item,depth=item_depth
+                    active[pool.submit(validation_job,(item,depth,dict(environment,workers_at_submission=chosen)))]=item_depth
+                if not active:break
+                ready,_=wait(active,timeout=30.,return_when=FIRST_COMPLETED)
+                if not ready:print("K2_VALIDATION_WAIT",kind,len(completed),"/",len(items)*len(depths),flush=True)
+                for future in ready:
+                    item,depth=active[future]
+                    try:row=future.result()
+                    except BrokenProcessPool:raise  # No completed case exists when worker startup failed.
+                    except Exception as error:
+                        row=validation_row(item,depth,environment);row["error"]=repr(error)
+                    if row["layout_id"]!=item["name"] or int(row.get("gat_layers") or 0)!=depth:
+                        raise RuntimeError("validation worker returned another layout/depth")
+                    experiment.append_row("hga_k2" if kind=="hga" else "gnn_depths",row,
+                        directory=VALIDATION_RESULTS,fieldnames=VALIDATION_FIELDS,allow_shards=True)
+                    active.pop(future)
+                    if complete_validation_row(row,item,depth):completed[depth,item["name"]]=row
+                    if row.get("worker_peak_rss_mb"):
+                        peak=max(peak or 0.,float(row["worker_peak_rss_mb"]));chosen=min(limit,base.worker_count(environment,peak))
+                    print("K2_VALIDATION_SAVED",row["method"],item["name"],row["status"],len(completed),flush=True)
+            except KeyboardInterrupt:
+                stopping=True;exhausted=True
+                for future in list(active):
+                    if future.cancel():active.pop(future)
+                print("K2_VALIDATION_STOP: saving in-flight results",flush=True)
+    finally:
+        pool.shutdown(wait=True,cancel_futures=True)
+        validation_summary(items)
+    if stopping:return False
+    if len(completed)!=len(items)*len(depths):raise RuntimeError("incomplete validation remains; saved outcomes are retained")
+    return True
+
+
+def validation_metrics(rows,baseline):
+    feasible=[row for row in rows if row["status"]=="FEASIBLE"]
+    values=[float(row["native_cmax_s"]) for row in feasible]
+    times=[float(row["runtime_s"]) for row in rows]
+    common=[(float(row["native_cmax_s"]),float(baseline[row["layout_id"]]["native_cmax_s"])) for row in feasible
+            if row["layout_id"] in baseline and baseline[row["layout_id"]]["status"]=="FEASIBLE"]
+    wins=sum(a<b and not math.isclose(a,b,rel_tol=1.e-9,abs_tol=1.e-7) for a,b in common)
+    ties=sum(math.isclose(a,b,rel_tol=1.e-9,abs_tol=1.e-7) for a,b in common)
+    return dict(completed=len(rows),feasible=len(feasible),deadlock=sum(row["status"]=="DEADLOCK" for row in rows),
+        errors=sum(row["status"]=="ERROR" for row in rows),
+        infeasible=sum(row["status"]=="INFEASIBLE" for row in rows),numeric=sum(row["status"]=="NUMERIC_FAILURE" for row in rows),
+        feasible_rate=len(feasible)/len(rows) if rows else None,
+        cmax_mean=mean(values) if values else None,cmax_median=median(values) if values else None,
+        runtime_mean=mean(times) if times else None,runtime_median=median(times) if times else None,
+        common=len(common),wins=wins,ties=ties,losses=len(common)-wins-ties,
+        gap_pct=100*mean((a-b)/b for a,b in common) if common else None)
+
+
+def validation_summary(items):
+    hga=completed_validation(items,"hga");gnn=completed_validation(items,"gnn")
+    baseline={name:row for (_,name),row in hga.items()}
+    lines=["# HGA-K2 0.5m：GAT深度训练与独立VALIDATION", "",
+        f"独立0.5m验证输入 {len(items)}/500，seed={SEED}，使用全部排样。",
+        "仅复用现有3000例K2教师、75个标签分片及GAT-2；5个缺失路线的TRAIN保留为空标签记录。",
+        "原始0.3m和0.5m的TRAIN/VALIDATION/TEST均保留，TEST不参与本阶段。", "",
+        "## 模型训练", "", "| 深度 | 状态 | 最佳epoch | 训练损失 | 内部留出损失 | F1 | Pairwise准确率 | 训练秒 |",
+        "|---|---|---:|---:|---:|---:|---:|---:|"]
+    def show(value):return "—" if value is None else f"{value:.4f}"
+    reference=None
+    for depth in (2,1,3,4):
+        if depth_model_path(depth).exists():
+            _,checkpoint=load_depth_model(depth,reference)
+            if depth==2:reference=checkpoint
+            row=depth_training_row(depth,checkpoint)
+            lines.append(f"| GAT-{depth} | {'已完成并复用' if depth==2 else '已完成'} | {row['best_epoch']} | "
+                +" | ".join(show(row[key]) for key in ("train_loss","held_train_loss","held_f1","held_pair_accuracy","training_s"))+" |")
+        else:lines.append(f"| GAT-{depth} | 尚未训练 | — | — | — | — | — | — |")
+    lines.extend(["", "## 独立验证结果", "",
+        "| 方法 | 完成/500 | FEASIBLE | 可行率 | DEADLOCK | INFEASIBLE | NUMERIC_FAILURE | ERROR | 可行Cmax均值/中位数 | 运行秒均值/中位数 |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---|---|"])
+    metrics={}
+    for depth in (0,1,2,3,4):
+        rows=list(hga.values()) if depth==0 else [row for (d,_),row in gnn.items() if d==depth]
+        m=validation_metrics(rows,baseline);metrics[depth]=m
+        rate="—" if m["feasible_rate"] is None else f"{100*m['feasible_rate']:.2f}%"
+        lines.append(f"| {'HGA-K2' if depth==0 else f'GAT-{depth}'} | {m['completed']}/500 | {m['feasible']} | {rate} | "
+            f"{m['deadlock']} | {m['infeasible']} | {m['numeric']} | {m['errors']} | "
+            f"{show(m['cmax_mean'])}/{show(m['cmax_median'])} | {show(m['runtime_mean'])}/{show(m['runtime_median'])} |")
+    lines.extend(["", "| 深度 | 与HGA-K2共同可行 | Cmax胜/平/负 | 平均配对Cmax变化 |",
+        "|---|---:|---|---:|"])
+    for depth in (1,2,3,4):
+        m=metrics[depth]
+        lines.append(f"| GAT-{depth} | {m['common']} | {m['wins']}/{m['ties']}/{m['losses']} | {show(m['gap_pct'])} |")
+    lines.extend(["", "配对变化=100×mean((GNN Cmax−HGA-K2 Cmax)/HGA-K2 Cmax)，负数表示改善。仅比较相同排样且双方可行的真实Cmax。",
+        "可行率按已保存完整尝试数计算；ERROR单列，不能当作派工死锁。失败Cmax为空，未完成/中断任务不计为完成。",
+        "运行时间为各排样实际墙钟时间，均值/中位数包含已记录的失败尝试；GNN先复用既有合成小例编译预热，初始化/推理/搜索计时不含进程启动和预热，HGA首任务含冷JIT。资源与口径保存在CSV，不据此声称同预算加速。",
+        "HGA-K2：original初始化、200000有效子代、累计VND TCP cap=2；GNN：当前BRConfig和initialize_feasible，保留有限时间/轮次预算。",
+        "每个进程Numba/BLAS/Torch单线程，最多56个进程；三个新增深度顺序训练，单个优化器使用实际分配的最多56线程。",
+        "CSV按方法/深度、layout_id、geometry_seed、seed、科学配置和参数恢复。已完成失败（含ERROR）保留并跳过；中断且没有完整记录的组合才补算。",
+        "旧0.3m四个scale3000模型、深度验证及死锁诊断CSV和专属训练/验证/诊断入口与CMD已清理，通用GNN、初始化与TCP逻辑保留。",
+        "新增深度未完成最终checkpoint时重启会复用标签重训该深度，已完成深度和GAT-2不会重训。",
+        "不足500例时表格仅表示当前进度，不能用于正式深度优劣结论。"])
+    VALIDATION_RESULTS.mkdir(parents=True,exist_ok=True)
+    base.write_text(VALIDATION_RESULTS/"summary.md","\n".join(lines)+"\n")
+    return metrics
+
+
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--stage",choices=("audit","teachers","labels","train","summary","all"),default="audit")
-    parser.add_argument("--workers",type=int,default=40)
-    parser.add_argument("--train-threads",type=int,default=40)
+    parser.add_argument("--stage",choices=("audit","teachers","labels","train","summary","all",
+        "train-depths","validate","validation-summary","depth-audit","depth-all"),default="audit")
+    parser.add_argument("--workers",type=int,default=56)
+    parser.add_argument("--train-threads",type=int,default=56)
     args=parser.parse_args()
     base.cpu_limit(args.workers);base.cpu_limit(args.train_threads)
+    if args.stage in ("train-depths","validate","validation-summary","depth-audit","depth-all"):
+        validation=validation_inputs()
+        if args.stage in ("train-depths","depth-all"):
+            train_depths_stage(load_inputs(),args.train_threads)
+        if args.stage=="depth-audit":
+            items=load_inputs();teachers=read_teachers(items)
+            if len(teachers)!=3000:raise ValueError("complete prescribed K2 teachers are missing; no regeneration is performed")
+            examples,records,normalization=label_data(items)
+            _,reference=load_depth_model(2)
+            if normalization!=reference["normalization"]:raise ValueError("saved label normalization differs")
+            record_depth_training(2,reference)
+            print("K2_DEPTH_DATA_READY",base.json_text(dict(train=len(items),validation=len(validation),
+                teachers=len(teachers),label_shards=len(label_batches(items)),label_states=len(examples),
+                empty_label_layouts=[r["layout_id"] for r in records if not r["examples"]],
+                environment=base.resource_info(args.workers))),flush=True)
+        if args.stage in ("validate","depth-all"):
+            _,reference=load_depth_model(2)
+            for depth in (1,3,4):load_depth_model(depth,reference)
+            if not validation_phase(validation,"hga",args.workers):return 130
+            if not validation_phase(validation,"gnn",args.workers):return 130
+        validation_summary(validation)
+        print("K2_DEPTH_STAGE_DONE",args.stage,str(VALIDATION_RESULTS),flush=True)
+        return 0
     items=load_inputs()
     audit=old_route_audit(items)
     print("K2_0P5_TRAIN_AUDIT",base.json_text(dict(records=len(items),old_selected=audit["selected"],

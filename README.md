@@ -1,5 +1,15 @@
 # 双滑轨四机器人焊缝分配与排序
 
+## 当前阶段：HGA-K2 0.5m GAT深度与500例独立验证
+
+唯一教师为已完成的HGA-K2：3000例、75个持久化标签分片，5个无路线TRAIN保留。现有GAT-2直接复用，只新增GAT-1/3/4；hidden=64、heads=4、联合BCE+Pairwise、seed=20261126、24轮、2400/600按layout_id划分不变。
+统一入口为`scripts/run_hga_k2_0p5m_train.py`；`run_gnn_vns_br.py`保留K2监督、检查点、当前推理和已验证初始化的共享函数，旧0.3m WAG/HGA深度训练、验证、Bootstrap及547例诊断入口已移除。
+独立输入为`data/weld_layout/scale1000_0p5m/validation.jsonl`全部500例，验证seed=20261129。HGA-K2保持200000有效子代，四种GAT运行当前BRConfig与initialize_feasible，直接复用原生数组，不追加调度。
+结果为`results/tcp_event_v1/hga_k2_0p5m_validation/{training_depths.csv,hga_k2.csv,gnn_depths.csv,summary.md}`。训练、独立验证的实际完成数以summary为准，不以入口就绪代替完成。
+现有HPC包内执行`commands\run_hga_k2_0p5m.cmd all`；分阶段支持`train-depths`、`validate`、`summary`和`--check-only`，最多56个实际获分配的CPU进程或训练线程。完整说明见包根README_HPC_CMD.md。
+旧0.3m四个scale3000模型、深度结果和诊断CSV已作废并清理。`data/weld_layout/scale1000/`及`scale1000_0p5m/`的TRAIN/VALIDATION/TEST原始数据完整保留，TEST不参与本阶段。
+
+
 当前研究路线：**固定拆分 → 四机器人任务分配 → 连续原子任务合并 → 焊缝排序及方向 → 调度评价**。
 
 | 方法 | 定位 |
@@ -149,32 +159,10 @@ M1也可沿已有原子边界迁移合并作业的端部原子，再按新归属
 
 ## 数据、结果与执行
 
-平台Excel读取、几何转换与原有哈希校验集中在 `src/mrta_data/platform_instances.py`；workbook/family角色与访问检查集中在 `src/mrta_data/dataset_split.py`。`data/manifests/`采用中性文件名；已保存的身份字段、历史几何路径和哈希保持原样。仓库外`../ppo`仅作为历史几何数据及生成工具的来源，现有算法不调用其中的训练代码。
-
-- 原始排样：`data/weld_layout/{train,validation,test}.jsonl`；scale1000排样：`data/weld_layout/scale1000/`。
-- WAG/HGA固定任务入口：[scripts/run_fixed_taskset_experiment.py](scripts/run_fixed_taskset_experiment.py)。
-- 当前GNN模型：`models/gnn_vns_br*.pt`；owner-cf仅保留反事实历史证据。
-- 固定任务及原始结果：[results/fixed_euclidean_split/](results/fixed_euclidean_split/)，现有3000排样教师：`results/native_priority/scale3000_teachers/`。
-- GNN-VNS-BR统一入口：[scripts/run_gnn_vns_br.py](scripts/run_gnn_vns_br.py)。
-- 完整实测、配对Cmax变化及失败记录：[现有实验报告](docs/FIXED_EUCLIDEAN_SPLIT_EXPERIMENT.md)。
-- 原生Cmax与调度边界：[原生Cmax重构报告](docs/UNIFIED_NATIVE_CMAX_REPORT.md)；动态拆分历史报告仅保存在[归档目录](docs/archive/dynamic_split/)。
-
-准备检查和小规模监督学习使用同一入口；`--layouts`只接受不重复且实际存在的TRAIN排样ID。省略该参数才遍历全部TRAIN，Pilot必须显式指定8个排样，不执行全量训练或VALIDATION/TEST。
-
-```powershell
-& 'D:\pybullet_test\.venv\Scripts\python.exe' -B -u -X utf8 scripts/run_gnn_vns_br.py prepare --dataset scale1000
-& 'D:\pybullet_test\.venv\Scripts\python.exe' -B -u -X utf8 scripts/run_gnn_vns_br.py train --dataset scale1000 --variant full_gnn --epochs 24 --training-seed 20261126 --layouts train_12 train_04 train_27 train_35 train_36 train_29 train_28 train_14 --weights models/gnn_vns_br_atomic_16d_pilot.pt
-```
-
-入口默认使用--dataset scale1000。该路径现有TRAIN/VALIDATION/TEST分别为3000/500/500条，TRAIN包含原始40个排样，不重复计为3040个。逐条读取并通过原generate_taskset转换。Pilot从原始40个TRAIN按固定原子任务数量覆盖低、中、高规模，复用既有教师，不生成排样、不补跑WAG/HGA，也不保存单独Pairwise标签文件。训练结束只报告本轮训练记录并验证checkpoint重新加载，不自动调用validation、test或validation_admission。
-
-历史VALIDATION矩阵为原始10排样×3种子×3模型，以及新100排样×1种子的Full GNN。旧B32终评不能与新原生结果配对。后续原生口径输出路径为results/native_priority/fixed_euclidean_split/与results/native_priority/new_dataset_final/，按数据、排样、种子和模型复用完整记录，包括完整失败记录；本轮未创建这些结果CSV。既有准入判断只读取新口径结果，不将历史B32基线混入比较。
-
-既有WAG/HGA和旧23维VALIDATION不重跑。此前3条TRAIN Smoke仍保存在results/new_dataset_final/gnn_vns_br_edgeaware.csv；历史数据直接查阅旧CSV和既有实验报告。当前summary打印原生路径中的汇总，不重写历史报告。
-
-旧动态拆分搜索入口、专用算法模块、模型、结果和训练数据已经移除；历史报告集中归档，不再作为正式运行入口。旧SA-OI-ALNS、LNS、JRRB及其逐候选评价/统计框架也已删除。固定构造仍需要的联合插入与方向邻域原语已整合进`src/mrta_search/gnn_constructor.py`；方向优化模块继续服务WAG/HGA公共评价和原生调度器。固定模式只通过`generate_taskset()`取得不可变的原子边界，机器人迁移、连续原子合并、焊缝排序、方向和调度优化均不得重新选择父焊缝拆分模式。
-
-当前在线时间包含初始化、GNN推理、原生候选评价和结果封装，最终不再追加B32。离线样本生成和训练时间单列。新增文件均位于DRL分类目录，单文件小于100MB；不生成训练样本副本、额外调度器、hash、manifest或实验身份体系。
+原始排样、固定任务转换和机器人硬资格约束均沿用当前实现。0.3m与0.5m原始TRAIN/VALIDATION/TEST均保留。
+当前GNN只使用`data/weld_layout/scale1000_0p5m/train.jsonl`、`data/gnn_rule_guided/hga_k2_0p5m/labels_*.pt`及`models/tcp_event_v1/gnn_vns_br_hga_k2_0p5m*.pt`。教师CSV保存在`results/tcp_event_v1/hga_k2_0p5m_teachers/`。
+本阶段只运行现有K2入口的`train-depths`、`validate`和`validation-summary`，不调用旧WAG/HGA标签生成、教师实验或初始化诊断入口。
+下列Pilot及历史B32文字仅为历史记录，不作新0.5m模型的权重、调度口径或对照。独立验证只在共同可行排样上比较真实native Cmax，失败Cmax为空。
 
 ## 16维动作监督学习Pilot（本机实测）
 
@@ -201,141 +189,6 @@ M1也可沿已有原子边界迁移合并作业的端部原子，再按新归属
 新VALIDATION：Full GNN的B32可行数为88/100，平均/中位Cmax为5839.28/5792.97秒，中位在线耗时5.70秒。
 Cmax仅汇总B32可行结果，运行时间包含失败运行；全部记录保存在新CSV。
 原始VALIDATION准入：未通过；已保存TEST记录0条。配对差异、初始改善、失败详情及训练记录见[现有实验报告](docs/FIXED_EUCLIDEAN_SPLIT_EXPERIMENT.md)。
-
-## 3000 TRAIN 教师与离线 HPC 入口
-
-`scripts/run_fixed_taskset_experiment.py scale3000-teachers --method wag_vns --workers 56`
-读取已有的 3000 个 TRAIN，固定拆分仍调用 `generate_taskset()`。HGA 使用
-`--method hga`，包含原始 40 个 TRAIN，按原子任务数排序分十层；每层保留旧的
-96 个非原始排样，再从未选排样中均匀补选 100 个，共 2000 个。旧的 1000 个选择
-完整保留，已有完整预算结果继续复用。`--method both` 顺序执行两个算法。
-WAG 保持 500 轮，HGA 保持 200000 个有效子代和 ROUTE_CYCLE VND；每个子进程
-及 NumPy/Numba/BLAS 线程数为 1。`--check-only` 只检查输入、选择和覆盖，不启动求解。
-教师批处理默认使用一个 ProcessPoolExecutor，最多 56 个进程并行，每进程 1 个计算线程。
-WAG 和 HGA 顺序执行；可用 `--workers` 在 1～61 范围内调整 Windows 并发。
-不使用多个进程池或处理器组绑定。
-
-结果保存到 `results/native_priority/scale3000_teachers/{wag_vns,hga}.csv`；必要时续写
-`wag_vns_002.csv` 等小于 100MB 的分片。父进程逐条写入并 flush，断点恢复先移除
-未写完的最后一行。按排样复用当前 adapter 的完整历史和已有原生结果，完整 DEADLOCK
-也跳过，ERROR/INCOMPLETE 可重试。不同历史 seed 优先选完整 FEASIBLE 中 native_cmax_s
-最低的记录。新排样 seed 为排序后的全体 TRAIN 序号加 20261110，两种算法一致。
-
-`scripts/run_gnn_vns_br.py teacher-check --dataset scale1000` 检查 WAG 3000/HGA 2000
-完整预算覆盖；缺失 ID、重复完成键或无效 FEASIBLE 教师会明确报错。完整训练使用
-`train --dataset scale1000 --variant full_gnn --epochs 24 --training-seed 20261126 --label-workers 56 --train-threads 56 --weights models/gnn_vns_br_atomic_16d_scale3000.pt`，
-不传 `--layouts`。训练前执行相同覆盖检查，合并历史、既有原生及新分片教师，
-只采用有限正 native_cmax_s、完整四机器人路线/方向和正确预算的 TRAIN FEASIBLE 方案。
-若某个 TRAIN 未产生有效 Pairwise 样本也会明确停止；不静默把全量训练缩为部分排样。
-网络、16 维动作、原生评价和当前监督方法保持不变；标签仍只存内存。
-
-监督样本按排样分给一个最多 56 进程的池，每个工作进程的 Numba/PyTorch/BLAS 线程为 1。
-父进程只读取一次 TRAIN 和教师，每次派发单个排样及其教师；图与比较对通过 NumPy 数组传回，
-按输入排样顺序汇总。标签池完全退出后，单个模型优化进程使用 56 个 CPU 线程。
-两项 CLI 默认均为 56，`--workers` 是 `--label-workers` 的别名；可单独降低 `--train-threads`。
-56 线程不保证比少量线程更快，尤其是小图；它不代表同时训练 56 份模型。
-
-标签随机种子为 training_seed 加所选 TRAIN layout_id 排序后的零基序号，
-使本版串行和并行标签一致；它与旧版共享一个全局串行随机流的样本不保证逐项一致。
-离线初始化保留原有最多 6 次构造尝试，不因工作进程启动/JIT 竞争耗时而提前截断；
-在线搜索的时间上限保持原样。每个排样完成即显示累计数量，等待时每 10 秒显示进度。
-工作进程失败会停止训练；Ctrl+C 取消待运行任务并等待在途任务清理。
-中途标签和优化器只在内存，最终模型保存前中断会从标签阶段重新开始，WAG/HGA CSV 继续复用。
-已有模型先由当前 load_model 读取后跳过，损坏或未写完的模型明确报错并保留原文件。
-
-本机仅运行针对性测试、少量排样的真实 Windows 多进程及单步优化验证，不启动全量
-基线或监督训练。离线交付见同级 `DRL_HPC_TRAIN_PACKAGE/README_HPC_CMD.md`。
-
-## HPC 完成结果回迁（2026-11-28）
-
-HPC 已完成的结果按用途复制到现有目录，迁移包内源文件保留，仅新增已确认必要的 4 个文件。
-
-|分类|本项目内文件|字节数|内容|
-|---|---|---:|---|
-|模型|models/gnn_vns_br_atomic_16d_scale3000.pt|279396|Full GNN 权重、归一化、训练设置和完整逐轮记录|
-|WAG 教师|results/native_priority/scale3000_teachers/wag_vns.csv|99974548|2781 个新增 TRAIN 结果|
-|WAG 教师续片|results/native_priority/scale3000_teachers/wag_vns_002.csv|6036181|167 个新增 TRAIN 结果，现有读取入口自动合并|
-|HGA 教师|results/native_priority/scale3000_teachers/hga.csv|66948552|1958 个新增 TRAIN 结果|
-
-4 个文件总计 173238677 字节，逐字节核对与源文件一致，单文件均小于 100000000 字节，保持原格式，无需压缩。
-TRAIN 数据与必要历史结果原已齐全，继续复用现有 52 个 WAG、42 个 HGA 结果。合并后 WAG 覆盖 3000 个、HGA 覆盖 2000 个 TRAIN，全部 FEASIBLE，DEADLOCK/INFEASIBLE/NUMERIC_FAILURE 均为 0，缺失和重复完成键均为空。
-
-模型完成 24 轮，保存内部留出损失最小的第 23 轮，参数数为 27993；2400 个 TRAIN 排样用于优化，600 个完整 TRAIN 排样内部留出，集合不交叉。共生成 14162 个监督图和 3622757 对比较。选中轮的训练损失为 0.2956300426，内部留出损失为 0.2999727236，内部留出 Pairwise 准确率为 86.7329%；这些指标不是 VALIDATION/TEST 泛化结果。
-HPC 总离线耗时 5493.740272 秒（约 91.56 分钟），其中模型训练 5177.084110 秒（约 86.28 分钟），使用 56 个标签进程、模型训练 56 线程。样本和优化器未另存文件，训练信息已包含在同一模型中。
-
-模型已通过本项目默认 `load_model('scale1000', 'full_gnn')` 读取，参数全部有限；教师由现有 `teacher-check --dataset scale1000` 入口检查覆盖、预算及路线结构，不重新运行 WAG/HGA 或全量训练。
-
-## GAT 深度敏感性与独立 VALIDATION
-
-`BottleneckGAT` 支持 1/2/3/4 层，逐层 64 维、4 heads，保留原有 `layer1`/`layer2` 参数名、投影、反馈嵌入、边处理和评分头。旧 checkpoint 缺少 `gat_layers` 时按 2 层加载。其他控制模型不参与层数扩展。
-
-`depth-train --dataset scale1000 --depths 1 3 4 --epochs 24 --training-seed 20261126 --label-workers 56 --train-threads 56` 使用现有 3000 TRAIN 和教师，一次生成内存标签，依次训练三个新深度；保持现有 2400/600 排样划分和全部训练/候选设置，并核对两层记录中的监督生成设置和普通统计。
-已有两层模型直接复用。新模型分别保存为 `models/gnn_vns_br_atomic_16d_scale3000_gat1.pt`、`..._gat3.pt`、`..._gat4.pt`；各自按内部留出损失选择最佳轮次。可加载且设置一致的已完成模型跳过，其他历史权重不覆盖。
-
-`depth-validation --dataset scale1000 --workers 56 --seed 20261110` 只读取 `data/weld_layout/scale1000/validation.jsonl` 的 500 个独立排样，四深度共 2000 个组合，以相同 seed 调用现有 `run_one()` 和原生 GNN-VNS-BR。56 个进程每个 1 计算线程，不读取 TEST，不调用旧准入判断。
-唯一结果为 `results/native_priority/gnn_depth_sensitivity_validation.csv`，父进程逐组合追加，按“深度/排样/seed”恢复；错误可重试，完整结果跳过。不可行 Cmax 留空，不保存重复方案。
-控制台输出各深度可行率、可行 Cmax 和运行耗时均值/中位数；相对两层只比较共同可行排样，报告胜平负、相对变化中位数及按排样重采样 10000 次的 95% Bootstrap 中位数区间。负相对变化表示改善，平局容差为 1e-6 秒。
-
-HPC 直接使用已有 `commands/04_train_gnn_16d.cmd depth-train ...` 和 `depth-validation ...`，完整两步命令、增量迁移清单及恢复说明见同级迁移包的 `README_HPC_CMD.md`。本次只扩入一份 500 排样验证 JSONL；不重复复制 TRAIN、教师、依赖和已有模型。
-
-## 深度模型与独立验证结果回迁（2026-11-28）
-
-HPC 完成后的 3 个新深度模型和 1 个验证 CSV 已复制到本项目现有分类目录，迁移包源文件保留，原两层模型继续复用。
-
-|分类|本项目内文件|字节数|
-|---|---|---:|
-|GAT-1 模型|models/gnn_vns_br_atomic_16d_scale3000_gat1.pt|260214|
-|GAT-3 模型|models/gnn_vns_br_atomic_16d_scale3000_gat3.pt|298770|
-|GAT-4 模型|models/gnn_vns_br_atomic_16d_scale3000_gat4.pt|318016|
-|独立验证结果|results/native_priority/gnn_depth_sensitivity_validation.csv|246815|
-
-本次 4 个文件总计 1123815 字节，均小于 100000000 字节，无需压缩；复制后逐字节核对与源文件一致。三个新模型均完成 24 轮，最佳轮次分别为 GAT-1 第 21 轮、GAT-3 第 24 轮、GAT-4 第 23 轮；加载正常、参数全部有限，训练划分、归一化及监督生成记录与两层模型一致。
-
-验证结果恰有 2000 条完整且唯一的“深度/排样/seed”记录，四种深度各覆盖 500 个独立 VALIDATION 排样，seed 统一为 20261110。无缺失、重复完成键或 ERROR 记录；其中 1453 条 FEASIBLE、547 条 DEADLOCK，失败结果和空 Cmax 均原样保留。
-
-|GAT 层数|可行数/500|可行率|死锁数|可行原生 Cmax 均值（秒）|可行原生 Cmax 中位数（秒）|运行时间中位数（秒）|
-|---:|---:|---:|---:|---:|---:|---:|
-|1|362|72.4%|138|5804.630769|5744.576485|3.771829|
-|2|364|72.8%|136|5782.057072|5754.296128|3.665526|
-|3|361|72.2%|139|5777.210251|5758.589337|3.907758|
-|4|366|73.2%|134|5776.650396|5760.567767|3.789940|
-
-上表的 Cmax 仅统计各深度自身可行的排样，深度之间的比较应使用共同可行排样的配对统计。完整配对结果、胜平负及 Bootstrap 区间可由现有 `depth-validation` 入口重新输出；已在本地确认 completed=2000、pending=0、workers=0，仅汇总读取，未新增搜索，CSV 内容保持不变。
-
-## 四种 GAT 深度的原生 DEADLOCK 诊断
-
-按用户最新确认，`deadlock-diagnose --dataset scale1000 --depths 1 2 3 4 --seed 20261110 --workers 56` 从原深度结果动态筛选各层 VALIDATION、原 seed 的 DEADLOCK：1/2/3/4 层分别 138/136/139/134 条，共 547 个“深度/排样”组合，涉及 140 个不同排样，其中 134 个四层均为 DEADLOCK。各层使用对应的已训练权重和原 ScientificConfig、BRConfig、原生搜索，只重放原已失败的组合。
-
-可选诊断附着在 `FixedWorkspace.evaluate()` 原本一次 `_priority_arrays()` 调用中，记录同轨初始检查、实际尝试的 forward/reverse、当前操作或 WAIT 的失败，以及第一个跨轨冲突。原 `_numeric_conflict()` 的决策逻辑不变，观察时分别计算不越位和 TCP 标志；诊断缓冲随状态缓存，`run_one()` 仅解码最终缓存，不补调度。
-GNN 仍不传会改变提前返回行为的 `pair_status` 参数。诊断单独记录 pair_status：1=通过、-1=失败、0=未执行到；保留未尝试的优先级分支。操作编码仍为 MOVE=0、SETUP=1、WELD=2、POST=3、WAIT=4。
-
-唯一主结果为 `results/native_priority/gnn_deadlock_diagnosis.csv`，包含深度、独立约束标志、各实际分支的机器人/操作/原生作业 ID、WAIT 和操作重叠时间、TCP 区间与冲突位置。父进程逐组合追加、按“深度/layout_id/seed”恢复，错误可重试，同一排样不同层不会互相跳过；重放成非 DEADLOCK 时标记 REPRODUCTION_MISMATCH，不纳入死锁原因统计。
-`has_wait_conflict` 包括被另一优先级替代的失败分支，`decisive_wait_conflict` 单独指出最终失败环节是否涉及 WAIT，不能把两种计数混同。跨轨仍只检查两条轨道各自排好的时间线，不额外插入 WAIT 或全局重新派工。
-
-按层分别统计各类原因，同时输出全部组合的总计，以及四层共同失败排样的原因阶段/决定性 WAIT 标志一致性。56 个工作进程各加载四个模型一次，每进程单线程，按任务选择对应层数。
-实现阶段本机检查覆盖开关数组不变性、独立约束/WAIT/跨轨案例、缓存无重复评价、动态 547 筛选、分层断点恢复、真实少量可行与死锁 Smoke 和双进程运行；完整诊断由 HPC 执行，已完成结果见下节。HPC 入口为原包新增的 `commands/05_diagnose_deadlocks.cmd`，完整增量清单和恢复说明见包内 `README_HPC_CMD.md`。
-
-## 四层 DEADLOCK 诊断结果回迁（2026-11-28）
-
-唯一新增数据为 `results/native_priority/gnn_deadlock_diagnosis.csv`，3743800 字节（约 3.74MB），已从现有 HPC 包对应目录分类复制，逐字节核对一致，源文件保留，无需压缩。模型、源代码、原验证结果和验证数据与现有 DRL 副本一致，继续复用。
-
-547 条原始“深度/排样/seed”组合全部完整且唯一，并全部重现为 DEADLOCK。GAT-1/2/3/4 分别为 138/136/139/134 条，涉及 140 个不同排样；无缺失、重复完成键、ERROR 或 REPRODUCTION_MISMATCH，所有记录的搜索轮数和原生评价次数均与原验证记录一致。
-
-|GAT 层数|重现死锁|同轨双优先级均失败|任意失败分支出现 WAIT 冲突|WAIT 同轨不越位|WAIT TCP|跨轨操作时间线|
-|---:|---:|---:|---:|---:|---:|---:|
-|1|138|132|133|133|26|4|
-|2|136|131|132|132|27|4|
-|3|139|130|131|131|27|8|
-|4|134|129|131|131|28|4|
-|合计|547|522|527|527|108|20|
-
-最终失败环节为：同轨两种固定优先级均失败 522 条（95.43%）、跨轨操作时间线冲突 20 条、跨轨初始 TCP 干涉 2 条、同轨初始顺序冲突 3 条。同轨初始 TCP 干涉为 0。
-决定性失败涉及 WAIT 的为 522 条；另有 5 条在被其他优先级替代的失败分支中出现 WAIT 冲突，但最终死锁发生在其他环节。WAIT 的不越位与 TCP 标志允许重叠：527 条记录中均观察到 WAIT 不越位，其中 108 条还观察到 WAIT TCP，不应将这两列相加。
-
-四层共同失败的 134 个排样均成功共同重现；131 个最终失败阶段完全一致，132 个决定性 WAIT 标志一致。当前主要失败环节集中在同轨固定优先级调度及其 WAIT 约束。这些记录定位了当前策略拒绝方案的环节，不能据此证明排样在其他调度策略下也物理无解。
-
-本地现有 `deadlock-diagnose` 入口已读取 completed=547、pending=0、workers=0 并复现各层汇总，未提交新的搜索任务，CSV 内容保持不变。详细机器人、操作、原生作业 ID、时间和位置保留在同一 CSV 的分支 JSON 列中，没有新增独立报告或样本副本。
-
 
 ## HGA-TCP-GI：初始化插入K=2
 
