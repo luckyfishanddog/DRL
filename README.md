@@ -1,5 +1,17 @@
 # 双滑轨四机器人焊缝分配与排序
 
+## 固定安全约束下的调度解空间扩展（50组实测）
+
+复用已有`spacing_deadlock_0p5_layouts.jsonl`的50组0.5m输入和WAG original初始化；50组重建状态全部与历史一致。
+原贪心S0可行19/50，动态任务选择S1可行26/50，动态选择加128节点冲突分支S2可行43/50。
+S1恢复原31死锁中的7例，S2再恢复17例；原19个可行样本全部保持。剩余3例预算耗尽、4例当前分支规则穷尽，均不是物理无解证明。
+所有策略固定任务归属、逐任务方向和原始初始TCP，共用原生3.5m/3.0m连续干涉及完整WAIT检查；MOVE从当前真实TCP重建。
+S2恢复的24例中18例改变内部顺序、6例只改变派工时序；本实验验证的是整个调度策略扩展。
+结果和案例见`results/tcp_event_v1/dispatch_reorder_0p5m/{results.csv,summary.md,cases.jsonl}`；本机S2中位1.579毫秒、最大0.234秒（不含JIT）。
+使用指定解释器，在DRL下执行`python -B -u -X utf8 scripts/run_spacing_deadlock_experiment.py --stage dispatch-reorder --reorder-phase all`；已保存结果自动复用，`--reorder-phase summary`只刷新汇总。
+本轮165项相关测试通过。没有训练GNN、修改WAG/HGA策略、重做旧回溯/路线恢复或生成排样；生产默认仍为原贪心入口。
+S3尚未实施：当前没有与这批几何配套、可直接复用且经真实运动学/机械臂碰撞验证的避让路径或等待位。
+
 ## 本地初始化、双机器人邻域与轨迹微调 Pilot
 
 在 DRL 下使用 `D:\pybullet_test\.venv\Scripts\python.exe -B -u -X utf8 scripts/run_gnn_vns_br.py pilot-all`。

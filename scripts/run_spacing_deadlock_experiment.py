@@ -610,14 +610,282 @@ def hga_spacing_experiment(original,new,workers,check_only=False):
     hga_spacing_summary(selected,history,original)
 
 
+REORDER_DIR=RESULTS/'dispatch_reorder_0p5m'
+REORDER_FIELDS=('layout_id','geometry_seed','seed','method','baseline_status','status','feasible',
+    'recovered','original_feasible_preserved','remaining_tasks','changed_positions','skipped_choices',
+    'branch_nodes','branch_limit','branch_used','runtime_s','cmax_s','waiting_s','error')
+
+
+def reorder_cases():
+    path=REORDER_DIR/'cases.jsonl'
+    if not path.exists():return {}
+    text=path.read_text(encoding='utf-8')
+    if text and not text.endswith('\n'):text=text.rsplit('\n',1)[0]+'\n'
+    records={}
+    for line in text.splitlines():
+        record=json.loads(line)
+        records[(record['layout_id'],record['method'])]=record
+    return records
+
+
+def append_reorder_case(record):
+    path=REORDER_DIR/'cases.jsonl';path.parent.mkdir(parents=True,exist_ok=True)
+    saved=path.read_bytes() if path.exists() else b''
+    if saved and not saved.endswith(b'\n'):
+        saved=saved[:saved.rfind(b'\n')+1]
+        with path.open('r+b') as stream:stream.truncate(len(saved))
+    encoded=(json_text(record)+'\n').encode('utf-8')
+    if len(saved)+len(encoded)>=100_000_000:raise ValueError('approved cases.jsonl would exceed 100MB')
+    with path.open('ab') as stream:stream.write(encoded)
+
+
+def reorder_reconstruct():
+    """Recover the selected original candidate from its existing native cache."""
+    layouts=read_layouts()
+    history={r['layout_id']:r for r in read_csv('spacing_deadlock_50') if float(r['spacing_m'])==.5}
+    if len(layouts)!=50 or set(layouts)!=set(history):raise ValueError('expected the existing paired 50 layouts')
+    if sum(int(r['initial_feasible']) for r in history.values())!=19:raise ValueError('historical cohort differs')
+    saved=reorder_cases()
+    csv_rows=read_reorder_rows()
+    done={r['layout_id'] for r in csv_rows if r['method']=='S0'}
+    for name,raw in layouts.items():
+        if (name,'S0') in saved:
+            if name not in done:
+                append_row('results',saved[name,'S0']['row'],directory=REORDER_DIR,fieldnames=REORDER_FIELDS)
+            continue
+        captured=[];ts,result=wag_initial(raw,captured.append);evaluator=captured[0]
+        feasible=result.schedule is not None and result.schedule.feasible
+        witness=result.tcp_diagnostics['terminal_failure'] or {}
+        if feasible!=bool(int(history[name]['initial_feasible'])) or (not feasible and
+                witness.get('reason')!=history[name]['terminal_failure_reason']):
+            raise ValueError(f'{name}: original initialization no longer matches saved 0.5m result')
+        routes=(tuple(route.block_ids for route in result.solution.routes) if feasible else
+                getattr(evaluator,'_terminal_failure_routes',None))
+        if routes is None:raise ValueError(f'{name}: original complete candidate not captured')
+        solution=canonicalize(ts.parents,ts.patterns,dict(enumerate(routes)),CONFIG,scope=SCOPE)
+        if tuple(route.block_ids for route in solution.routes)!=routes:raise ValueError('canonicalization changed candidate')
+        ids,index,points,travel,processing=_tables_for(block_map(solution,CONFIG),CONFIG)
+        matches=[(key,native) for key,native in evaluator._initial_native_results.items()
+            if tuple(tuple(job[0] for job in route) for route in key[2])==routes]
+        if len(matches)!=1:raise ValueError(f'{name}: expected one already evaluated original candidate')
+        key,native=matches[0];value,directions,operations,completion=native
+        if math.isfinite(value)!=feasible:raise ValueError('selected native result disagrees with initialization')
+        status='FEASIBLE' if feasible else 'INITIAL_TCP_CONFLICT' if witness.get('dispatch_code')==1 else 'FIXED_NEXT_BLOCKED'
+        arrays=[[index[job] for job in route] for route in routes]
+        positions=[points[route[0],directions[r][0]].tolist() if route else None for r,route in enumerate(arrays)]
+        completed=sum(np.count_nonzero(rows[:,8]==3) for rows in operations)
+        row=dict.fromkeys(REORDER_FIELDS,'')
+        row.update(layout_id=name,geometry_seed=raw['geometry_seed'],seed=PAIR_SEED,method='S0',
+            baseline_status=status,status=status,feasible=int(feasible),recovered=0,
+            original_feasible_preserved=int(feasible),remaining_tasks=sum(map(len,routes))-int(completed),
+            changed_positions=0,skipped_choices=0,branch_nodes=0,branch_limit=0,branch_used=0,
+            runtime_s=evaluator._initial_native_times[key],cmax_s=float(value) if feasible else None,
+            waiting_s=sum(float(rows[rows[:,8]==4,0].sum()) for rows in operations) if feasible else None)
+        record=dict(layout_id=name,method='S0',row=row,ids=ids,routes=arrays,
+            original_routes=[list(route) for route in routes],directions=[bits.tolist() for bits in directions],
+            initial_tcp=positions,points=points.tolist(),processing=processing.tolist(),
+            parameters=numeric_parameters(CONFIG).tolist(),operations=[rows.tolist() for rows in operations],
+            completion=completion.tolist(),original_blockage=witness,
+            scientific_configuration=CONFIG.configuration_id,scope_id=SCOPE.scope_id,
+            reconstruction_match=True,initialization_runtime_s=result.actual_runtime)
+        append_reorder_case(record)
+        append_row('results',row,directory=REORDER_DIR,fieldnames=REORDER_FIELDS)
+        print('REORDER_RECONSTRUCT',name,status,'matches history; cached native result reused',flush=True)
+    cases=reorder_cases()
+    if len([key for key in cases if key[1]=='S0'])!=50:raise ValueError('reconstruction incomplete')
+    print('REORDER_RECONSTRUCTION_COMPLETE 50 matched: 19 FEASIBLE, 31 dispatch deadlocks',flush=True)
+    return cases
+
+
+def read_reorder_rows():
+    path=REORDER_DIR/'results.csv'
+    if not path.exists():return []
+    with path.open(encoding='utf-8',newline='') as stream:return list(csv.DictReader(stream))
+
+
+def _finite_rows(rows):
+    return [[float(x) if math.isfinite(float(x)) else None for x in row] for row in rows]
+
+
+def _reorder_result(record):
+    value=float(record['row']['cmax_s']) if record['row']['feasible'] else np.inf
+    return (value,[np.asarray(rows,dtype=float).reshape(-1,9) for rows in record['operations']],
+        np.asarray(record['completion'],dtype=float),record['native_code'],np.asarray(record['orders'],dtype=np.int64),
+        np.asarray(record['skips'],dtype=float).reshape(-1,28),np.asarray(record['blockages'],dtype=float).reshape(-1,27))
+
+
+def _reorder_record(base,method,result,runtime,branch=None):
+    value,operations,completion,code,orders,skips,blockages=result
+    feasible=code==0 and math.isfinite(value)
+    status=({0:'FEASIBLE',1:'INITIAL_TCP_CONFLICT',2:'ALL_CANDIDATES_BLOCKED',4:'NUMERIC_FAILURE'}[code]
+            if branch is None else branch['status'])
+    original=base['routes'];ids=base['ids']
+    actual=[[ids[original[r][int(k)]] for k in order if k>=0] for r,order in enumerate(orders)]
+    completed=int(np.count_nonzero(orders>=0))
+    row=dict.fromkeys(REORDER_FIELDS,'')
+    row.update(layout_id=base['layout_id'],geometry_seed=base['row']['geometry_seed'],seed=PAIR_SEED,
+        method=method,baseline_status=base['row']['status'],status=status,feasible=int(feasible),
+        recovered=int(feasible and not base['row']['feasible']),
+        original_feasible_preserved=int(feasible and bool(base['row']['feasible'])),
+        remaining_tasks=sum(map(len,original))-completed,
+        changed_positions=sum(int(position)!=i for order in orders for i,position in enumerate(order) if position>=0),
+        skipped_choices=len(skips),branch_nodes=branch['nodes'] if branch else 0,
+        branch_limit=branch['budget'] if branch else 0,branch_used=int(bool(branch and branch['nodes']>1)),
+        runtime_s=runtime,cmax_s=float(value) if feasible else None,
+        waiting_s=sum(float(rows[rows[:,8]==4,0].sum()) for rows in operations) if feasible else None)
+    return dict(layout_id=base['layout_id'],method=method,row=row,native_code=code,
+        original_routes=base['original_routes'],actual_routes=actual,directions=base['directions'],
+        actual_directions=[[base['directions'][r][int(k)] for k in order if k>=0]
+                           for r,order in enumerate(orders)],
+        initial_tcp=base['initial_tcp'],original_blockage=base['original_blockage'],
+        orders=orders.tolist(),skips=_finite_rows(skips),blockages=_finite_rows(blockages),
+        operations=[rows.tolist() for rows in operations],completion=completion.tolist(),branch=branch,
+        complete_timeline=bool(feasible))
+
+
+def reorder_run(limit=None):
+    from mrta_reference.tcp_scheduler import tcp_dispatch_reorder,tcp_reorder_conflict_search
+    cases=reorder_cases();base=[record for (name,method),record in cases.items() if method=='S0']
+    if len(base)!=50 or not all(record['reconstruction_match'] for record in base):
+        raise ValueError('all 50 original candidates must match before evaluating new strategies')
+    # Compile the same native code with zero jobs, outside per-layout timers.
+    # No real layout is evaluated twice for warm-up or final certification.
+    empty=[np.empty(0,np.int64) for _ in range(4)]
+    tcp_dispatch_reorder(empty,empty,np.empty((0,2,2)),np.empty(0),numeric_parameters(CONFIG),np.empty((0,6),np.int64))
+    done={(row['layout_id'],row['method']) for row in read_reorder_rows()}
+    for record in base[:limit] if limit else base:
+        name=record['layout_id'];routes=[np.asarray(route,dtype=np.int64) for route in record['routes']]
+        directions=[np.asarray(bits,dtype=np.int64) for bits in record['directions']]
+        problem=(routes,directions,np.asarray(record['points']),np.asarray(record['processing']),np.asarray(record['parameters']))
+        for method in ('S1','S2'):
+            if (name,method) in cases:
+                saved=cases[name,method]
+                if (name,method) not in done:
+                    append_row('results',saved['row'],directory=REORDER_DIR,fieldnames=REORDER_FIELDS)
+                continue
+            tick=time.perf_counter()
+            if method=='S1':
+                native=tcp_dispatch_reorder(*problem,np.empty((0,6),np.int64))
+                result=_reorder_record(record,method,native,time.perf_counter()-tick)
+            else:
+                previous=cases[name,'S1'];initial=_reorder_result(previous)
+                native,branch=tcp_reorder_conflict_search(*problem,max_nodes=128,initial_result=initial)
+                result=_reorder_record(record,method,native,
+                    float(previous['row']['runtime_s'])+time.perf_counter()-tick,branch)
+            append_reorder_case(result)
+            append_row('results',result['row'],directory=REORDER_DIR,fieldnames=REORDER_FIELDS)
+            cases[name,method]=result
+            print('REORDER_RESULT',json_text(result['row']),flush=True)
+    return cases
+
+
+def reorder_summary():
+    from statistics import median
+    cases=reorder_cases();rows=read_reorder_rows()
+    lines=['# 固定安全约束下的动态任务调度：50组0.5m对照','',
+        '输入直接复用spacing_deadlock_0p5_layouts.jsonl和spacing_deadlock_50.csv。原WAG original初始化50/50重建一致：19可行、31派工死锁。未运行VNS、IAFGI、旧64节点回溯、路线Insertion/Move/Swap或GNN。',
+        '每例S0/S1/S2使用同一完整任务分配、逐任务固定方向和原始第一任务进入点作为初始TCP。没有重新选择方向或切分/重新归属。',
+        '共用tcp_conflict/tcp_forbidden/tcp_earliest_start，SD=3.5m、DD=3.0m完整X/Y判定、epsilon和闭合端点不变。调度内使用同一个原生连续运动与WAIT检查，无独立认证、无重复终评。','',
+        '|策略|完成/50|可行数/率|恢复原31死锁|保持原19可行|剩余失败|运行中位/最大(s)|可行Cmax均值(s)|可行总WAIT均值(s)|',
+        '|---|---:|---:|---:|---:|---:|---:|---:|---:|']
+    groups={method:[row for row in rows if row['method']==method] for method in ('S0','S1','S2')}
+    for method,group in groups.items():
+        success=[row for row in group if int(row['feasible'])]
+        times=[float(row['runtime_s']) for row in group]
+        lines.append(f"|{method}|{len(group)}/50|{len(success)} ({len(success)/50:.1%})|{sum(int(r['recovered']) for r in group)}|{sum(int(r['original_feasible_preserved']) for r in group)}|{len(group)-len(success)}|{median(times) if times else 0:.6f}/{max(times,default=0):.6f}|{mean(float(r['cmax_s']) for r in success) if success else 0:.3f}|{mean(float(r['waiting_s']) for r in success) if success else 0:.3f}|")
+    lines.extend(['','S0单次时间取本轮必须重建初始化时的同一原生结果缓存，未再调用贪心调度；S1/S2计时不含进程启动和零任务JIT预热。S2包含已复用的S1根节点时间，分支节点数包含该根节点。',
+        'S1按机器人原路线先尝试首个未完成任务；仅其完整操作链受阻时检查该机器人所有其他剩余任务，按最早安全开始/空驶/原位置选替代。完整任务链通过后才提交，不打断已开始的任务。',
+        '任务链提交是规划事务，物理操作仍允许跨机器人并行。每条动态MOVE从初始TCP或上一条实际完成任务末端重建。不同于固定操作序列的旧提交顺序回溯。',
+        'S2只根据实际几何/WAIT阻塞对，添加操作级end(A)≤start(B)或反向约束，重新调用同一个原生动态调度。尚未提交的前驱约束会阻止目标任务，并允许尝试本机器人的其他剩余任务。',
+        'WAIT本身不被删除；涉及WAIT的分支使用该WAIT后紧接的真实操作作约束端点，完整原地等待区间仍检查。单例至多128个节点；BUDGET_LIMIT与BRANCH_SPACE_EXHAUSTED都不表示物理无解。','',
+        '## 恢复与失败明细','',
+        '|排样|S0|S1|S2|S2节点|S1/S2改变顺序位置数|',
+        '|---|---|---|---|---:|---:|'])
+    for (name,method),base in cases.items():
+        if method!='S0':continue
+        a=cases.get((name,'S1'));b=cases.get((name,'S2'))
+        if not a or not b:continue
+        lines.append(f"|{name}|{base['row']['status']}|{a['row']['status']}|{b['row']['status']}|{b['row']['branch_nodes']}|{a['row']['changed_positions']}/{b['row']['changed_positions']}|")
+    kinds=('MOVE','SETUP','WELD','POST','WAIT')
+    def operation_name(base,robot,node,kind):
+        return f"R{int(robot)} {base['ids'][int(node)]}/{kinds[int(kind)]}"
+    lines.extend(['','## 顺序改变和分支实际作用','',
+        '以下机器人编号采用代码的0–3。changed_positions是完整/已提交序列中与原路线位置不同的任务数，不是排列逆序对数量。'])
+    for method in ('S1','S2'):
+        group=groups[method]
+        recovered=[r for r in group if int(r['recovered'])]
+        changed=sum(int(r['changed_positions'])>0 for r in recovered)
+        lines.append(f"{method}：{sum(int(r['changed_positions'])>0 for r in group)}个排样实际改变内部顺序，位置变化合计{sum(int(r['changed_positions']) for r in group)}项，成功提交的跳过选择{sum(int(r['skipped_choices']) for r in group)}次；恢复原死锁的{len(recovered)}例中，{changed}例改变了内部顺序，{len(recovered)-changed}例内部任务顺序未变、仅操作提交/时间安排改变。")
+    for name,method in (('scale_train_2078','S1'),('scale_train_0355','S2')):
+        case=cases.get((name,method));base=cases.get((name,'S0'))
+        if not case or not int(case['row']['feasible']):continue
+        lines.extend(['',f"**{name} / {method}**：完整可行，Cmax={case['row']['cmax_s']:.6f}秒，改变{case['row']['changed_positions']}个任务位置。"])
+        for skip in case['skips'][:3]:
+            robot,node,kind,reason,other,blocker=skip[:6]
+            selected=skip[27]
+            reason_text={0:'运动冲突',1:'完整原地WAIT冲突',2:'尚未满足操作前驱约束',3:'数值异常'}[int(reason)]
+            lines.append(f"- R{int(robot)}暂缓{base['ids'][int(node)]}（{kinds[int(kind)]}前，{reason_text}），先执行{base['ids'][int(selected)]}，随后在原机器人路线中返回完成被跳过任务。")
+        if case['branch']:
+            lines.append(f"- 分支共{case['row']['branch_nodes']}个节点；成功约束为：")
+            for edge in case['branch']['constraints']:
+                lines.append(f"  - {operation_name(base,*edge[:3])}结束 ≤ {operation_name(base,*edge[3:])}开始。")
+        lines.append('原/新四条完整序列及时间线均保存在同例cases.jsonl记录，任务归属、任务方向、初始TCP保持原值。')
+    lines.extend(['','## 剩余失败的直接阻塞','',
+        '|排样|S2终止原因|节点|未完成任务|返回部分时间线中的直接阻塞证据|',
+        '|---|---|---:|---:|---|'])
+    for (name,method),case in cases.items():
+        if method!='S2' or int(case['row']['feasible']):continue
+        base=cases[name,'S0'];evidence=[]
+        for blockage in case['blockages'][:2]:
+            r,node,kind,reason,other,blocker,bkind=blockage[:7]
+            if other is None or blocker is None:continue
+            label={0:'运动',1:'原地WAIT',2:'未满足前驱约束',3:'数值异常'}[int(reason)]
+            text=f"{operation_name(base,r,node,kind)}前的{label} ← {operation_name(base,other,blocker,bkind)}"
+            if int(reason)==1:
+                wait=blockage[9:18]
+                text+=f"；等待位置({wait[1]:.3f},{wait[2]:.3f})"
+            evidence.append(text)
+        lines.append(f"|{name}|{case['row']['status']}|{case['row']['branch_nodes']}|{case['row']['remaining_tasks']}|{'；'.join(evidence)}|")
+    if all(len(groups[method])==50 for method in groups):
+        from collections import Counter
+        failed=[r for r in groups['S2'] if not int(r['feasible'])]
+        counts=Counter(r['status'] for r in failed)
+        extra=sum(int(r['feasible']) and not int(cases[r['layout_id'],'S1']['row']['feasible']) for r in groups['S2'])
+        lines.extend(['','## 实验判断与下一步','',
+            f"1. 原固定任务顺序/确定性派工确实限制了这批固定分配的可行解空间：同样几何、安全约束、方向和初始TCP下，S1恢复原31死锁中的{sum(int(r['recovered']) for r in groups['S1'])}例；S2总恢复{sum(int(r['recovered']) for r in groups['S2'])}例，在S1之上额外恢复{extra}例。",
+            f"2. 原19个可行样本，S1保持{sum(int(r['original_feasible_preserved']) for r in groups['S1'])}/19，S2保持{sum(int(r['original_feasible_preserved']) for r in groups['S2'])}/19；没有用基线回退掩盖新调度回归，S1在全部50例都实际运行。",
+            '3. 收益属于内部任务选择、完整任务链规划与操作级顺序分支的组合，不能把所有恢复都归为内部重排。上述实际变化计数区分了路线未变但派工时序改变的案例。',
+            f"4. 剩余{len(failed)}例中，预算耗尽{counts.get('BUDGET_LIMIT',0)}例、当前局部分支规则穷尽{counts.get('BRANCH_SPACE_EXHAUSTED',0)}例。预算耗尽均128节点；规则穷尽仅指本搜索树，不能作为所有排序、路径或物理空间无解的证明。",
+            '5. 直接证据主要是原地WAIT与已提交MOVE/WELD相冲突，而不只是简单的起点碰撞。值得针对这7例研究可验证的等待/撤离路径，但本轮不能据此证明空间避让必不可少，预算受限的分支仍有未探索空间。',
+            '6. S3未实施：当前DRL的src/scripts没有可直接复用、与这批几何和机器人绑定且经过运动学/三维机械臂碰撞验证的安全路径/等待位。没有生成任意偏移安全点，也没有把二维TCP检查当成三维机械臂证明。',
+            '7. 本机S1中位约1毫秒，S2中位约1.6毫秒、最大约0.234秒，作为有限恢复策略可接受；批量训练大量候选时仍须计入S2尾部耗时。上表Cmax/WAIT来自各策略不同可行子集，不代表Cmax优化优劣。',
+            '8. 支持下一阶段以显式启用的S1/S2环境开展GNN联合构造，先用S1、失败再进入S2；本轮不训练GNN，也不切换现有生产默认。历史贪心标签、模型和评价结果继续独立保留，不能将新旧调度目标混用。',
+            '实现文件：src/mrta_reference/tcp_scheduler.py新增可选原生任务选择和冲突搜索；原tcp_dispatch_templates及tcp_conflict/tcp_forbidden逻辑未改。tcp_earliest_start仅增加可选阻塞见证和操作前驱时间下界，默认行为保持原样；WAIT始终从原ready时刻开始检查。',
+            'src/mrta_baselines/common.py仅记录已发生的初始化原生耗时，进入正式搜索即释放这些实验计时键；scripts/run_spacing_deadlock_experiment.py增加dispatch-reorder阶段，未新增实验入口文件。',
+            '命令：D:\\pybullet_test\\.venv\\Scripts\\python.exe -B -u -X utf8 scripts/run_spacing_deadlock_experiment.py --stage dispatch-reorder --reorder-phase all。已保存50组原分配及S1/S2结果会复用；--reorder-phase summary只更新汇总。'])
+    lines.extend(['','## 文件与证据','',
+        'results.csv每行一个排样/策略。cases.jsonl每行保存对应原生返回；S0同时保存唯一固定输入（ids、numeric routes、points、processing、parameters、directions、initial_tcp）。S1/S2记录原/新序列、原始阻塞、动态跳过证据、时间线、剩余阻塞与分支约束/节点轨迹。',
+        'directions按original_routes绑定；actual_directions按actual_routes排列，二者逐任务方向完全一致。operations数值列：duration,x0,y0,x1,y1,start,end,node,kind；kind=0 MOVE/1 SETUP/2 WELD/3 POST/4 WAIT，node按同例S0的ids解码。',
+        'skips列前27项为阻塞证据，最后一项为实际替代node。阻塞证据列：robot,node,kind,reason,blocker_robot,blocker_node,blocker_kind,branch_kind,original_position,candidate_row(9),blocker_row(9)。reason=0运动冲突、1原地WAIT冲突、2未满足前驱顺序、3数值异常。',
+        '只在完整可行时报告Cmax与总WAIT。部分时间线只是失败证据，不作为可行结果或Cmax参与比较。',''])
+    write_text(REORDER_DIR/'summary.md','\n'.join(lines))
+
+
 def main():
     parser=argparse.ArgumentParser(__doc__)
-    parser.add_argument('--stage',choices=('all','prepare','spacing','recovery','hga-spacing'),default='all')
+    parser.add_argument('--stage',choices=('all','prepare','spacing','recovery','hga-spacing','dispatch-reorder'),default='all')
+    parser.add_argument('--reorder-phase',choices=('reconstruct','run','summary','all'),default='all')
+    parser.add_argument('--reorder-limit',type=int)
     parser.add_argument('--workers',type=int,default=3)
     parser.add_argument('--check-only',action='store_true')
     args=parser.parse_args()
     if not 1<=args.workers<=3:
         parser.error('use 1–3 single-thread workers for these small experiments')
+    if args.stage=='dispatch-reorder':
+        if args.reorder_phase in ('reconstruct','all'):reorder_reconstruct()
+        if args.reorder_phase in ('run','all'):reorder_run(args.reorder_limit)
+        if args.reorder_phase in ('run','summary','all'):reorder_summary()
+        return
     history,original,sources=load_inputs()
     if args.stage=='hga-spacing':
         hga_spacing_experiment(original,read_layouts(),args.workers,check_only=args.check_only)

@@ -27,6 +27,189 @@ FAST = ScientificConfig(weld_speed=1.0, empty_speed=1.0, t_pre=1.0, t_post=1.0)
 TCP_FAST = replace(FAST, interference_model='TCP_SD_DD_V1')
 
 
+def _dynamic_reorder_fixture(extra=True):
+    import numpy as np
+    from mrta_reference.tcp_scheduler import numeric_parameters
+    points=np.array([[[4.,10.],[5.,10.]],[[8.,10.],[7.,10.]],[[1.,10.],[2.,10.]],
+                     [[10.,10.],[9.,10.]],[[6.,10.],[5.5,10.]],[[10.,10.],[15.,10.]]])
+    routes=[np.array([0,1,2],np.int64),np.array([3,4,5] if extra else [3,4],np.int64),
+            np.empty(0,np.int64),np.empty(0,np.int64)]
+    bits=[np.zeros(len(route),np.int64) for route in routes]
+    processing=np.linalg.norm(points[:,1]-points[:,0],axis=1)+2.
+    return routes,bits,points,processing,numeric_parameters(TCP_FAST)
+
+
+def _assert_dynamic_timeline(problem,result):
+    import numpy as np
+    from mrta_reference.tcp_scheduler import tcp_conflict
+    routes,bits,points,processing,parameters=problem
+    value,operations,completion,code,orders,skips,blockers=result
+    assert code==0 and value==pytest.approx(max(completion))
+    for r,route in enumerate(routes):
+        actual=[int(row[7]) for row in operations[r] if row[8]==3]
+        assert sorted(actual)==sorted(route.tolist())
+        assert [int(route[k]) for k in orders[r] if k>=0]==actual
+        current=points[route[0],bits[r][0]].copy() if len(route) else None
+        previous=0.;active=None;chain=[]
+        for row in operations[r]:
+            assert row[5]>=previous and row[6]-row[5]==pytest.approx(row[0])
+            np.testing.assert_allclose(row[1:3],current,rtol=0,atol=1.e-12)
+            current=row[3:5];previous=row[6]
+            if row[8]==4:
+                np.testing.assert_array_equal(row[1:3],row[3:5])
+                continue
+            node,kind=int(row[7]),int(row[8])
+            assert node in route
+            if active is None:active=node;chain=[]
+            assert node==active  # Never interrupt a started job with another job.
+            chain.append(kind)
+            bit=int(bits[r][np.where(route==node)[0][0]])
+            if kind==2:
+                np.testing.assert_array_equal(row[1:3],points[node,bit])
+                np.testing.assert_array_equal(row[3:5],points[node,1-bit])
+                assert row[0]==pytest.approx(processing[node]-parameters[1]-parameters[2])
+            if kind==3:
+                assert chain in ([1,2,3],[0,1,2,3]);active=None
+        assert active is None
+        for s in range(r+1,4):
+            for row in operations[r]:
+                assert all(not tcp_conflict(row,other,r,s,*parameters[3:6]) for other in operations[s])
+
+
+def test_dynamic_task_skip_returns_to_blocked_job_without_reassignment_or_direction_change():
+    import numpy as np
+    from mrta_reference.tcp_scheduler import _templates,tcp_dispatch_templates,tcp_dispatch_reorder
+    problem=_dynamic_reorder_fixture();routes,bits,points,processing,parameters=problem
+    templates=[_templates(routes[r],bits[r],points,processing,parameters) for r in range(4)]
+    original=tcp_dispatch_templates(templates,parameters)
+    result=tcp_dispatch_reorder(*problem,np.empty((0,6),np.int64))
+    assert original[3]==2
+    _assert_dynamic_timeline(problem,result)
+    assert result[4][0,:3].tolist()==[0,2,1]
+    assert len(result[5]) and any(int(row[1])==1 and int(row[27])==2 for row in result[5])
+    again=tcp_dispatch_templates(templates,parameters)
+    assert again[0]==original[0] and again[3]==original[3]
+    for a,b in zip(original[1],again[1]):np.testing.assert_array_equal(a,b)
+
+
+def test_dynamic_first_skip_moves_from_original_tcp_and_later_from_actual_last_endpoint():
+    import numpy as np
+    from mrta_reference.tcp_scheduler import tcp_dispatch_reorder,numeric_parameters
+    points=np.array([[[4.,10.],[5.,10.]],[[1.,10.],[2.,10.]],[[10.,10.],[9.,10.]]])
+    routes=[np.array([0,1],np.int64),np.array([2],np.int64),np.empty(0,np.int64),np.empty(0,np.int64)]
+    bits=[np.zeros(len(route),np.int64) for route in routes]
+    problem=(routes,bits,points,np.full(3,3.),numeric_parameters(TCP_FAST))
+    result=tcp_dispatch_reorder(*problem,np.array([[1,2,3,0,0,1]],np.int64))
+    _assert_dynamic_timeline(problem,result)
+    assert result[4][0,:2].tolist()==[1,0]
+    moves=[row for row in result[1][0] if row[8]==0]
+    np.testing.assert_array_equal(moves[0][1:5],[4.,10.,1.,10.])
+    np.testing.assert_array_equal(moves[1][1:5],[2.,10.,4.,10.])
+
+
+def test_dynamic_precedence_enforces_both_orders_without_serializing_unrelated_setup():
+    import numpy as np
+    from mrta_reference.tcp_scheduler import tcp_dispatch_reorder,numeric_parameters
+    points=np.array([[[1.,9.],[2.,9.]],[[10.,2.],[11.,2.]]])
+    routes=[np.array([0],np.int64),np.empty(0,np.int64),np.array([1],np.int64),np.empty(0,np.int64)]
+    problem=(routes,[np.zeros(len(r),np.int64) for r in routes],points,np.full(2,3.),numeric_parameters(TCP_FAST))
+    for edge in ([0,0,2,2,1,2],[2,1,2,0,0,2]):
+        result=tcp_dispatch_reorder(*problem,np.array([edge],np.int64));_assert_dynamic_timeline(problem,result)
+        pred=next(row for row in result[1][edge[0]] if row[8]==2)
+        succ=next(row for row in result[1][edge[3]] if row[8]==2)
+        setup=next(row for row in result[1][edge[3]] if row[8]==1)
+        assert succ[5]>=pred[6] and setup[5]<pred[6]
+
+
+def test_dynamic_precedence_delay_keeps_wait_from_original_ready_time_collision_checked():
+    import numpy as np
+    from mrta_reference.tcp_scheduler import tcp_earliest_start,numeric_parameters
+    parameters=numeric_parameters(TCP_FAST)
+    row=np.array([1.,6.,7.,16.,7.,0.,1.,0.,0.])
+    output=np.zeros((4,2,9));counts=np.zeros(4,np.int64)
+    output[2,0]=[8.,2.,5.,10.,5.,0.,8.,1.,0.];counts[2]=1
+    assert tcp_earliest_start(row,0,0.,output,counts,*parameters[3:6])==0.
+    witness=np.full((3,9),np.nan)
+    assert math.isinf(tcp_earliest_start(row,0,0.,output,counts,*parameters[3:6],witness,10.))
+    assert witness[2,0]==2 and witness[2,2]==1
+    np.testing.assert_array_equal(witness[0,1:5],[6.,7.,6.,7.])
+
+
+def test_dynamic_branch_endpoint_survives_zero_move_of_original_deployment_job():
+    import numpy as np
+    from mrta_reference.tcp_scheduler import tcp_dispatch_reorder,numeric_parameters
+    points=np.array([[[1.,9.],[2.,9.]],[[10.,2.],[11.,2.]]])
+    routes=[np.array([0],np.int64),np.empty(0,np.int64),np.array([1],np.int64),np.empty(0,np.int64)]
+    bits=[np.zeros(len(r),np.int64) for r in routes]
+    problem=(routes,bits,points,np.full(2,3.),numeric_parameters(TCP_FAST))
+    # B starts at its original TCP, so its zero-travel MOVE event is its
+    # SETUP start; the incoming precedence must not silently disappear.
+    result=tcp_dispatch_reorder(*problem,np.array([[0,0,2,2,1,0]],np.int64))
+    _assert_dynamic_timeline(problem,result)
+    a=next(row for row in result[1][0] if row[8]==2)
+    b=next(row for row in result[1][2] if row[8]==1)
+    assert b[5]>=a[6] and not any(row[8]==0 for row in result[1][2])
+    # The same event also works as a predecessor without adding a fake MOVE.
+    reverse=tcp_dispatch_reorder(*problem,np.array([[2,1,0,0,0,2]],np.int64))
+    _assert_dynamic_timeline(problem,reverse)
+
+
+def test_dynamic_conflict_search_uses_real_blockage_and_records_budget_separately():
+    import numpy as np
+    from mrta_reference.tcp_scheduler import tcp_dispatch_reorder,tcp_reorder_conflict_search
+    problem=_dynamic_reorder_fixture(False)
+    initial=tcp_dispatch_reorder(*problem,np.empty((0,6),np.int64))
+    assert initial[3]==2 and len(initial[6])
+    limited,info=tcp_reorder_conflict_search(*problem,max_nodes=1,initial_result=initial)
+    assert info['status']=='BUDGET_LIMIT' and info['nodes']==1
+    result,info=tcp_reorder_conflict_search(*problem,initial_result=initial)
+    _assert_dynamic_timeline(problem,result)
+    assert info['status']=='FEASIBLE' and 1<info['nodes']<=128
+    assert info['constraints'] and info['history'][0]['conflict']
+
+
+@pytest.mark.parametrize('bad_field',('point','processing'))
+def test_dynamic_numeric_failure_has_no_fabricated_cmax(bad_field):
+    import numpy as np
+    from mrta_reference.tcp_scheduler import tcp_dispatch_reorder,tcp_reorder_conflict_search
+    problem=_dynamic_reorder_fixture()
+    if bad_field=='point':problem[2][0,0,0]=np.nan
+    else:problem[3][0]=np.nan
+    result=tcp_dispatch_reorder(*problem,np.empty((0,6),np.int64))
+    assert result[3]==4 and not math.isfinite(result[0])
+    _,info=tcp_reorder_conflict_search(*problem,initial_result=result)
+    assert info['status']=='NUMERIC_FAILURE' and info['nodes']==1
+
+
+def test_dynamic_branch_exhaustion_is_not_reported_as_physical_infeasibility():
+    import numpy as np
+    from mrta_reference.tcp_scheduler import tcp_reorder_conflict_search,numeric_parameters
+    points=np.array([[[1.,10.],[10.,10.]],[[9.,10.],[0.,10.]]])
+    routes=[np.array([0],np.int64),np.array([1],np.int64),np.empty(0,np.int64),np.empty(0,np.int64)]
+    bits=[np.zeros(len(r),np.int64) for r in routes]
+    result,info=tcp_reorder_conflict_search(routes,bits,points,np.full(2,11.),numeric_parameters(TCP_FAST))
+    assert result[3]==2 and info['status']=='BRANCH_SPACE_EXHAUSTED'
+    assert 1<info['nodes']<128
+
+
+@pytest.mark.parametrize('robots,second,conflict',[
+    ((0,1),(4.5,10.),False),((0,1),(4.4999,10.),True),
+    ((0,2),(4.,4.),False),((0,2),(4.,4.0001),True),
+])
+def test_dynamic_initial_tcp_boundaries_match_unchanged_greedy(robots,second,conflict):
+    import numpy as np
+    from mrta_reference.tcp_scheduler import _templates,tcp_dispatch_templates,tcp_dispatch_reorder,numeric_parameters
+    first=(1.,7.) if robots[1]==2 else (1.,10.)
+    points=np.array([[first,(first[0]+.1,first[1])],[second,(second[0]+.1,second[1])]])
+    routes=[np.empty(0,np.int64) for _ in range(4)]
+    routes[robots[0]],routes[robots[1]]=np.array([0],np.int64),np.array([1],np.int64)
+    bits=[np.zeros(len(r),np.int64) for r in routes];parameters=numeric_parameters(TCP_FAST)
+    processing=np.full(2,2.1)
+    greedy=tcp_dispatch_templates([_templates(routes[r],bits[r],points,processing,parameters) for r in range(4)],parameters)
+    result=tcp_dispatch_reorder(routes,bits,points,processing,parameters,np.empty((0,6),np.int64))
+    assert (greedy[3]==1)==(result[3]==1)==conflict
+
+
 def _spacing_diag_templates(crossing=False):
     import numpy as np
     a=np.array([[10.,0.,7.,10.,7.,0.,10.,0.,2.]])

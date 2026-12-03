@@ -373,10 +373,14 @@ class CommonBaselineEvaluator:
             for n,bit in zip(route,bits)) for route,bits in zip(routes,vectors)))
         if not hasattr(self,'_initial_native_results'):
             self._initial_native_results={}
+        if not hasattr(self,'_initial_native_times'):
+            self._initial_native_times={}
         if key not in self._initial_native_results:
             started=time.perf_counter()
             native=_priority_arrays(routes,travel,processing,points,parameters,vectors)
-            self.accounting.scheduler_time+=time.perf_counter()-started
+            duration=time.perf_counter()-started
+            self.accounting.scheduler_time+=duration
+            self._initial_native_times[key]=duration
             self.accounting.reference_calls+=1
             self.observe_tcp_native(native,routes,ids)
             self._initial_native_results[key]=native
@@ -448,6 +452,8 @@ class CommonBaselineEvaluator:
             self._remember_tcp_failure(outcome,[list(route.block_ids) for route in solution.routes],compact)
 
     def start_tcp_search(self):
+        if hasattr(self,'_initial_native_times'):
+            self._initial_native_times.clear()
         if self.config.tcp_constraints:
             self.tcp_diagnostics['initialization_accounting_snapshot'] = dict(
                 reference_calls=self.accounting.reference_calls,

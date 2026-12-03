@@ -1,6 +1,8 @@
 """Shared continuous TCP operation dispatcher; production remains greedy.
 
 The explicitly named backtrack entry is a bounded diagnostic experiment only.
+The opt-in reorder/search entries select remaining owned jobs dynamically;
+neither replaces the production greedy entry or its safety predicates.
 
 Numeric row: duration,x0,y0,x1,y1,start,end,node,kind. Kinds are
 MOVE=0, SETUP=1, WELD=2, POST=3, WAIT=4. All times are continuous.
@@ -125,9 +127,12 @@ def _first_relevant(rows, count, ready):
 
 
 @njit
-def tcp_earliest_start(template, robot, ready, output, counts, sd, dd, eps):
+def tcp_earliest_start(template, robot, ready, output, counts, sd, dd, eps,
+                       witness=None, not_before=-np.inf):
     candidate = template.copy()
     start = ready
+    if not_before > start:
+        start = not_before
     # A jump passes the complete forbidden interval of at least one fixed
     # operation. The finite timeline therefore needs no arbitrary retry cap.
     while True:
@@ -141,6 +146,9 @@ def tcp_earliest_start(template, robot, ready, output, counts, sd, dd, eps):
             while j < counts[other] and output[other, j, 5] <= candidate[6]:
                 fixed = output[other, j]
                 if tcp_conflict(candidate, fixed, robot, other, sd, dd, eps):
+                    if witness is not None:
+                        witness[0], witness[1] = candidate, fixed
+                        witness[2, 0:3] = (float(other), float(j), 0.)
                     blocked = True
                     low, high = tcp_forbidden(template, fixed, robot, other, sd, dd, eps)
                     if high < start or not math.isfinite(high):
@@ -163,6 +171,10 @@ def tcp_earliest_start(template, robot, ready, output, counts, sd, dd, eps):
             j = _first_relevant(output[other], counts[other], ready)
             while j < counts[other] and output[other, j, 5] <= start:
                 if tcp_conflict(waiting, output[other, j], robot, other, sd, dd, eps):
+                    if witness is not None:
+                        witness[0], witness[1] = waiting, output[other, j]
+                        witness[0, 8] = 4.
+                        witness[2, 0:3] = (float(other), float(j), 1.)
                     return np.inf
                 j += 1
     return start
@@ -471,6 +483,278 @@ def initial_pair_conflict(a, b, r, s, parameters):
         return abs(a[0]-b[0]) <= dy+eps and abs(a[1]-b[1]) < dy-eps
     return ((r//2 == s//2 and a[0]+dx > b[0]+eps)
             or (abs(a[0]-b[0]) <= dx+eps and abs(a[1]-b[1]) <= dy+eps))
+
+
+@njit
+def _reorder_job_trial(robot, position, routes, directions, points, processing, parameters,
+                       current, ready, first_job, output, counts, precedence):
+    """Plan one indivisible job, using the shared ESS and stationary WAIT check.
+
+    Only the planning transaction is indivisible: different robots' physical
+    operations may overlap. No operation duration or geometric path is changed.
+    A precedence row is (pred robot/node/kind, successor robot/node/kind).
+    """
+    node, bit = routes[robot][position], directions[robot][position]
+    entry, exit_point = points[node, bit], points[node, 1-bit]
+    scratch = np.empty((8, 9))
+    count, first_start = 0, np.inf
+    failure = np.full(27, np.nan)
+    failure[0:3] = (float(robot), float(node), 0.)
+    failure[8] = float(position)
+    cursor = ready
+    move_time = math.sqrt((current[0]-entry[0])**2+(current[1]-entry[1])**2)/parameters[0]
+    stationary_deployment = first_job and position == 0
+    for kind in range(4):
+        # Original first task starts at its original deployment point. An
+        # alternative first task always needs a MOVE from that same point.
+        if kind == 0 and stationary_deployment:
+            continue
+        row = np.zeros(9)
+        row[7], row[8] = float(node), float(kind)
+        if kind == 0:
+            row[0], row[1:3], row[3:5] = move_time, current, entry
+        elif kind == 1:
+            row[0], row[1:3], row[3:5] = parameters[1], entry, entry
+        elif kind == 2:
+            row[0] = processing[node]-parameters[1]-parameters[2]
+            row[1:3], row[3:5] = entry, exit_point
+        else:
+            row[0], row[1:3], row[3:5] = parameters[2], exit_point, exit_point
+        failure[2] = float(kind)
+        if row[0] < 0. or not np.isfinite(row[:5]).all():
+            failure[3] = 3.
+            return scratch, 0, np.inf, move_time, failure
+        lower = cursor
+        for edge in precedence:
+            if edge[3] != robot or edge[4] != node or not (edge[5] == kind or
+                    (stationary_deployment and kind == 1 and edge[5] == 0)):
+                continue
+            predecessor_end = -np.inf
+            for j in range(counts[edge[0]]):
+                previous = output[edge[0], j]
+                if int(previous[7]) == edge[1] and int(previous[8]) == edge[2]:
+                    predecessor_end = previous[6]
+                    break
+            if (not math.isfinite(predecessor_end) and edge[2] == 0 and
+                    len(routes[edge[0]]) and routes[edge[0]][0] == edge[1]):
+                # A deployment job has no physical MOVE. Its zero-length
+                # MOVE event coincides with SETUP start, preserving a branch
+                # endpoint even if a different rollout makes this job first.
+                for j in range(counts[edge[0]]):
+                    previous = output[edge[0], j]
+                    if int(previous[7]) == edge[1] and int(previous[8]) == 1:
+                        predecessor_end = previous[5]
+                        break
+            if not math.isfinite(predecessor_end):
+                # An actual precedence constraint, not a geometric collision.
+                failure[3:8] = (2., float(edge[0]), float(edge[1]), float(edge[2]), float(edge[2]))
+                row[5], row[6] = cursor, cursor+row[0]
+                failure[9:18] = row
+                return scratch, 0, np.inf, move_time, failure
+            lower = max(lower, predecessor_end)
+        witness = np.full((3, 9), np.nan)
+        begin = tcp_earliest_start(row, robot, cursor, output, counts,
+            parameters[3], parameters[4], parameters[5], witness, lower)
+        if not math.isfinite(begin):
+            failure[3] = witness[2, 2]
+            failure[4] = witness[2, 0]
+            failure[9:18], failure[18:27] = witness[0], witness[1]
+            if math.isfinite(witness[2, 0]):
+                other, index = int(witness[2, 0]), int(witness[2, 1])
+                failure[5], failure[6], failure[7] = witness[1, 7], witness[1, 8], witness[1, 8]
+                if int(witness[1, 8]) == 4 and index+1 < counts[other]:
+                    # Branch on the real operation immediately after this
+                    # WAIT. Its complete stationary interval remains checked.
+                    failure[7] = output[other, index+1, 8]
+            return scratch, 0, np.inf, move_time, failure
+        if count == 0:
+            first_start = begin
+        if begin > cursor:
+            wait = row.copy()
+            wait[0], wait[5], wait[6], wait[8] = begin-cursor, cursor, begin, 4.
+            wait[3:5] = wait[1:3]
+            scratch[count] = wait
+            count += 1
+        row[5], row[6] = begin, begin+row[0]
+        scratch[count] = row
+        count += 1
+        cursor = row[6]
+    return scratch, count, first_start, move_time, failure
+
+
+@njit
+def tcp_dispatch_reorder(routes, directions, points, processing, parameters, precedence):
+    """Native dynamic job selection with unchanged TCP motion/WAIT semantics.
+
+    Codes: 0 complete, 1 initial TCP conflict, 2 all remaining candidate jobs
+    blocked, 4 numeric failure. A job is committed only with its complete
+    MOVE/SETUP/WELD/POST chain; failed trials cannot strand a half-started weld.
+    Returned orders contain ORIGINAL route positions, never reassigned jobs.
+    """
+    maximum = 0
+    total = 0
+    for route in routes:
+        maximum = max(maximum, len(route))
+        total += len(route)
+    output = np.empty((4, 8*maximum+1, 9))
+    counts = np.zeros(4, np.int64)
+    completion = np.zeros(4)
+    finished = np.zeros((4, maximum), np.bool_)
+    orders = np.full((4, maximum), -1, np.int64)
+    order_count = np.zeros(4, np.int64)
+    skips = np.empty((max(1, total), 28))
+    skipped = 0
+    blocked = np.empty((max(1, total), 27))
+    blocked_count = 0
+    operations = [np.empty((0, 9)) for _ in range(4)]
+    current = np.zeros((4, 2))
+    initial = np.zeros((4, 9))
+    if len(parameters) < 7 or parameters[0] <= 0. or not np.isfinite(parameters).all():
+        return np.inf, operations, completion, 4, orders, skips[:0], blocked[:0]
+    for r in range(4):
+        if len(routes[r]):
+            current[r] = points[routes[r][0], directions[r][0]]
+            initial[r, 1:3], initial[r, 3:5] = current[r], current[r]
+    if not np.isfinite(current).all():
+        return np.inf, operations, completion, 4, orders, skips[:0], blocked[:0]
+    for r in range(4):
+        for s in range(r+1, 4):
+            if len(routes[r]) and len(routes[s]) and tcp_conflict(initial[r], initial[s], r, s,
+                    parameters[3], parameters[4], parameters[5]):
+                return np.inf, operations, completion, 1, orders, skips[:0], blocked[:0]
+    committed = 0
+    while committed < total:
+        selected = -1
+        selected_position = -1
+        selected_rows = np.empty((8, 9))
+        selected_count = 0
+        selected_skip = np.full(27, np.nan)
+        best = (np.inf, 0., 0., 4)
+        blocked_count = 0
+        numeric_failure = False
+        for r in range(4):
+            preferred = -1
+            remaining_processing = 0.
+            for k in range(len(routes[r])):
+                if not finished[r, k]:
+                    if preferred < 0:
+                        preferred = k
+                    remaining_processing += processing[routes[r][k]]
+            if preferred < 0:
+                continue
+            preferred_failure = np.full(27, np.nan)
+            local_position, local_count = -1, 0
+            local_rows = np.empty((8, 9))
+            local_best = (np.inf, np.inf, maximum+1)
+            # All remaining alternatives are checked if the preferred job is
+            # blocked. No adjacent-job window restricts the candidate space.
+            for k in range(preferred, len(routes[r])):
+                if finished[r, k]:
+                    continue
+                trial, size, begin, move_time, failure = _reorder_job_trial(r, k,
+                    routes, directions, points, processing, parameters, current[r], completion[r],
+                    order_count[r] == 0, output, counts, precedence)
+                if not size:
+                    blocked[blocked_count] = failure
+                    blocked_count += 1
+                    if failure[3] == 3.:
+                        numeric_failure = True
+                    if k == preferred:
+                        preferred_failure = failure
+                    continue
+                priority = (begin, move_time, k)
+                if priority < local_best:
+                    local_position, local_count, local_rows, local_best = k, size, trial.copy(), priority
+                if k == preferred:
+                    break
+            if local_position < 0:
+                continue
+            priority = (local_best[0], -remaining_processing, -completion[r], r)
+            if priority < best:
+                selected, selected_position = r, local_position
+                selected_rows, selected_count, selected_skip = local_rows.copy(), local_count, preferred_failure.copy()
+                best = priority
+        if selected < 0:
+            for r in range(4):
+                operations[r] = output[r, :counts[r]].copy()
+            return np.inf, operations, completion, 4 if numeric_failure else 2, orders, skips[:skipped].copy(), blocked[:blocked_count].copy()
+        r, position = selected, selected_position
+        output[r, counts[r]:counts[r]+selected_count] = selected_rows[:selected_count]
+        counts[r] += selected_count
+        completion[r] = selected_rows[selected_count-1, 6]
+        current[r] = points[routes[r][position], 1-directions[r][position]]
+        orders[r, order_count[r]] = position
+        order_count[r] += 1
+        finished[r, position] = True
+        if math.isfinite(selected_skip[0]):
+            skips[skipped, :27] = selected_skip
+            skips[skipped, 27] = float(routes[r][position])
+            skipped += 1
+        committed += 1
+    for r in range(4):
+        operations[r] = output[r, :counts[r]].copy()
+    return max(completion), operations, completion, 0, orders, skips[:skipped].copy(), blocked[:0]
+
+
+def tcp_reorder_conflict_search(routes, directions, points, processing, parameters, *,
+                                max_nodes=128, initial_result=None):
+    """Bounded operation-precedence branches over the native dynamic rollout.
+
+    This is search bookkeeping, not a second scheduler. Every node invokes
+    tcp_dispatch_reorder, with end(A)<=start(B) constraints that actually affect
+    ESS and the complete pre-operation WAIT. Branches use recorded collisions.
+    """
+    if not 1 <= max_nodes <= 128:
+        raise ValueError('dynamic conflict-search budget must be in [1,128]')
+    empty = np.empty((0, 6), np.int64)
+    root = initial_result if initial_result is not None else tcp_dispatch_reorder(
+        routes, directions, points, processing, parameters, empty)
+    labels = {0:'FEASIBLE', 1:'INITIAL_TCP_CONFLICT', 2:'ALL_CANDIDATES_BLOCKED', 4:'NUMERIC_FAILURE'}
+    history = []
+    queue = [((), root)]
+    seen = {()}
+    nodes = 0
+    best, best_edges, best_progress = root, (), -1
+    while queue and nodes < max_nodes:
+        edges, available = queue.pop(0)
+        result = available if available is not None else tcp_dispatch_reorder(routes, directions,
+            points, processing, parameters, np.asarray(edges, dtype=np.int64).reshape(-1,6))
+        nodes += 1
+        value, operations, completion, code, orders, skips, blockages = result
+        progress = int(np.count_nonzero(orders >= 0))
+        record = dict(node=nodes,constraints=[list(edge) for edge in edges],
+                      status=labels[code],completed_jobs=progress)
+        history.append(record)
+        if progress > best_progress:
+            best, best_edges, best_progress = result, edges, progress
+        if code == 0:
+            return result, dict(status='FEASIBLE',nodes=nodes,budget=max_nodes,
+                constraints=[list(edge) for edge in edges],history=history)
+        if code in (1,4):
+            if nodes == 1:
+                return result, dict(status=labels[code],nodes=nodes,budget=max_nodes,constraints=[],history=history)
+            continue
+        # Use one direct geometric blockage not already split at this node.
+        # WAIT evidence retains its real row; its immediately following real
+        # operation provides a meaningful, enforceable precedence endpoint.
+        for blockage in blockages:
+            if not np.isfinite(blockage[:8]).all() or int(blockage[3]) not in (0,1):
+                continue
+            edge = tuple(int(blockage[k]) for k in (0,1,2,4,5,7))
+            if edge[2] not in range(4) or edge[5] not in range(4):
+                continue
+            reverse = edge[3:] + edge[:3]
+            if edge in edges or reverse in edges:
+                continue
+            record['conflict'] = list(edge)
+            for addition in (edge, reverse):
+                child = tuple(sorted((*edges, addition)))
+                if child not in seen:
+                    seen.add(child)
+                    queue.append((child,None))
+            break
+    return best, dict(status='BUDGET_LIMIT' if queue else 'BRANCH_SPACE_EXHAUSTED',
+        nodes=nodes,budget=max_nodes,constraints=[list(edge) for edge in best_edges],history=history)
 
 
 def event_schedule(solution, config, directions=None, *, scope=None):
