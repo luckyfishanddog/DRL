@@ -27,6 +27,143 @@ FAST = ScientificConfig(weld_speed=1.0, empty_speed=1.0, t_pre=1.0, t_post=1.0)
 TCP_FAST = replace(FAST, interference_model='TCP_SD_DD_V1')
 
 
+def test_unified_native_s2_matches_python_first_on_small_complete_jobs():
+    import numpy as np
+    from mrta_reference.tcp_scheduler import _tcp_s2_first_native,tcp_reorder_conflict_search,tcp_unified_dispatch
+    problem=_dynamic_reorder_fixture(False)
+    expected,diagnostic=tcp_reorder_conflict_search(*problem)
+    native,reason,nodes,_=_tcp_s2_first_native(*problem,128,10.)
+    assert reason==0 and nodes==diagnostic['nodes']
+    assert native[0]==expected[0]
+    for a,b in zip(native[1],expected[1]):np.testing.assert_array_equal(a,b)
+    combined,info=tcp_unified_dispatch(*problem)
+    assert combined[3]==0 and info[0]==2 and info[3]==0 and info[4]==-1
+
+
+def test_s2_expired_root_does_not_allocate_an_unvisitable_branch_queue(monkeypatch):
+    import numpy as np
+    import mrta_reference.tcp_scheduler as tcp
+    problem=_dynamic_reorder_fixture(False)
+    root=tcp.tcp_dispatch_reorder(*problem,np.empty((0,6),np.int64))
+    assert root[3]==2
+    monkeypatch.setattr(tcp,'tcp_dispatch_reorder',lambda *a:root)
+    original_empty=np.empty
+    def allocate(shape,*args,**kwargs):
+        assert not (isinstance(shape,tuple) and len(shape)==3)
+        return original_empty(shape,*args,**kwargs)
+    monkeypatch.setattr(np,'empty',allocate)
+    ticks=iter((0.,1.,1.01))
+    monkeypatch.setattr(tcp,'_dispatch_clock',lambda:next(ticks))
+    result,reason,nodes,_=tcp._tcp_s2_first_native.py_func(*problem,128,.001)
+    assert result is root and reason==5 and nodes==1
+
+
+def test_unified_fallback_restarts_original_inputs_and_never_recovers_initial_or_numeric(monkeypatch):
+    import numpy as np
+    import mrta_reference.tcp_scheduler as tcp
+    problem=_dynamic_reorder_fixture(False)
+    good=tcp.tcp_dispatch_reorder(*problem,np.empty((0,6),np.int64))
+    partial=(math.inf,*good[1:3],2,*good[4:])
+    feasible=(1.,*good[1:3],0,*good[4:])
+    calls=[]
+    monkeypatch.setattr(tcp,'_tcp_s2_first_native',lambda *args:(partial,3,128,.01))
+    def fallback(routes,bits,points,processing,parameters):
+        assert routes is problem[0] and bits is problem[1]
+        calls.append(1);return feasible,np.empty((0,25))
+    monkeypatch.setattr(tcp,'tcp_dispatch_candidate_arbitration',fallback)
+    result,info=tcp.tcp_unified_dispatch.py_func(*problem)
+    assert result[0]==1. and info[3]==1 and len(calls)==1
+    for code in (1,4):
+        bad=(math.inf,*good[1:3],code,*good[4:])
+        monkeypatch.setattr(tcp,'_tcp_s2_first_native',lambda *args:(bad,code,1,.01))
+        result,info=tcp.tcp_unified_dispatch.py_func(*problem)
+        assert result[3]==code and info[3]==0 and len(calls)==1
+
+
+@pytest.mark.parametrize('order',(2.,3.))
+def test_hga_compiled_vnd_candidate_uses_unified_native_cmax(order):
+    import numpy as np
+    from mrta_baselines.hga import _vnd_tcp_state,_vnd_tcp_candidate
+    from mrta_reference.tcp_scheduler import tcp_unified_dispatch
+    problem=_dynamic_reorder_fixture(False)
+    problem[-1][6]=order
+    expected,_=tcp_unified_dispatch(*problem)
+    state=_vnd_tcp_state()
+    assert _vnd_tcp_candidate(state,*problem)
+    assert state[0][0]==pytest.approx(expected[0]) and state[4][2]==1
+    for actual,wanted in zip(state[1][:4],expected[1]):np.testing.assert_array_equal(actual,wanted)
+
+
+def test_s3a_first_uses_s2_only_for_deadlock_and_restarts_original_inputs(monkeypatch):
+    import numpy as np
+    import mrta_reference.tcp_scheduler as tcp
+    problem=_dynamic_reorder_fixture(False)
+    good=tcp.tcp_dispatch_reorder(*problem,np.empty((0,6),np.int64))
+    calls=[]
+    def recovery(routes,bits,points,processing,parameters,*budget):
+        assert routes is problem[0] and bits is problem[1]
+        calls.append(1)
+        return (1.,*good[1:3],0,*good[4:]),0,2,.001
+    monkeypatch.setattr(tcp,'_tcp_s2_first_native',recovery)
+    for code in (0,1,4,2):
+        value=1. if code==0 else math.inf
+        result=(value,*good[1:3],code,*good[4:])
+        monkeypatch.setattr(tcp,'tcp_dispatch_candidate_arbitration',lambda *a:(result,np.empty((0,25))))
+        selected,info=tcp._tcp_s3a_first_dispatch.py_func(*problem)
+        assert info[3]==int(code==2)
+        assert selected[3]==(0 if code==2 else code)
+    assert len(calls)==1
+
+
+@pytest.mark.parametrize('arbitrate',(False,True))
+def test_dynamic_candidate_lower_bound_preserves_exact_selection_and_safety_trials(monkeypatch,arbitrate):
+    import numpy as np
+    import mrta_reference.tcp_scheduler as tcp
+    original=tcp._reorder_job_trial
+    calls=[]
+    def counted(*args):
+        calls.append(1)
+        return original(*args)
+    monkeypatch.setattr(tcp,'_reorder_job_trial',counted)
+    totals=[0,0]
+    for seed in range(20):
+        rng=np.random.default_rng(seed)
+        points=np.empty((16,2,2))
+        routes=[np.arange(4*r,4*r+4,dtype=np.int64) for r in range(4)]
+        bits=[np.zeros(4,np.int64) for _ in range(4)]
+        for r in range(4):
+            y=10. if r<2 else 1.
+            x=rng.uniform(0.,15.,4)
+            x[0]=0. if r%2==0 else 15.
+            points[routes[r],0]=np.column_stack((x,np.full(4,y)))
+            points[routes[r],1]=points[routes[r],0]+np.array([.2,0.])
+        parameters=tcp.numeric_parameters(TCP_FAST)
+        problem=(routes,bits,points,np.full(16,2.2),parameters,np.empty((0,6),np.int64))
+        outputs=[]
+        for index,enabled in enumerate((False,True)):
+            before=len(calls)
+            outputs.append(tcp.tcp_dispatch_reorder.py_func(*problem,arbitrate=arbitrate,
+                prune_candidates=enabled,reuse_proposals=enabled))
+            totals[index]+=len(calls)-before
+        a,b=outputs
+        assert a[0]==b[0] and a[3]==b[3]
+        for index in (1,2,4,5,6):
+            assert len(a[index])==len(b[index])
+            for first,second in zip(a[index],b[index]):np.testing.assert_array_equal(first,second)
+    assert totals[1]<totals[0]
+
+
+def test_reused_proposal_wait_must_be_safe_against_new_motion():
+    import numpy as np
+    from mrta_reference.tcp_scheduler import _reorder_proposal_safe,numeric_parameters
+    rows=np.array([[5.,0.,10.,0.,10.,0.,5.,0.,4.],
+                   [1.,0.,10.,0.,10.,5.,6.,0.,1.]])
+    added=np.array([[3.,8.,10.,2.,10.,1.,4.,1.,0.]])
+    parameters=numeric_parameters(TCP_FAST)
+    assert _reorder_proposal_safe(rows[1:],1,added,1,0,1,parameters)
+    assert not _reorder_proposal_safe(rows,2,added,1,0,1,parameters)
+
+
 def _dynamic_reorder_fixture(extra=True):
     import numpy as np
     from mrta_reference.tcp_scheduler import numeric_parameters
@@ -536,7 +673,7 @@ def test_tcp_identity_keeps_legacy_configuration_and_scope():
     assert 'interference_model' not in old.scientific_mapping()
     assert old.scientific_hash != TCP_SCIENTIFIC_CONFIG_V1.scientific_hash
     assert FORMAL_SCOPE_V2.reference_scheduler_policy_id == 'NATIVE_PRIORITY_FOUR_ROBOTS'
-    assert TCP_SCOPE_V1.reference_scheduler_policy_id == 'NATIVE_TCP_OPERATION_EVENT_V1'
+    assert TCP_SCOPE_V1.reference_scheduler_policy_id == 'NATIVE_TCP_S2_FIRST_S3A_FALLBACK_V1'
     assert TCP_SCOPE_V1.scope_hash != FORMAL_SCOPE_V2.scope_hash
 
 
@@ -662,7 +799,7 @@ def test_tcp_formal_entry_profiles_and_result_paths_preserve_history(monkeypatch
     assert old.by == (5.5,6.5) and not old.tcp_constraints
     assert old_scope.reference_scheduler_policy_id == 'NATIVE_PRIORITY_FOUR_ROBOTS'
     assert new.by == (5.,7.) and new.tcp_constraints
-    assert new_scope.reference_scheduler_policy_id == 'NATIVE_TCP_OPERATION_EVENT_V1'
+    assert new_scope.reference_scheduler_policy_id == 'NATIVE_TCP_S2_FIRST_S3A_FALLBACK_V1'
     monkeypatch.setattr(entry,'CONFIG',new)
     monkeypatch.setattr(entry,'EXPERIMENT_SCOPE',new_scope)
     assert not entry.complete_budget({'status':'FEASIBLE','diagnostic':'{}'},'hga')

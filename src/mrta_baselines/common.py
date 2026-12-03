@@ -340,7 +340,8 @@ class CommonBaselineEvaluator:
             completed_welds.append(sum(kind==2 for kind,_,_ in ops))
             done = sum(kind==3 for kind,_,_ in ops)
             completed_posts.append(done)
-            next_tasks.append(route[done] if done<len(route) else None)
+            completed_ids={node for kind,node,_ in ops if kind==3}
+            next_tasks.append(next((node for node in route if node not in completed_ids),None))
             last_kind = next((kind for kind,_,_ in reversed(ops) if kind!=4),None)
             next_kinds.append(None if done>=len(route) else
                               1 if last_kind is None else 0 if last_kind==3 else last_kind+1)
@@ -377,12 +378,15 @@ class CommonBaselineEvaluator:
             self._initial_native_times={}
         if key not in self._initial_native_results:
             started=time.perf_counter()
-            native=_priority_arrays(routes,travel,processing,points,parameters,vectors)
+            native_code=np.full(1,-1,np.int64)
+            dispatch_info=np.zeros(10)
+            native=_priority_arrays(routes,travel,processing,points,parameters,vectors,
+                native_code=native_code,dispatch_info=dispatch_info)
             duration=time.perf_counter()-started
             self.accounting.scheduler_time+=duration
             self._initial_native_times[key]=duration
             self.accounting.reference_calls+=1
-            self.observe_tcp_native(native,routes,ids)
+            self.observe_tcp_native(native,routes,ids,native_code=int(native_code[0]),dispatch_info=dispatch_info)
             self._initial_native_results[key]=native
         return self._initial_native_results[key]
 
@@ -399,6 +403,7 @@ class CommonBaselineEvaluator:
         """Merge counts and two brief witnesses from evaluations already done in VND."""
         values,operations,routes,_,counts = state
         phase = self.tcp_diagnostics[self.tcp_phase]
+        if len(values)>=14:self._observe_dispatch_cost(values[6:14])
         phase['native_evaluations'] += int(sum(counts))
         for key,count in zip(('initial_tcp_conflict','dispatch_deadlock','feasible','numeric_failure'),counts):
             phase[key] += int(count)
@@ -412,16 +417,30 @@ class CommonBaselineEvaluator:
             compact = [[(int(op[8]),ids[int(op[7])],float(op[6])) for op in rows]
                        for rows in operations[offset:offset+4]]
             route_ids = [[ids[int(node)] for node in route] for route in routes[offset:offset+4]]
-            reason = 'dispatch_deadlock' if any(len(rows) for rows in compact) else 'initial_tcp_conflict'
+            code=(int(values[3+slot]) if len(values)>3+slot and math.isfinite(values[3+slot]) else
+                  2 if any(len(rows) for rows in compact) else 1)
+            reason = 'initial_tcp_conflict' if code==1 else 'dispatch_deadlock'
             self._remember_tcp_failure(reason,route_ids,compact)
 
-    def observe_tcp_native(self, native, routes, ids):
+    def _observe_dispatch_cost(self, values):
+        keys=('evaluations','s2_seconds','s3a_seconds','s2_nodes','second_stage_calls',
+              's2_time_limits','s2_node_limits','s2_root_feasible')
+        costs=self.tcp_diagnostics[self.tcp_phase].setdefault('dispatch_cost',dict.fromkeys(keys,0.))
+        for key,value in zip(keys,values):costs[key]+=float(value)
+
+    def observe_tcp_native(self, native, routes, ids, native_code=None,dispatch_info=None):
         """Observe this existing kernel return; never schedule or change fitness."""
         if not self.config.tcp_constraints:
             return
+        if dispatch_info is not None:
+            info=dispatch_info
+            self._observe_dispatch_cost((1.,info[8],info[9],info[2],info[3],
+                float(info[1]==5),float(info[1]==3),float(info[1]==0 and info[2]==1)))
         value,_,operations,_ = native
         outcome = ('numeric_failure' if math.isnan(value) else 'feasible' if math.isfinite(value) else
                    'dispatch_deadlock' if any(len(ops) for ops in operations) else 'initial_tcp_conflict')
+        if native_code is not None and native_code>=0:
+            outcome={0:'feasible',1:'initial_tcp_conflict',2:'dispatch_deadlock',4:'numeric_failure'}.get(native_code,'numeric_failure')
         self._count_tcp_outcome(outcome)
         if outcome in ('initial_tcp_conflict','dispatch_deadlock'):
             completed=sum(int((ops[:,8]==3).sum()) for ops in operations if len(ops))
@@ -437,7 +456,7 @@ class CommonBaselineEvaluator:
         if not self.config.tcp_constraints:
             return
         outcome = ('feasible' if schedule.feasible else 'initial_tcp_conflict' if
-                   schedule.status in (ScheduleStatus.INFEASIBLE,ScheduleStatus.DEADLOCK) and not schedule.operations else
+                   schedule.status is ScheduleStatus.INFEASIBLE and not schedule.operations else
                    'dispatch_deadlock' if schedule.status is ScheduleStatus.DEADLOCK else 'numeric_failure')
         self._count_tcp_outcome(outcome)
         if outcome in ('initial_tcp_conflict','dispatch_deadlock'):

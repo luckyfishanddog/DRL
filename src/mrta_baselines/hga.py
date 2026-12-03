@@ -1625,7 +1625,9 @@ def _vnd_tcp_state():
     for _ in range(12):
         operations.append(np.empty((0,9)))
         routes.append(np.empty(0,np.int64))
-    return np.full(4,np.nan),operations,routes,np.zeros(4),np.zeros(4,np.int64)
+    values=np.zeros(14)
+    values[:6]=np.nan
+    return values,operations,routes,np.zeros(4),np.zeros(4,np.int64)
 
 
 @njit
@@ -1637,12 +1639,19 @@ def _vnd_tcp_current(state,value,operations,routes,completion):
 
 
 @njit
-def _vnd_tcp_observe(state,value,operations,routes):
+def _vnd_tcp_observe(state,value,operations,routes,native_code=-1,dispatch_info=None):
+    if dispatch_info is not None and len(state[0])>=14:
+        info=dispatch_info
+        state[0][6:]+=np.array([1.,info[8],info[9],info[2],info[3],
+            1. if info[1]==5 else 0.,1. if info[1]==3 else 0.,
+            1. if info[1]==0 and info[2]==1 else 0.])
     nonempty,total = False,0
     for r in range(4):
         nonempty = nonempty or len(operations[r])>0
         total += len(routes[r])
     outcome = 3 if math.isnan(value) else 2 if math.isfinite(value) else 1 if nonempty else 0
+    if native_code>=0:
+        outcome = 2 if native_code==0 else 0 if native_code==1 else 1 if native_code==2 else 3
     state[4][outcome] += 1
     if outcome not in (0,1):
         return
@@ -1656,14 +1665,18 @@ def _vnd_tcp_observe(state,value,operations,routes):
             keep = progress > tcp_operation_progress(state[1][offset:offset+4],old_total)
         if keep:
             state[0][slot] = value
+            if len(state[0])>3+slot:
+                state[0][3+slot]=float(native_code if native_code>=0 else (1 if outcome==0 else 2))
             for r in range(4):
                 state[1][offset+r],state[2][offset+r] = operations[r],routes[r]
 
 
 @njit
 def _vnd_tcp_candidate(state,routes,bits,points,processing,parameters):
-    value,operations,completion = tcp_fixed_arrays(routes,bits,points,processing,parameters)
-    _vnd_tcp_observe(state,value,operations,routes)
+    native_code=np.full(1,-1,np.int64)
+    dispatch_info=np.zeros(10)
+    value,operations,completion = tcp_fixed_arrays(routes,bits,points,processing,parameters,native_code,dispatch_info)
+    _vnd_tcp_observe(state,value,operations,routes,native_code[0],dispatch_info)
     if math.isfinite(value):
         accept = True  # The route-cost improvement was screened by the caller.
     elif math.isfinite(state[0][0]) or math.isnan(value):
@@ -1701,8 +1714,10 @@ def _vnd_oriented_arrays(routes, directions, travel, processing, points, eligibl
     tcp_mode = route_objective and len(parameters)>6
     tcp_state = _vnd_tcp_state() if native_state is None else native_state
     if tcp_mode and tcp_state[0][3] != 1.:
-        value,tcp_ops,completion = tcp_fixed_arrays(current,bits,points,processing,parameters)
-        _vnd_tcp_observe(tcp_state,value,tcp_ops,current)
+        native_code=np.full(1,-1,np.int64)
+        dispatch_info=np.zeros(10)
+        value,tcp_ops,completion = tcp_fixed_arrays(current,bits,points,processing,parameters,native_code,dispatch_info)
+        _vnd_tcp_observe(tcp_state,value,tcp_ops,current,native_code[0],dispatch_info)
         _vnd_tcp_current(tcp_state,value,tcp_ops,current,completion)
     if not route_objective:
         score, ops, pairs, nominal, follows = _fixed_native_update(

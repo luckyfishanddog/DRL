@@ -42,7 +42,7 @@ from run_fixed_taskset_experiment import (
     CONFIG, FIELDS, LIMIT, json_text, solution_record, SCIENCE_VERSION, EXPERIMENT_SCOPE,
 )
 
-WEIGHTS=SCALE_WEIGHTS=ROOT/'models/tcp_event_v1/gnn_vns_br_hga_k2_0p5m.pt'
+WEIGHTS=SCALE_WEIGHTS=ROOT/'models/tcp_event_v1/gnn_vns_br_hga_k2_0p5m_unified.pt'
 SCALE_DATA=ROOT/'data/weld_layout/scale1000'
 OUTPUT_FIELDS=('trial',*FIELDS)
 SCALE_FIELDS=('dataset','variant',*OUTPUT_FIELDS)
@@ -527,10 +527,6 @@ def check_model_features(checkpoint):
 def load_model(dataset='original', variant='full_gnn', *, checkpoint=None, path=None, gat_layers=None):
     if checkpoint is None:
         selected_path = Path(path or (SCALE_WEIGHTS if dataset == 'scale1000' else WEIGHTS))
-        if CONFIG.tcp_constraints and path is None and not selected_path.exists():
-            # Inference may read a historical checkpoint; training always writes
-            # to the new version's path and cannot replace the historical file.
-            selected_path = ROOT/'models'/selected_path.name
         checkpoint = torch.load(selected_path,
                                  map_location='cpu', weights_only=False)
         if CONFIG.tcp_constraints:
@@ -557,7 +553,7 @@ def load_model(dataset='original', variant='full_gnn', *, checkpoint=None, path=
 
 
 def run_one(split, name, taskset, seed, *, trial='main', time_limit=None, model=None, checkpoint=None,
-            dataset='original', source='original', variant='full_gnn', diagnose=False):
+            dataset='original', source='original', variant='full_gnn', diagnose=False,include_timeline=False):
     if dataset == 'original' and split != 'train':
         raise ValueError('this round runs TRAIN smoke only; VALIDATION and TEST are untouched')
     started = time.perf_counter()
@@ -600,6 +596,9 @@ def run_one(split, name, taskset, seed, *, trial='main', time_limit=None, model=
                solution=json_text(solution_record(solution, state.bits)))
     if dataset == 'scale1000':
         row.update(dataset=source, variant=variant)
+    if include_timeline:
+        from run_fixed_taskset_experiment import schedule_record
+        row['timeline']=json_text(schedule_record(schedule))
     print('BR_RESULT', json_text({k: v for k, v in row.items() if k not in ('solution', 'diagnostic')}), flush=True)
     return row
 

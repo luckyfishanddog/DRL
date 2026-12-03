@@ -350,6 +350,34 @@ def test_complete_partial_result_and_packaging_reuse_native_evaluation(workspace
     assert workspace.evaluations == len(calls) == 1
 
 
+def test_native_cache_distinguishes_dispatch_node_and_time_budgets(workspace, monkeypatch):
+    calls=fake_native(monkeypatch)
+    routes,bits=one_job(workspace,hi=2)
+    first=workspace.evaluate_partial(routes,bits)
+    assert workspace.evaluate_partial(routes,bits) is first
+    workspace.numeric.parameters[7]=64.
+    second=workspace.evaluate_partial(routes,bits)
+    assert second is not first
+    workspace.numeric.parameters[8]=.2
+    third=workspace.evaluate_partial(routes,bits)
+    assert third is not second
+    workspace.numeric.parameters[6]=3. if workspace.numeric.parameters[6]==2. else 2.
+    fourth=workspace.evaluate_partial(routes,bits)
+    assert fourth is not third
+    assert workspace.evaluations==len(calls)==4
+
+
+def test_unified_diagnostic_decodes_cached_trace_without_native_replay(workspace, monkeypatch):
+    calls=fake_native(monkeypatch)
+    state=workspace.evaluate_partial(*one_job(workspace,hi=2))
+    state=replace(state,native_trace=np.array([3.,3.,128.,1.,0.,0.,1.,.1,.101,.002]))
+    detail=workspace.diagnostic_record(state)
+    assert detail['selected_strategy']=='S3a' and detail['s2_reason']=='BUDGET_LIMIT'
+    assert detail['fallback_used'] and detail['completed_jobs']==1
+    assert detail['s2_seconds']==pytest.approx(.101)
+    assert len(calls)==workspace.evaluations==1
+
+
 
 
 

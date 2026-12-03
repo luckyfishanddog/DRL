@@ -686,7 +686,11 @@ def test_iafgi_native_initial_cache_reuses_full_results_and_distinguishes_scienc
     e.native_initial_result(routes,travel,changed,points,p,('a',),(),directions=bits)
     moved=points+.1
     e.native_initial_result(routes,travel,processing,moved,p,('a',),(),directions=bits)
-    assert len(calls)==e.accounting.reference_calls==4 and e.accounting.certifier_calls==0
+    node_budget=p.copy();node_budget[7]=64.
+    e.native_initial_result(routes,travel,processing,points,node_budget,('a',),(),directions=bits)
+    time_budget=p.copy();time_budget[8]=.2
+    e.native_initial_result(routes,travel,processing,points,time_budget,('a',),(),directions=bits)
+    assert len(calls)==e.accounting.reference_calls==6 and e.accounting.certifier_calls==0
 
 
 def _itlfoa_workspace(parents, config=None):
@@ -1003,6 +1007,13 @@ def test_tcp_scale1000_schedule_observer_recognizes_initial_infeasible_without_r
     assert evaluator.tcp_diagnostics['initialization']['numeric_failure']==0
     assert evaluator.tcp_diagnostics['first_failure']['dispatch_code']==1
     assert evaluator.accounting.reference_calls==0
+    other=CommonBaselineEvaluator((),TCP_SCIENTIFIC_CONFIG_V1,TCP_SCOPE_V1,time_limit=math.inf,
+        checkpoints=(),certify=False)
+    other.observe_tcp_schedule(ScheduleResult(ScheduleStatus.DEADLOCK),solution)
+    assert other.tcp_diagnostics['initialization']['initial_tcp_conflict']==0
+    assert other.tcp_diagnostics['initialization']['dispatch_deadlock']==1
+    assert other.tcp_diagnostics['first_failure']['dispatch_code']==2
+    assert other.accounting.reference_calls==0
 
 
 def test_tcp_terminal_failure_orders_post_count_ratio_time_and_keeps_first(monkeypatch):

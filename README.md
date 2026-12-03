@@ -35,14 +35,14 @@ S3尚未实施：当前没有与这批几何配套、可直接复用且经真实
 Baseline直接复用历史GAT-2验证，原上限180秒且没有初始Cmax，不能冒充严格20秒同预算消融；新四方案统一20秒。实验完成数量和结论以本地Pilot汇总为准。
 不重跑3000个教师、75个旧标签分片或GAT深度实验，不使用TEST，不启动HPC。
 
-## 当前阶段：HGA-K2 0.5m GAT深度与500例独立验证
+## 当前阶段：统一调度器与HGA-K2 / GAT-2端到端Pilot
 
-唯一教师为已完成的HGA-K2：3000例、75个持久化标签分片，5个无路线TRAIN保留。现有GAT-2直接复用，只新增GAT-1/3/4；hidden=64、heads=4、联合BCE+Pairwise、seed=20261126、24轮、2400/600按layout_id划分不变。
-统一入口为`scripts/run_hga_k2_0p5m_train.py`；`run_gnn_vns_br.py`保留K2监督、检查点、当前推理和已验证初始化的共享函数，旧0.3m WAG/HGA深度训练、验证、Bootstrap及547例诊断入口已移除。
-独立输入为`data/weld_layout/scale1000_0p5m/validation.jsonl`全部500例，验证seed=20261129。HGA-K2保持200000有效子代，四种GAT运行当前BRConfig与initialize_feasible，直接复用原生数组，不追加调度。
-结果为`results/tcp_event_v1/hga_k2_0p5m_validation/{training_depths.csv,hga_k2.csv,gnn_depths.csv,summary.md}`。训练、独立验证的实际完成数以summary为准，不以入口就绪代替完成。
-现有HPC包内执行`commands\run_hga_k2_0p5m.cmd all`；分阶段支持`train-depths`、`validate`、`summary`和`--check-only`，最多56个实际获分配的CPU进程或训练线程。完整说明见包根README_HPC_CMD.md。
-旧0.3m四个scale3000模型、深度结果和诊断CSV已作废并清理。`data/weld_layout/scale1000/`及`scale1000_0p5m/`的TRAIN/VALIDATION/TEST原始数据完整保留，TEST不参与本阶段。
+共享TCP入口保持S2-first + S3a-fallback。S2保持first分支、最多128节点；死锁、节点或时间预算终止后，从原路线、方向和初始TCP运行S3a。100ms配置下的HGA长跑已因小时级成本停止，当前先标定严格预算，目标为单例完成200000有效子代且在30分钟以内。S3a-first仅作备选。初始TCP冲突和数值失败不进入普通死锁恢复。SD=3.5m、DD=3.0m、连续运动、WAIT、epsilon及端点规则不变。
+HGA初始化、种群、编译的M1–M6 VND和子代使用同一原生内核，保持200000有效子代及VND TCP候选预算2。GAT-2初始化、候选评价和VNS共用该内核，最终结果复用已算时间线。缓存保留完整调度参数，包括节点和时间预算。
+现有入口为`scripts/run_hga_k2_0p5m_train.py --stage unified-pilot`，使用`D:\pybullet_test\.venv\Scripts\python.exe -B -u -X utf8`从DRL目录运行。当前先运行`--unified-phase profile --workers 1`，2000有效子代短跑不计入完整T2；`profile-cost`用于分项计时，`profile-dispatch`用于固定输入的限时测量。预算确定后再运行combined、rescore、hga、gat。阶段结果保存在`results/tcp_event_v1/unified_scheduler_pilot/{results.csv,summary.md}`。
+组合调度50例实测44例可行，保留原19例；50份旧教师中45份完整路线可直接重调度，其余5份无保存路线；GAT-2诊断50例全部可行。HGA完整T2重算进度和最终3000例教师决策以本轮summary为准。本阶段不训练网络、不重新生成排样、不运行WAG或其他GAT深度，也不启动3000例全量教师搜索。
+旧3000例教师、旧标签和checkpoint只用于历史对照。未来正式教师目录为`results/tcp_event_v1/hga_k2_0p5m_unified_teachers/`，标签为`data/gnn_rule_guided/hga_k2_0p5m_unified/`，模型为`models/tcp_event_v1/gnn_vns_br_hga_k2_0p5m_unified.pt`，验证结果为`results/tcp_event_v1/hga_k2_0p5m_unified_validation/`。本阶段未生成这些训练产物；默认推理不再自动回退到旧checkpoint。
+旧实现和专属训练产物须等端到端实验通过后再清理，实际清理清单见本轮summary。完整旧教师路线在替代数据生成前保留。`data/weld_layout/scale1000/`及`scale1000_0p5m/`的TRAIN/VALIDATION/TEST原始数据完整保留，TEST不参与本阶段。
 
 
 当前研究路线：**固定拆分 → 四机器人任务分配 → 连续原子任务合并 → 焊缝排序及方向 → 调度评价**。
@@ -195,8 +195,8 @@ M1也可沿已有原子边界迁移合并作业的端部原子，再按新归属
 ## 数据、结果与执行
 
 原始排样、固定任务转换和机器人硬资格约束均沿用当前实现。0.3m与0.5m原始TRAIN/VALIDATION/TEST均保留。
-当前GNN只使用`data/weld_layout/scale1000_0p5m/train.jsonl`、`data/gnn_rule_guided/hga_k2_0p5m/labels_*.pt`及`models/tcp_event_v1/gnn_vns_br_hga_k2_0p5m*.pt`。教师CSV保存在`results/tcp_event_v1/hga_k2_0p5m_teachers/`。
-本阶段只运行现有K2入口的`train-depths`、`validate`和`validation-summary`，不调用旧WAG/HGA标签生成、教师实验或初始化诊断入口。
+当前统一调度器流程只读取0.5m原始排样。旧教师目录`results/tcp_event_v1/hga_k2_0p5m_teachers/`的路线供T1对照；旧GAT-2 checkpoint仅由本轮Pilot显式加载。正式标签和模型采用上文的`unified`路径，不把旧调度标签当作新监督数据。
+本阶段运行现有K2入口的`unified-pilot`，不运行网络训练或其他深度对照。完整3000例教师是否值得重搜由50例T1/T2配对实验决定。
 下列Pilot及历史B32文字仅为历史记录，不作新0.5m模型的权重、调度口径或对照。独立验证只在共同可行排样上比较真实native Cmax，失败Cmax为空。
 
 ## 16维动作监督学习Pilot（本机实测）

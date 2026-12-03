@@ -365,6 +365,18 @@ def load_tasksets():
             for row in json.loads((HISTORICAL_RESULTS/'tasksets.json').read_text(encoding='utf-8'))]
 
 
+def schedule_record(schedule):
+    """Serialize an already returned timeline; never dispatch or certify."""
+    if schedule is None:return None
+    return dict(status=schedule.status.value,cmax=schedule.cmax if schedule.feasible else None,
+        robot_completion=list(schedule.robot_completion),waiting_s=schedule.waiting_time,
+        actual_routes=[[op.block_id for op in schedule.operations if op.robot_id==r and op.kind.value=='POST']
+                       for r in range(4)],
+        operations=[dict(robot=op.robot_id,kind=op.kind.value,block=op.block_id,
+            start=op.start,end=op.end,start_time=op.start_time,end_time=op.end_time)
+            for op in schedule.operations])
+
+
 def solution_record(solution, directions, config=CONFIG):
     if solution is None or directions is None:
         return None
