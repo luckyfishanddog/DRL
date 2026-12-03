@@ -1,5 +1,16 @@
 # 双滑轨四机器人焊缝分配与排序
 
+## 文献式候选仲裁与关键阻塞选择（独立50组实测）
+
+直接读取已有50组固定输入与S0/S1/S2记录，没有重建WAG、重复旧策略实验或重训GNN。
+S3a只对真实冲突候选按剩余纯WELD工作量仲裁，39/50可行；相对S1的26/50净增加13例且没有丢失原成功样本，保留全部19个原可行样本。
+S3a额外恢复原S2失败的`train_42`，但总体仍低于S2的43/50，不能直接替换S2。
+S3b按不同被阻塞候选数选择关键操作并做正时长循环剪枝，42/50可行；没有恢复原S2失败7例，丢失`scale_train_2592`，不升级为生产/训练默认。
+两项独立测试，没有叠加。原S2仍使用first选择；S3b仅作为显式实验复现选项。
+167项相关测试通过。安全距离、完整连续运动/WAIT检查、固定分配、方向和初始TCP均保持。
+结果为`results/tcp_event_v1/dispatch_reorder_0p5m/arbitration_{results.csv,cases.jsonl,summary.md}`，原三份结果文件逐字节未变。
+入口：`python -B -u -X utf8 scripts/run_spacing_deadlock_experiment.py --stage dispatch-arbitration`；`--arbitration-phase summary`只刷新新报告。
+
 ## 固定安全约束下的调度解空间扩展（50组实测）
 
 复用已有`spacing_deadlock_0p5_layouts.jsonl`的50组0.5m输入和WAG original初始化；50组重建状态全部与历史一致。

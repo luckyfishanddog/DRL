@@ -583,13 +583,67 @@ def _reorder_job_trial(robot, position, routes, directions, points, processing, 
 
 
 @njit
-def tcp_dispatch_reorder(routes, directions, points, processing, parameters, precedence):
+def _arbitrate_candidate_chains(rows, counts, positions, routes, remaining_weld, parameters,
+                                round_index, events, written):
+    """Remove longer-work candidates only on actual spacetime conflict edges."""
+    conflicts = np.zeros((4,4), np.bool_)
+    first = np.zeros((4,4,2), np.int64)
+    for r in range(4):
+        for s in range(r+1,4):
+            for i in range(counts[r]):
+                for j in range(counts[s]):
+                    if tcp_conflict(rows[r,i], rows[s,j], r, s,
+                                    parameters[3], parameters[4], parameters[5]):
+                        conflicts[r,s], conflicts[s,r] = True, True
+                        first[r,s,0], first[r,s,1] = i,j
+                        first[s,r,0], first[s,r,1] = j,i
+                        break
+                if conflicts[r,s]:
+                    break
+    order = np.empty(4, np.int64)
+    size = 0
+    for r in range(4):
+        if counts[r] == 0:
+            continue
+        k = size
+        while k and (remaining_weld[r],r) < (remaining_weld[order[k-1]],order[k-1]):
+            order[k] = order[k-1]
+            k -= 1
+        order[k] = r
+        size += 1
+    retained = np.zeros(4, np.bool_)
+    for k in range(size):
+        r = order[k]
+        blocker = -1
+        for earlier in range(k):
+            s = order[earlier]
+            if retained[s] and conflicts[r,s]:
+                blocker = s
+                break
+        if blocker < 0:
+            retained[r] = True
+        else:
+            s = blocker
+            if events is not None:
+                events[written,:7] = (float(round_index),float(r),float(routes[r][positions[r]]),
+                    float(s),float(routes[s][positions[s]]),remaining_weld[r],remaining_weld[s])
+                events[written,7:16] = rows[r,first[r,s,0]]
+                events[written,16:25] = rows[s,first[r,s,1]]
+            written += 1
+    return retained, written
+
+
+@njit
+def tcp_dispatch_reorder(routes, directions, points, processing, parameters, precedence,
+                         arbitrate=False, arbitration_events=None, arbitration_count=None):
     """Native dynamic job selection with unchanged TCP motion/WAIT semantics.
 
     Codes: 0 complete, 1 initial TCP conflict, 2 all remaining candidate jobs
     blocked, 4 numeric failure. A job is committed only with its complete
     MOVE/SETUP/WELD/POST chain; failed trials cannot strand a half-started weld.
     Returned orders contain ORIGINAL route positions, never reassigned jobs.
+    Optional candidate arbitration only filters actual conflicting chains;
+    the default S1 priority and seven-value return remain unchanged.
     """
     maximum = 0
     total = 0
@@ -606,6 +660,16 @@ def tcp_dispatch_reorder(routes, directions, points, processing, parameters, pre
     skipped = 0
     blocked = np.empty((max(1, total), 27))
     blocked_count = 0
+    proposal_rows = np.empty((4,8,9))
+    proposal_counts = np.zeros(4,np.int64)
+    proposal_positions = np.full(4,-1,np.int64)
+    proposal_starts = np.full(4,np.inf)
+    proposal_skips = np.empty((4,27))
+    remaining_load = np.zeros(4)
+    remaining_weld = np.zeros(4)
+    arbitration_written = 0
+    if arbitration_count is not None:
+        arbitration_count[0] = 0
     operations = [np.empty((0, 9)) for _ in range(4)]
     current = np.zeros((4, 2))
     initial = np.zeros((4, 9))
@@ -631,6 +695,8 @@ def tcp_dispatch_reorder(routes, directions, points, processing, parameters, pre
         selected_skip = np.full(27, np.nan)
         best = (np.inf, 0., 0., 4)
         blocked_count = 0
+        proposal_counts[:] = 0
+        remaining_weld[:] = 0.
         numeric_failure = False
         for r in range(4):
             preferred = -1
@@ -640,6 +706,10 @@ def tcp_dispatch_reorder(routes, directions, points, processing, parameters, pre
                     if preferred < 0:
                         preferred = k
                     remaining_processing += processing[routes[r][k]]
+                    if arbitrate:
+                        # At a common welding speed, pure WELD time is
+                        # proportional to length. Setup/Post are excluded.
+                        remaining_weld[r] += processing[routes[r][k]]-parameters[1]-parameters[2]
             if preferred < 0:
                 continue
             preferred_failure = np.full(27, np.nan)
@@ -669,11 +739,31 @@ def tcp_dispatch_reorder(routes, directions, points, processing, parameters, pre
                     break
             if local_position < 0:
                 continue
+            if arbitrate:
+                proposal_rows[r] = local_rows
+                proposal_counts[r], proposal_positions[r] = local_count, local_position
+                proposal_starts[r], proposal_skips[r] = local_best[0], preferred_failure
+                remaining_load[r] = remaining_processing
             priority = (local_best[0], -remaining_processing, -completion[r], r)
             if priority < best:
                 selected, selected_position = r, local_position
                 selected_rows, selected_count, selected_skip = local_rows.copy(), local_count, preferred_failure.copy()
                 best = priority
+        if arbitrate and selected >= 0:
+            retained, arbitration_written = _arbitrate_candidate_chains(proposal_rows,proposal_counts,
+                proposal_positions,routes,remaining_weld,parameters,committed,arbitration_events,arbitration_written)
+            if arbitration_count is not None:
+                arbitration_count[0] = arbitration_written
+            selected = -1
+            best = (np.inf,0.,0.,4)
+            for r in range(4):
+                if not retained[r]:
+                    continue
+                priority = (proposal_starts[r],-remaining_load[r],-completion[r],r)
+                if priority < best:
+                    selected, selected_position = r, proposal_positions[r]
+                    selected_rows, selected_count = proposal_rows[r].copy(), proposal_counts[r]
+                    selected_skip, best = proposal_skips[r].copy(), priority
         if selected < 0:
             for r in range(4):
                 operations[r] = output[r, :counts[r]].copy()
@@ -696,16 +786,89 @@ def tcp_dispatch_reorder(routes, directions, points, processing, parameters, pre
     return max(completion), operations, completion, 0, orders, skips[:skipped].copy(), blocked[:0]
 
 
+@njit
+def tcp_dispatch_candidate_arbitration(routes, directions, points, processing, parameters):
+    """S3a: S1 with conflict-only arbitration; returns native result and events."""
+    total = 0
+    for route in routes:total += len(route)
+    events = np.empty((max(1,3*total),25))
+    written = np.zeros(1,np.int64)
+    native = tcp_dispatch_reorder(routes,directions,points,processing,parameters,
+        np.empty((0,6),np.int64),True,events,written)
+    return native, events[:written[0]].copy()
+
+
+def _critical_blockage(blockages, edges):
+    """Count distinct blocked jobs per actual fixed operation, not row order."""
+    groups = {}
+    for row in blockages:
+        if not np.isfinite(row[:8]).all() or int(row[3]) not in (0,1):
+            continue
+        edge = tuple(int(row[k]) for k in (0,1,2,4,5,7))
+        if edge[2] not in range(4) or edge[5] not in range(4):
+            continue
+        key = (int(row[4]),int(row[5]),int(row[6]),int(row[7]),float(row[23]),float(row[24]))
+        group = groups.setdefault(key,dict(affected=set(),choices=[]))
+        group['affected'].add((int(row[0]),int(row[1])))
+        if edge not in edges and edge[3:]+edge[:3] not in edges:
+            group['choices'].append(row)
+    ordered = sorted(groups,key=lambda key:(-len(groups[key]['affected']),key[4],key[5],*key[:4]))
+    for key in ordered:
+        group = groups[key]
+        if not group['choices']:
+            continue
+        def order(row):
+            return (float(row[14]),float(row[15]),int(row[0]),int(row[1]),int(row[2]),
+                    int(row[8]),tuple(float(x) if np.isfinite(x) else np.inf for x in row))
+        chosen = min(group['choices'],key=order)
+        return chosen,dict(blocker_operation=list(key[:3]),branch_kind=key[3],
+            blocker_interval=list(key[4:]),affected_count=len(group['affected']),
+            affected_candidates=[list(job) for job in sorted(group['affected'])])
+    return None,None
+
+
+def _precedence_cycle(edges, processing, parameters):
+    """Prune proven positive-duration cycles, using only within-job causality.
+
+    No original inter-job route order is imposed. A cycle made solely from
+    possibly zero-duration MOVE events is not a proven contradiction.
+    """
+    adjacency = {}
+    jobs = {(edge[0],edge[1]) for edge in edges}|{(edge[3],edge[4]) for edge in edges}
+    positive = set()
+    for robot,node in jobs:
+        for kind in range(4):
+            event = (robot,node,kind)
+            adjacency.setdefault(event,set())
+            if kind < 3:adjacency[event].add((robot,node,kind+1))
+            duration = parameters[1] if kind==1 else parameters[2] if kind==3 else (
+                processing[node]-parameters[1]-parameters[2] if kind==2 else 0.)
+            if duration > 0.:positive.add(event)
+    for edge in edges:
+        adjacency[tuple(edge[:3])].add(tuple(edge[3:]))
+    for source in positive:
+        pending = list(adjacency[source]);visited=set()
+        while pending:
+            target = pending.pop()
+            if target == source:return True
+            if target not in visited:
+                visited.add(target);pending.extend(adjacency[target])
+    return False
+
+
 def tcp_reorder_conflict_search(routes, directions, points, processing, parameters, *,
-                                max_nodes=128, initial_result=None):
+                                max_nodes=128, initial_result=None, branch_selection='first'):
     """Bounded operation-precedence branches over the native dynamic rollout.
 
     This is search bookkeeping, not a second scheduler. Every node invokes
     tcp_dispatch_reorder, with end(A)<=start(B) constraints that actually affect
     ESS and the complete pre-operation WAIT. Branches use recorded collisions.
+    'first' retains S2; 'impact' is the explicit S3b experimental option.
     """
     if not 1 <= max_nodes <= 128:
         raise ValueError('dynamic conflict-search budget must be in [1,128]')
+    if branch_selection not in ('first','impact'):
+        raise ValueError('unknown conflict-branch selection')
     empty = np.empty((0, 6), np.int64)
     root = initial_result if initial_result is not None else tcp_dispatch_reorder(
         routes, directions, points, processing, parameters, empty)
@@ -714,6 +877,7 @@ def tcp_reorder_conflict_search(routes, directions, points, processing, paramete
     queue = [((), root)]
     seen = {()}
     nodes = 0
+    pruned_cycles = 0
     best, best_edges, best_progress = root, (), -1
     while queue and nodes < max_nodes:
         edges, available = queue.pop(0)
@@ -729,15 +893,22 @@ def tcp_reorder_conflict_search(routes, directions, points, processing, paramete
             best, best_edges, best_progress = result, edges, progress
         if code == 0:
             return result, dict(status='FEASIBLE',nodes=nodes,budget=max_nodes,
-                constraints=[list(edge) for edge in edges],history=history)
+                constraints=[list(edge) for edge in edges],history=history,
+                **(dict(branch_selection='impact',pruned_cycles=pruned_cycles) if branch_selection=='impact' else {}))
         if code in (1,4):
             if nodes == 1:
-                return result, dict(status=labels[code],nodes=nodes,budget=max_nodes,constraints=[],history=history)
+                return result, dict(status=labels[code],nodes=nodes,budget=max_nodes,constraints=[],history=history,
+                    **(dict(branch_selection='impact',pruned_cycles=pruned_cycles) if branch_selection=='impact' else {}))
             continue
         # Use one direct geometric blockage not already split at this node.
         # WAIT evidence retains its real row; its immediately following real
         # operation provides a meaningful, enforceable precedence endpoint.
-        for blockage in blockages:
+        candidates = blockages
+        if branch_selection == 'impact':
+            chosen,selection = _critical_blockage(blockages,edges)
+            candidates = [] if chosen is None else [chosen]
+            if selection is not None:record['conflict_selection']=selection
+        for blockage in candidates:
             if not np.isfinite(blockage[:8]).all() or int(blockage[3]) not in (0,1):
                 continue
             edge = tuple(int(blockage[k]) for k in (0,1,2,4,5,7))
@@ -749,12 +920,17 @@ def tcp_reorder_conflict_search(routes, directions, points, processing, paramete
             record['conflict'] = list(edge)
             for addition in (edge, reverse):
                 child = tuple(sorted((*edges, addition)))
+                if branch_selection=='impact' and _precedence_cycle(child,processing,parameters):
+                    pruned_cycles += 1
+                    record['pruned_cycles'] = record.get('pruned_cycles',0)+1
+                    continue
                 if child not in seen:
                     seen.add(child)
                     queue.append((child,None))
             break
     return best, dict(status='BUDGET_LIMIT' if queue else 'BRANCH_SPACE_EXHAUSTED',
-        nodes=nodes,budget=max_nodes,constraints=[list(edge) for edge in best_edges],history=history)
+        nodes=nodes,budget=max_nodes,constraints=[list(edge) for edge in best_edges],history=history,
+        **(dict(branch_selection='impact',pruned_cycles=pruned_cycles) if branch_selection=='impact' else {}))
 
 
 def event_schedule(solution, config, directions=None, *, scope=None):

@@ -39,6 +39,105 @@ def _dynamic_reorder_fixture(extra=True):
     return routes,bits,points,processing,numeric_parameters(TCP_FAST)
 
 
+def test_candidate_arbitration_requires_actual_spacetime_conflict_and_prefers_less_weld():
+    import numpy as np
+    from mrta_reference.tcp_scheduler import _arbitrate_candidate_chains,numeric_parameters,tcp_conflict
+    rows=np.zeros((4,8,9));counts=np.array([1,0,1,0],np.int64)
+    rows[0,0]=[8.,2.,7.,10.,7.,0.,8.,0.,0.]
+    rows[2,0]=[8.,10.,5.,2.,5.,0.,8.,1.,0.]
+    positions=np.zeros(4,np.int64)
+    routes=[np.array([0],np.int64),np.empty(0,np.int64),np.array([1],np.int64),np.empty(0,np.int64)]
+    work=np.array([100.,0.,1.,0.]);events=np.empty((3,25));parameters=numeric_parameters(TCP_FAST)
+    allowed,count=_arbitrate_candidate_chains(rows,counts,positions,routes,work,parameters,0,events,0)
+    assert allowed.tolist()==[False,False,True,False] and count==1
+    assert events[0,:7].tolist()==[0.,0.,0.,2.,1.,100.,1.]
+    assert tcp_conflict(events[0,7:16],events[0,16:25],0,2,*parameters[3:6])
+    # Same geometric paths at nonoverlapping times must not trigger priority changes.
+    rows[2,0,5:7]+=100.
+    allowed,count=_arbitrate_candidate_chains(rows,counts,positions,routes,work,parameters,0,events,0)
+    assert allowed.tolist()==[True,False,True,False] and count==0
+
+
+def test_candidate_arbitration_uses_weld_not_task_count_or_setup_post_and_retries_deferred():
+    import numpy as np
+    from mrta_reference.tcp_scheduler import tcp_dispatch_candidate_arbitration,numeric_parameters
+    points=np.array([[[1.,7.],[7.,7.]],*[[[5.,5.],[5.1,5.]] for _ in range(10)]])
+    routes=[np.array([0],np.int64),np.empty(0,np.int64),np.arange(1,11,dtype=np.int64),np.empty(0,np.int64)]
+    bits=[np.zeros(len(r),np.int64) for r in routes]
+    problem=(routes,bits,points,np.array([8.,*[2.1]*10]),numeric_parameters(TCP_FAST))
+    native,events=tcp_dispatch_candidate_arbitration(*problem)
+    _assert_dynamic_timeline(problem,native)
+    assert len(events)>0 and events[0,1:5].tolist()==[0.,0.,2.,1.]
+    assert events[0,5]==pytest.approx(6.) and events[0,6]==pytest.approx(1.)
+    # The deferred task is not removed, split, reassigned, or interrupted.
+    assert native[4][0,0]==0
+    assert len([row for row in native[1][0] if row[8]==2])==1
+
+
+def test_candidate_arbitration_leaves_nonconflicting_native_schedule_unchanged():
+    import numpy as np
+    from mrta_reference.tcp_scheduler import tcp_dispatch_reorder,tcp_dispatch_candidate_arbitration,numeric_parameters
+    points=np.array([[[1.,10.],[7.,10.]],[[10.,1.],[11.,1.]]])
+    routes=[np.array([0],np.int64),np.empty(0,np.int64),np.array([1],np.int64),np.empty(0,np.int64)]
+    problem=(routes,[np.zeros(len(r),np.int64) for r in routes],points,np.array([8.,3.]),numeric_parameters(TCP_FAST))
+    old=tcp_dispatch_reorder(*problem,np.empty((0,6),np.int64))
+    native,events=tcp_dispatch_candidate_arbitration(*problem)
+    assert len(events)==0 and native[0]==old[0] and native[3]==old[3]
+    for a,b in zip(native[1],old[1]):np.testing.assert_array_equal(a,b)
+    np.testing.assert_array_equal(native[4],old[4])
+
+
+def _blockage_row(robot,node,blocker_robot,blocker_node,time=1.):
+    import numpy as np
+    row=np.zeros(27)
+    row[:9]=[robot,node,2,1,blocker_robot,blocker_node,2,2,0]
+    row[14:16]=[0.,10.]
+    row[23:25]=[time,time+5.]
+    return row
+
+
+def test_critical_blockage_groups_distinct_jobs_not_duplicates_or_record_order():
+    import numpy as np
+    from mrta_reference.tcp_scheduler import _critical_blockage
+    rows=np.array([_blockage_row(0,0,2,11,0.),_blockage_row(0,1,1,10),
+        _blockage_row(2,2,1,10),_blockage_row(3,3,1,10),_blockage_row(0,1,1,10)])
+    first,metadata=_critical_blockage(rows,())
+    assert metadata['affected_count']==3 and metadata['blocker_operation']==[1,10,2]
+    assert metadata['affected_candidates']==[[0,1],[2,2],[3,3]]
+    again,other=_critical_blockage(rows[::-1],())
+    np.testing.assert_array_equal(first,again);assert metadata==other
+    # With equal impact, chronological and then stable task indices decide.
+    chosen,info=_critical_blockage(rows[[0,1]],())
+    assert info['blocker_operation']==[2,11,2]
+
+
+def test_conflict_cycle_pruning_uses_operation_causality_without_fixing_job_order():
+    import numpy as np
+    from mrta_reference.tcp_scheduler import _precedence_cycle,numeric_parameters
+    parameters=numeric_parameters(TCP_FAST);processing=np.full(3,3.)
+    assert _precedence_cycle(((0,0,2,2,1,1),(2,1,3,0,0,0)),processing,parameters)
+    assert not _precedence_cycle(((0,0,2,2,1,2),),processing,parameters)
+    # Potentially zero-travel MOVE-only cycles need not contain strict time.
+    assert not _precedence_cycle(((0,0,0,2,1,0),(2,1,0,0,0,0)),processing,parameters)
+
+
+def test_impact_search_preserves_native_constraints_and_original_default_strategy():
+    import numpy as np
+    from mrta_reference.tcp_scheduler import tcp_dispatch_reorder,tcp_reorder_conflict_search
+    problem=_dynamic_reorder_fixture(False)
+    root=tcp_dispatch_reorder(*problem,np.empty((0,6),np.int64))
+    old,original=tcp_reorder_conflict_search(*problem,initial_result=root)
+    unchanged,explicit=tcp_reorder_conflict_search(*problem,initial_result=root,branch_selection='first')
+    assert original==explicit and old[0]==unchanged[0]
+    for a,b in zip(old[1],unchanged[1]):np.testing.assert_array_equal(a,b)
+    native,metadata=tcp_reorder_conflict_search(*problem,initial_result=root,branch_selection='impact')
+    _assert_dynamic_timeline(problem,native)
+    assert metadata['status']=='FEASIBLE' and metadata['nodes']<=128
+    assert metadata['history'][0]['conflict_selection']['affected_count']>=1
+    limited,info=tcp_reorder_conflict_search(*problem,initial_result=root,branch_selection='impact',max_nodes=1)
+    assert info['status']=='BUDGET_LIMIT' and info['nodes']==1
+
+
 def _assert_dynamic_timeline(problem,result):
     import numpy as np
     from mrta_reference.tcp_scheduler import tcp_conflict

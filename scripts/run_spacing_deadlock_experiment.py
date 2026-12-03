@@ -616,8 +616,8 @@ REORDER_FIELDS=('layout_id','geometry_seed','seed','method','baseline_status','s
     'branch_nodes','branch_limit','branch_used','runtime_s','cmax_s','waiting_s','error')
 
 
-def reorder_cases():
-    path=REORDER_DIR/'cases.jsonl'
+def reorder_cases(filename='cases.jsonl'):
+    path=REORDER_DIR/filename
     if not path.exists():return {}
     text=path.read_text(encoding='utf-8')
     if text and not text.endswith('\n'):text=text.rsplit('\n',1)[0]+'\n'
@@ -628,8 +628,8 @@ def reorder_cases():
     return records
 
 
-def append_reorder_case(record):
-    path=REORDER_DIR/'cases.jsonl';path.parent.mkdir(parents=True,exist_ok=True)
+def append_reorder_case(record,filename='cases.jsonl'):
+    path=REORDER_DIR/filename;path.parent.mkdir(parents=True,exist_ok=True)
     saved=path.read_bytes() if path.exists() else b''
     if saved and not saved.endswith(b'\n'):
         saved=saved[:saved.rfind(b'\n')+1]
@@ -697,8 +697,8 @@ def reorder_reconstruct():
     return cases
 
 
-def read_reorder_rows():
-    path=REORDER_DIR/'results.csv'
+def read_reorder_rows(filename='results.csv'):
+    path=REORDER_DIR/filename
     if not path.exists():return []
     with path.open(encoding='utf-8',newline='') as stream:return list(csv.DictReader(stream))
 
@@ -871,16 +871,165 @@ def reorder_summary():
     write_text(REORDER_DIR/'summary.md','\n'.join(lines))
 
 
+ARBITRATION_FIELDS=(*REORDER_FIELDS,'s2_feasible','recovered_s2_failure','lost_s2_feasible',
+    'arbitration_events','deferred_events','deferred_jobs','deferred_then_completed_jobs','pruned_cycles')
+
+
+def arbitration_run(limit=None):
+    from mrta_reference.tcp_scheduler import (tcp_dispatch_reorder,
+        tcp_dispatch_candidate_arbitration,tcp_reorder_conflict_search)
+    original=reorder_cases()
+    base=[case for (name,method),case in original.items() if method=='S0']
+    if len(base)!=50 or any((case['layout_id'],method) not in original for case in base for method in ('S1','S2')):
+        raise ValueError('the completed 50 original S0/S1/S2 cases are required; do not rebuild them')
+    saved=reorder_cases('arbitration_cases.jsonl')
+    csv_done={(r['layout_id'],r['method']) for r in read_reorder_rows('arbitration_results.csv')}
+    # Zero-job compile warm-up, never an extra call on a real historic layout.
+    empty=[np.empty(0,np.int64) for _ in range(4)]
+    warm=(empty,empty,np.empty((0,2,2)),np.empty(0),numeric_parameters(CONFIG))
+    tcp_dispatch_candidate_arbitration(*warm)
+    tcp_dispatch_reorder(*warm,np.empty((0,6),np.int64))
+    for case in base[:limit] if limit else base:
+        name=case['layout_id'];previous=original[name,'S1'];s2=original[name,'S2']
+        routes=[np.asarray(row,dtype=np.int64) for row in case['routes']]
+        directions=[np.asarray(row,dtype=np.int64) for row in case['directions']]
+        problem=(routes,directions,np.asarray(case['points']),np.asarray(case['processing']),np.asarray(case['parameters']))
+        for method in ('S3a','S3b'):
+            if (name,method) in saved:
+                if (name,method) not in csv_done:
+                    append_row('arbitration_results',saved[name,method]['row'],directory=REORDER_DIR,fieldnames=ARBITRATION_FIELDS)
+                continue
+            if method=='S3a':
+                tick=time.perf_counter()
+                native,events=tcp_dispatch_candidate_arbitration(*problem)
+                record=_reorder_record(case,method,native,time.perf_counter()-tick)
+            else:
+                initial=_reorder_result(previous)
+                tick=time.perf_counter()
+                native,branch=tcp_reorder_conflict_search(*problem,max_nodes=128,initial_result=initial,branch_selection='impact')
+                record=_reorder_record(case,method,native,float(previous['row']['runtime_s'])+time.perf_counter()-tick,branch)
+                events=np.empty((0,25))
+            deferred={(int(row[0]),int(row[1])) for row in native[5]}
+            deferred.update((int(row[1]),int(row[2])) for row in events)
+            completed={(r,int(row[7])) for r,ops in enumerate(native[1]) for row in ops if row[8]==3}
+            row=record['row']
+            row.update(s2_feasible=int(s2['row']['feasible']),
+                recovered_s2_failure=int(bool(row['feasible']) and not s2['row']['feasible']),
+                lost_s2_feasible=int(not row['feasible'] and bool(s2['row']['feasible'])),
+                arbitration_events=len(events),deferred_events=len(events)+len(native[5]),
+                deferred_jobs=len(deferred),deferred_then_completed_jobs=len(deferred&completed),
+                pruned_cycles=record['branch'].get('pruned_cycles',0) if record['branch'] else 0)
+            record.update(arbitration_events=events.tolist(),ids=case['ids'],
+                fixed_input_source=f"cases.jsonl:{name}/S0",literature_section='4.2.2, pages 16-17',
+                candidate_arbitration=method=='S3a',branch_selection='impact' if method=='S3b' else None)
+            append_reorder_case(record,'arbitration_cases.jsonl')
+            append_row('arbitration_results',row,directory=REORDER_DIR,fieldnames=ARBITRATION_FIELDS)
+            print('ARBITRATION_RESULT',json_text(row),flush=True)
+
+
+def arbitration_summary():
+    from collections import Counter
+    from statistics import median
+    original=reorder_cases();cases=reorder_cases('arbitration_cases.jsonl')
+    new_rows=read_reorder_rows('arbitration_results.csv');old_rows=read_reorder_rows()
+    rows=old_rows+new_rows
+    lines=['# 候选任务冲突仲裁与关键阻塞分支：独立50组对照','',
+        '直接复用既有cases.jsonl中的50组固定分配、方向、初始TCP、S1根节点和S0/S1/S2记录。只运行S3a与S3b，不重建WAG初始化、不重复旧策略实验，不训练GNN。',
+        '文献依据：Xiao、Lin，Scheduling of the Automated Sub-Assembly Welding Line Based on Improved Two-Layer Fruit Fly Optimization Algorithm，Applied Sciences 2026,16,1085，DOI 10.3390/app16021085，第4.2.2节，第16–17页。已读取用户提供PDF原文。',
+        'S3a：复用S1的每机器人剩余任务选择及完整操作链安全检查；只有候选链之间存在真实时空冲突，才按剩余纯WELD时间由短到长保留互不冲突候选。原子任务长度与统一焊速等价；明确排除SETUP和POST，不以任务数代替。无冲突候选仍按原最早安全开始/处理负载等规则提交。',
+        '文献的候选集合/完成事件适配在既有异步串行规划循环中：提交一个完整任务链并更新该机器人完成状态后重新生成候选，仍允许不同机器人时间线并行，不增加全局屏障或新的等待位置。被仲裁推迟的任务不标为完成、不从待执行集合删除。',
+        'S3b：不启用S3a仲裁，直接复用已保存S1根节点；按实际固定阻塞操作归并全部已有阻塞记录，优先选择影响不同候选任务最多的阻塞操作，按时间/任务索引确定性打破平局，保留双向操作前驱分支。仅剪去包含已知正时长操作的因果循环，不固定跨任务原路线顺序；纯零时长MOVE事件环不作物理矛盾剪枝。',
+        '所有策略共用SD=3.5m、DD=3.0m、原epsilon/端点规则、完整连续运动及原地WAIT检查。分支最多128节点，不进行空间避让或独立终评。','',
+        '|方法|完成/50|可行数/率|恢复原31死锁|保留原19可行|恢复原S2失败7例|丢失原S2成功43例|中位/最大运行(s)|',
+        '|---|---:|---:|---:|---:|---:|---:|---:|']
+    groups={method:[r for r in rows if r['method']==method] for method in ('S0','S1','S2','S3a','S3b')}
+    for method,group in groups.items():
+        success=sum(int(r['feasible']) for r in group);times=[float(r['runtime_s']) for r in group]
+        gain=sum(int(r.get('recovered_s2_failure') or 0) for r in group) if method.startswith('S3') else '—'
+        loss=sum(int(r.get('lost_s2_feasible') or 0) for r in group) if method.startswith('S3') else '—'
+        lines.append(f"|{method}|{len(group)}/50|{success} ({success/50:.1%})|{sum(int(r['recovered']) for r in group)}|{sum(int(r['original_feasible_preserved']) for r in group)}|{gain}|{loss}|{median(times) if times else 0:.6f}/{max(times,default=0):.6f}|")
+    lines.extend(['','S0/S1/S2时间直接读取原记录。S3b包含已缓存S1根节点原耗时和本轮分支开销；节点数包含复用根节点。新计时不含读取/写入结果和零任务JIT编译。Cmax、WAIT只按可行结果逐例保存，不比较不同可行集合的Cmax均值。','',
+        '|新策略|实际改序排样数|改变位置合计|原任务跳过选择|仲裁推迟事件|推迟任务数|其中后续完成|分支节点合计/最大|循环剪枝|',
+        '|---|---:|---:|---:|---:|---:|---:|---:|---:|'])
+    for method in ('S3a','S3b'):
+        group=groups[method]
+        total=lambda key:sum(int(r[key]) for r in group)
+        lines.append(f"|{method}|{sum(int(r['changed_positions'])>0 for r in group)}|{total('changed_positions')}|{total('skipped_choices')}|{total('arbitration_events')}|{total('deferred_jobs')}|{total('deferred_then_completed_jobs')}|{total('branch_nodes')}/{max((int(r['branch_nodes']) for r in group),default=0)}|{total('pruned_cycles')}|")
+    lines.extend(['','推迟任务按同一排样内(robot,node)去重；deferred_jobs合并原顺序跳过与仲裁推迟，deferred_then_completed_jobs是其中已真实提交POST的任务。仲裁事件可能多次涉及同一任务。','',
+        '## 原S2失败的7组','',
+        '|排样|原S2|S3a|S3b|S3b节点|',
+        '|---|---|---|---|---:|'])
+    failed=[name for (name,method),case in original.items() if method=='S2' and not case['row']['feasible']]
+    for name in failed:
+        a=cases.get((name,'S3a'));b=cases.get((name,'S3b'))
+        lines.append(f"|{name}|{original[name,'S2']['row']['status']}|{a['row']['status'] if a else '未运行'}|{b['row']['status'] if b else '未运行'}|{b['row']['branch_nodes'] if b else ''}|")
+    lines.extend(['','## 剩余失败分类及直接证据',''])
+    kinds=('MOVE','SETUP','WELD','POST','WAIT')
+    for method in ('S3a','S3b'):
+        counts=Counter(r['status'] for r in groups[method] if not int(r['feasible']))
+        lines.append(f"{method}失败分类：`{json_text(dict(counts))}`。预算耗尽和局部分支规则穷尽都不表示物理无解。")
+        for (name,kind),case in cases.items():
+            if kind!=method or case['row']['feasible']:continue
+            blockers=case['blockages']
+            if blockers:
+                row=next((row for row in blockers if row[3] in (0,1)),blockers[0])
+                r,node,stage,reason,other,blocker,bkind=row[:7]
+                if other is not None and blocker is not None:
+                    reason_text={0:'运动冲突',1:'原地WAIT冲突',2:'前驱约束未满足',3:'数值异常'}[int(reason)]
+                    lines.append(f"- {name}：{case['row']['status']}，剩余{case['row']['remaining_tasks']}项；R{int(r)} {case['ids'][int(node)]}/{kinds[int(stage)]}，{reason_text} ← R{int(other)} {case['ids'][int(blocker)]}/{kinds[int(bkind)]}。")
+    if all(len(groups[method])==50 for method in ('S3a','S3b')):
+        lines.extend(['','## 配对判断与研究结论',''])
+        for method,reference in (('S3a','S1'),('S3b','S2')):
+            gain=[r['layout_id'] for r in groups[method] if int(r['feasible']) and not original[r['layout_id'],reference]['row']['feasible']]
+            loss=[r['layout_id'] for r in groups[method] if not int(r['feasible']) and original[r['layout_id'],reference]['row']['feasible']]
+            lines.append(f"{method}相对{reference}：新增可行{len(gain)}例、丢失可行{len(loss)}例，净变化{len(gain)-len(loss):+d}/50。")
+            if gain:lines.append('新增：'+', '.join(gain)+'。')
+            if loss:lines.append('丢失：'+', '.join(loss)+'。')
+        arbitration_jobs=arbitration_completed=0
+        for (name,method),case in cases.items():
+            if method!='S3a':continue
+            jobs={(int(row[1]),int(row[2])) for row in case['arbitration_events']}
+            completed={(r,int(row[7])) for r,ops in enumerate(case['operations']) for row in ops if row[8]==3}
+            arbitration_jobs+=len(jobs);arbitration_completed+=len(jobs&completed)
+        lines.append(f'仅统计文献式仲裁（不含原S1任务跳过）：暂缓{arbitration_jobs}个不同任务，其中{arbitration_completed}个在同次调度后续完成。')
+        example=cases.get(('train_42','S3a'))
+        if example and example['row']['feasible']:
+            event=next((row for row in example['arbitration_events'] if int(row[1])==1 and int(row[3])==3),None)
+            if event is not None:
+                ids=example['ids']
+                lines.extend(['',f"**train_42恢复过程**：R1候选{ids[int(event[2])]}的MOVE与R3候选{ids[int(event[4])]}的MOVE存在真实时空冲突；双方剩余纯WELD时间为{event[5]:.6f}秒、{event[6]:.6f}秒。仲裁暂缓R1，保留工作量更短的R3优先进入调度；R1随后重新参与并安全完成。R3的MOVE为[4547.992165,4583.411425]秒，R1的MOVE为[4574.945860,4585.223181]秒，实际仍有安全并行，没有把两个完整机器人任务无必要地串行化。",
+                    f"该例S2原为BRANCH_SPACE_EXHAUSTED，S3a无需分支即返回完整可行时间线；实际改变{example['row']['changed_positions']}个任务位置。完整四路线和6次仲裁事件保存在案例文件。"])
+        lines.extend(['',
+            '1. 文献规则有效改善了S1：26/50提高到39/50，净恢复13例，没有丢失S1原成功样本，原19组可行全部保留。它是低开销、值得保留的独立候选仲裁模式。',
+            '2. 本批不支持用“最多影响候选”的分支启发式替换S2：S3b为42/50，未恢复原S2失败的7例，并把scale_train_2592从34节点成功变为128节点预算耗尽。虽然有局部省节点案例，但总节点740高于原S2的668，4次循环剪枝没有带来可行率收益。不能据此断言原第一个冲突最优，只能说本启发式未解决整体瓶颈。',
+            '3. 原S2失败的7例，S3a仅额外恢复train_42；S3b额外恢复0例。S3a仍比S2少4个总体成功，二者覆盖互补；本轮没有叠加它们，也没有把静态成功集合的并集当成一种实测算法。',
+            '4. S3a剩余11例、S3b剩余8例均保留真实原地WAIT冲突记录。S3b的4例预算耗尽、4例局部分支穷尽都不是物理无解证明；不能把缺少路径模型转化为假定存在安全等待点。',
+            '5. 本轮只提供任务顺序/时间层面继续研究的依据，没有给出机械臂空间避让可行性的证据。train_42的恢复反而表明，原分支穷尽案例也可能由另一种时间仲裁解决。保持本轮不做空间路径避让的范围。',
+            '6. 后续GNN评价可显式比较S3a低开销模式与原S2高可行率模式；S3a不能直接替代S2。S3b不升级生产或训练默认，只保留显式实验复现选项，既有S2继续采用first选择。没有新建调度模块、没有接入GNN、没有重训旧模型。',
+            '局部证据：scale_train_0355的S3b由S2的8节点降到4节点；scale_train_2592根节点关键阻塞操作影响4个不同候选，仍在128节点内失败，说明高影响度不等价于容易恢复。'])
+    lines.extend(['','## 证据文件','',
+        'arbitration_results.csv仅100条新策略记录；原results.csv、summary.md、cases.jsonl保持原样。arbitration_cases.jsonl保存新策略原/新四路线、实际固定方向、完整/部分时间线、跳过证据、仲裁记录、关键阻塞影响候选集合与分支日志。原固定几何从cases.jsonl同例S0读取。',
+        'arbitration_events每行25列：规划轮次、推迟robot/node、保留robot/node、双方剩余纯WELD时间、推迟链实际冲突行(9列)、保留链实际冲突行(9列)。它记录真实tcp_conflict命中，包含MOVE/SETUP/WELD/POST/WAIT，不是静态焊缝包围框。',
+        '命令：D:\\pybullet_test\\.venv\\Scripts\\python.exe -B -u -X utf8 scripts/run_spacing_deadlock_experiment.py --stage dispatch-arbitration。已完成新记录会跳过；--arbitration-phase summary只更新本报告。',''])
+    write_text(REORDER_DIR/'arbitration_summary.md','\n'.join(lines))
+
+
 def main():
     parser=argparse.ArgumentParser(__doc__)
-    parser.add_argument('--stage',choices=('all','prepare','spacing','recovery','hga-spacing','dispatch-reorder'),default='all')
+    parser.add_argument('--stage',choices=('all','prepare','spacing','recovery','hga-spacing','dispatch-reorder','dispatch-arbitration'),default='all')
     parser.add_argument('--reorder-phase',choices=('reconstruct','run','summary','all'),default='all')
     parser.add_argument('--reorder-limit',type=int)
+    parser.add_argument('--arbitration-phase',choices=('run','summary','all'),default='all')
+    parser.add_argument('--arbitration-limit',type=int)
     parser.add_argument('--workers',type=int,default=3)
     parser.add_argument('--check-only',action='store_true')
     args=parser.parse_args()
     if not 1<=args.workers<=3:
         parser.error('use 1–3 single-thread workers for these small experiments')
+    if args.stage=='dispatch-arbitration':
+        if args.arbitration_phase in ('run','all'):arbitration_run(args.arbitration_limit)
+        arbitration_summary()
+        return
     if args.stage=='dispatch-reorder':
         if args.reorder_phase in ('reconstruct','all'):reorder_reconstruct()
         if args.reorder_phase in ('run','all'):reorder_run(args.reorder_limit)
