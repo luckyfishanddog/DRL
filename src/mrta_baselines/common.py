@@ -379,14 +379,12 @@ class CommonBaselineEvaluator:
         if key not in self._initial_native_results:
             started=time.perf_counter()
             native_code=np.full(1,-1,np.int64)
-            dispatch_info=np.zeros(10)
-            native=_priority_arrays(routes,travel,processing,points,parameters,vectors,
-                native_code=native_code,dispatch_info=dispatch_info)
+            native=_priority_arrays(routes,travel,processing,points,parameters,vectors,native_code=native_code)
             duration=time.perf_counter()-started
             self.accounting.scheduler_time+=duration
             self._initial_native_times[key]=duration
             self.accounting.reference_calls+=1
-            self.observe_tcp_native(native,routes,ids,native_code=int(native_code[0]),dispatch_info=dispatch_info)
+            self.observe_tcp_native(native,routes,ids,native_code=int(native_code[0]))
             self._initial_native_results[key]=native
         return self._initial_native_results[key]
 
@@ -403,7 +401,6 @@ class CommonBaselineEvaluator:
         """Merge counts and two brief witnesses from evaluations already done in VND."""
         values,operations,routes,_,counts = state
         phase = self.tcp_diagnostics[self.tcp_phase]
-        if len(values)>=14:self._observe_dispatch_cost(values[6:14])
         phase['native_evaluations'] += int(sum(counts))
         for key,count in zip(('initial_tcp_conflict','dispatch_deadlock','feasible','numeric_failure'),counts):
             phase[key] += int(count)
@@ -422,20 +419,10 @@ class CommonBaselineEvaluator:
             reason = 'initial_tcp_conflict' if code==1 else 'dispatch_deadlock'
             self._remember_tcp_failure(reason,route_ids,compact)
 
-    def _observe_dispatch_cost(self, values):
-        keys=('evaluations','s2_seconds','s3a_seconds','s2_nodes','second_stage_calls',
-              's2_time_limits','s2_node_limits','s2_root_feasible')
-        costs=self.tcp_diagnostics[self.tcp_phase].setdefault('dispatch_cost',dict.fromkeys(keys,0.))
-        for key,value in zip(keys,values):costs[key]+=float(value)
-
-    def observe_tcp_native(self, native, routes, ids, native_code=None,dispatch_info=None):
+    def observe_tcp_native(self, native, routes, ids, native_code=None):
         """Observe this existing kernel return; never schedule or change fitness."""
         if not self.config.tcp_constraints:
             return
-        if dispatch_info is not None:
-            info=dispatch_info
-            self._observe_dispatch_cost((1.,info[8],info[9],info[2],info[3],
-                float(info[1]==5),float(info[1]==3),float(info[1]==0 and info[2]==1)))
         value,_,operations,_ = native
         outcome = ('numeric_failure' if math.isnan(value) else 'feasible' if math.isfinite(value) else
                    'dispatch_deadlock' if any(len(ops) for ops in operations) else 'initial_tcp_conflict')

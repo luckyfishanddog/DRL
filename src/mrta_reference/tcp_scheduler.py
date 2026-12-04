@@ -1,4 +1,4 @@
-"""Shared continuous TCP scheduling with S2-first and original-input S3a fallback.
+"""Shared continuous TCP scheduling with S3a-only candidate arbitration.
 
 The dynamic dispatcher and its safety predicates serve every formal caller,
 including compiled HGA VND. Historical experimental entries are kept separate.
@@ -9,21 +9,18 @@ MOVE=0, SETUP=1, WELD=2, POST=3, WAIT=4. All times are continuous.
 from __future__ import annotations
 
 import math
-import time
 import numpy as np
-from numba import njit, objmode
+from numba import njit
 
 from .scope import TCP_EVENT_POLICY_ID
 
 
-def numeric_parameters(config, *, max_nodes=128, max_s2_seconds=.1):
-    """Full model identity travels with numeric calls; six values mean legacy."""
+def numeric_parameters(config):
+    """Shared physical parameters; marker 4 identifies S3a-only."""
     if config.tcp_constraints:
-        if not 1 <= max_nodes <= 128 or max_s2_seconds <= 0. or not math.isfinite(max_s2_seconds):
-            raise ValueError('invalid unified dispatch budget')
         return np.array([config.empty_speed, config.t_pre, config.t_post,
                          config.same_rail_sd, config.opposing_rail_dd,
-                         config.numeric_epsilon, 2.0, float(max_nodes), max_s2_seconds])
+                         config.numeric_epsilon, 4.0])
     return np.array([config.empty_speed, config.t_pre, config.t_post,
                      config.interference_dx, config.interference_dy, config.numeric_epsilon])
 
@@ -852,8 +849,12 @@ def tcp_dispatch_reorder(routes, directions, points, processing, parameters, pre
 
 
 @njit
-def tcp_dispatch_candidate_arbitration(routes, directions, points, processing, parameters):
+def tcp_dispatch_candidate_arbitration(routes, directions, points, processing, parameters,record_events=True):
     """S3a: S1 with conflict-only arbitration; returns native result and events."""
+    if not record_events:
+        native=tcp_dispatch_reorder(routes,directions,points,processing,parameters,
+            np.empty((0,6),np.int64),True)
+        return native,np.empty((0,25))
     total = 0
     for route in routes:total += len(route)
     events = np.empty((max(1,3*total),25))
@@ -863,314 +864,27 @@ def tcp_dispatch_candidate_arbitration(routes, directions, points, processing, p
     return native, events[:written[0]].copy()
 
 
-def _critical_blockage(blockages, edges):
-    """Count distinct blocked jobs per actual fixed operation, not row order."""
-    groups = {}
-    for row in blockages:
-        if not np.isfinite(row[:8]).all() or int(row[3]) not in (0,1):
-            continue
-        edge = tuple(int(row[k]) for k in (0,1,2,4,5,7))
-        if edge[2] not in range(4) or edge[5] not in range(4):
-            continue
-        key = (int(row[4]),int(row[5]),int(row[6]),int(row[7]),float(row[23]),float(row[24]))
-        group = groups.setdefault(key,dict(affected=set(),choices=[]))
-        group['affected'].add((int(row[0]),int(row[1])))
-        if edge not in edges and edge[3:]+edge[:3] not in edges:
-            group['choices'].append(row)
-    ordered = sorted(groups,key=lambda key:(-len(groups[key]['affected']),key[4],key[5],*key[:4]))
-    for key in ordered:
-        group = groups[key]
-        if not group['choices']:
-            continue
-        def order(row):
-            return (float(row[14]),float(row[15]),int(row[0]),int(row[1]),int(row[2]),
-                    int(row[8]),tuple(float(x) if np.isfinite(x) else np.inf for x in row))
-        chosen = min(group['choices'],key=order)
-        return chosen,dict(blocker_operation=list(key[:3]),branch_kind=key[3],
-            blocker_interval=list(key[4:]),affected_count=len(group['affected']),
-            affected_candidates=[list(job) for job in sorted(group['affected'])])
-    return None,None
 
 
-def _precedence_cycle(edges, processing, parameters):
-    """Prune proven positive-duration cycles, using only within-job causality.
-
-    No original inter-job route order is imposed. A cycle made solely from
-    possibly zero-duration MOVE events is not a proven contradiction.
-    """
-    adjacency = {}
-    jobs = {(edge[0],edge[1]) for edge in edges}|{(edge[3],edge[4]) for edge in edges}
-    positive = set()
-    for robot,node in jobs:
-        for kind in range(4):
-            event = (robot,node,kind)
-            adjacency.setdefault(event,set())
-            if kind < 3:adjacency[event].add((robot,node,kind+1))
-            duration = parameters[1] if kind==1 else parameters[2] if kind==3 else (
-                processing[node]-parameters[1]-parameters[2] if kind==2 else 0.)
-            if duration > 0.:positive.add(event)
-    for edge in edges:
-        adjacency[tuple(edge[:3])].add(tuple(edge[3:]))
-    for source in positive:
-        pending = list(adjacency[source]);visited=set()
-        while pending:
-            target = pending.pop()
-            if target == source:return True
-            if target not in visited:
-                visited.add(target);pending.extend(adjacency[target])
-    return False
 
 
-def tcp_reorder_conflict_search(routes, directions, points, processing, parameters, *,
-                                max_nodes=128, initial_result=None, branch_selection='first'):
-    """Bounded operation-precedence branches over the native dynamic rollout.
-
-    This is search bookkeeping, not a second scheduler. Every node invokes
-    tcp_dispatch_reorder, with end(A)<=start(B) constraints that actually affect
-    ESS and the complete pre-operation WAIT. Branches use recorded collisions.
-    'first' retains S2; 'impact' is the explicit S3b experimental option.
-    """
-    if not 1 <= max_nodes <= 128:
-        raise ValueError('dynamic conflict-search budget must be in [1,128]')
-    if branch_selection not in ('first','impact'):
-        raise ValueError('unknown conflict-branch selection')
-    empty = np.empty((0, 6), np.int64)
-    root = initial_result if initial_result is not None else tcp_dispatch_reorder(
-        routes, directions, points, processing, parameters, empty)
-    labels = {0:'FEASIBLE', 1:'INITIAL_TCP_CONFLICT', 2:'ALL_CANDIDATES_BLOCKED', 4:'NUMERIC_FAILURE'}
-    history = []
-    queue = [((), root)]
-    seen = {()}
-    nodes = 0
-    pruned_cycles = 0
-    best, best_edges, best_progress = root, (), -1
-    while queue and nodes < max_nodes:
-        edges, available = queue.pop(0)
-        result = available if available is not None else tcp_dispatch_reorder(routes, directions,
-            points, processing, parameters, np.asarray(edges, dtype=np.int64).reshape(-1,6))
-        nodes += 1
-        value, operations, completion, code, orders, skips, blockages = result
-        progress = int(np.count_nonzero(orders >= 0))
-        record = dict(node=nodes,constraints=[list(edge) for edge in edges],
-                      status=labels[code],completed_jobs=progress)
-        history.append(record)
-        if progress > best_progress:
-            best, best_edges, best_progress = result, edges, progress
-        if code == 0:
-            return result, dict(status='FEASIBLE',nodes=nodes,budget=max_nodes,
-                constraints=[list(edge) for edge in edges],history=history,
-                **(dict(branch_selection='impact',pruned_cycles=pruned_cycles) if branch_selection=='impact' else {}))
-        if code in (1,4):
-            if nodes == 1:
-                return result, dict(status=labels[code],nodes=nodes,budget=max_nodes,constraints=[],history=history,
-                    **(dict(branch_selection='impact',pruned_cycles=pruned_cycles) if branch_selection=='impact' else {}))
-            continue
-        # Use one direct geometric blockage not already split at this node.
-        # WAIT evidence retains its real row; its immediately following real
-        # operation provides a meaningful, enforceable precedence endpoint.
-        candidates = blockages
-        if branch_selection == 'impact':
-            chosen,selection = _critical_blockage(blockages,edges)
-            candidates = [] if chosen is None else [chosen]
-            if selection is not None:record['conflict_selection']=selection
-        for blockage in candidates:
-            if not np.isfinite(blockage[:8]).all() or int(blockage[3]) not in (0,1):
-                continue
-            edge = tuple(int(blockage[k]) for k in (0,1,2,4,5,7))
-            if edge[2] not in range(4) or edge[5] not in range(4):
-                continue
-            reverse = edge[3:] + edge[:3]
-            if edge in edges or reverse in edges:
-                continue
-            record['conflict'] = list(edge)
-            for addition in (edge, reverse):
-                child = tuple(sorted((*edges, addition)))
-                if branch_selection=='impact' and _precedence_cycle(child,processing,parameters):
-                    pruned_cycles += 1
-                    record['pruned_cycles'] = record.get('pruned_cycles',0)+1
-                    continue
-                if child not in seen:
-                    seen.add(child)
-                    queue.append((child,None))
-            break
-    return best, dict(status='BUDGET_LIMIT' if queue else 'BRANCH_SPACE_EXHAUSTED',
-        nodes=nodes,budget=max_nodes,constraints=[list(edge) for edge in best_edges],history=history,
-        **(dict(branch_selection='impact',pruned_cycles=pruned_cycles) if branch_selection=='impact' else {}))
 
 
-@njit
-def _dispatch_clock():
-    # One clock read is the only Python boundary. All task selection, safety
-    # and branch rollouts remain native, including callers inside HGA VND.
-    with objmode(value='float64'):
-        value = time.perf_counter()
-    return value
 
 
-@njit
-def _edge_less(a,b):
-    for i in range(6):
-        if a[i] < b[i]:return True
-        if a[i] > b[i]:return False
-    return False
 
 
-@njit
-def _tcp_s2_first_native(routes,directions,points,processing,parameters,max_nodes,max_seconds):
-    """Native BFS equivalent of S2/first; no alternative branch heuristic."""
-    started = _dispatch_clock()
-    root = tcp_dispatch_reorder(routes,directions,points,processing,parameters,np.empty((0,6),np.int64))
-    if root[3] != 2:
-        return root,root[3],1,_dispatch_clock()-started
-    if _dispatch_clock()-started>=max_seconds:
-        # The complete root rollout may itself consume the time allowance.
-        # Do not allocate/enqueue a search tree that cannot be visited.
-        branchable=False
-        for blockage in root[6]:
-            if (np.isfinite(blockage[:8]).all() and int(blockage[3]) in (0,1)
-                    and 0<=int(blockage[2])<4 and 0<=int(blockage[7])<4):
-                branchable=True
-                break
-        reason=(3 if max_nodes==1 else 5) if branchable else 2
-        return root,reason,1,_dispatch_clock()-started
-    # Each evaluated node creates at most two children. Store only ordinary
-    # sorted operation edges; no schedule tree or persistent identity format.
-    capacity = 2*max_nodes+1
-    edges = np.empty((capacity,max_nodes,6),np.int64)
-    lengths = np.zeros(capacity,np.int64)
-    head,tail,nodes = 0,1,0
-    best = root
-    best_progress = -1
-    while head < tail:
-        if nodes >= max_nodes:
-            return best,3,nodes,_dispatch_clock()-started
-        elapsed = _dispatch_clock()-started
-        if nodes and elapsed >= max_seconds:
-            return best,5,nodes,elapsed
-        size = lengths[head]
-        current = root if head==0 else tcp_dispatch_reorder(routes,directions,points,processing,
-            parameters,edges[head,:size])
-        nodes += 1
-        progress = int(np.count_nonzero(current[4]>=0))
-        if progress > best_progress:
-            best,best_progress = current,progress
-        if current[3] == 0:
-            return current,0,nodes,_dispatch_clock()-started
-        if current[3] in (1,4):
-            head += 1
-            continue
-        for blockage in current[6]:
-            if not np.isfinite(blockage[:8]).all() or int(blockage[3]) not in (0,1):
-                continue
-            edge = np.empty(6,np.int64)
-            for j,k in enumerate((0,1,2,4,5,7)):edge[j]=int(blockage[k])
-            if edge[2] < 0 or edge[2] > 3 or edge[5] < 0 or edge[5] > 3:
-                continue
-            reverse = np.concatenate((edge[3:],edge[:3]))
-            exists = False
-            for j in range(size):
-                if np.all(edges[head,j]==edge) or np.all(edges[head,j]==reverse):
-                    exists = True
-                    break
-            if exists:continue
-            for side in range(2):
-                addition = edge if side==0 else reverse
-                child = np.empty((size+1,6),np.int64)
-                for j in range(size):child[j]=edges[head,j]
-                insertion = size
-                while insertion and _edge_less(addition,child[insertion-1]):
-                    child[insertion] = child[insertion-1]
-                    insertion -= 1
-                child[insertion] = addition
-                duplicate = False
-                for prior in range(tail):
-                    if lengths[prior] != size+1:continue
-                    same = True
-                    for j in range(size+1):
-                        if not np.all(edges[prior,j]==child[j]):
-                            same=False
-                            break
-                    if same:
-                        duplicate=True
-                        break
-                if not duplicate:
-                    edges[tail,:size+1] = child
-                    lengths[tail] = size+1
-                    tail += 1
-            break
-        head += 1
-    return best,2,nodes,_dispatch_clock()-started
 
 
-@njit
-def _tcp_s3a_first_dispatch(routes,directions,points,processing,parameters):
-    """Experimental ordering for the same bounded S2 and unchanged S3a.
-
-    Info uses the shared layout; field 3 means the second stage ran, and
-    fields 8/9 always contain S2/S3a seconds. S2 reason -1 means not run.
-    """
-    max_nodes=int(parameters[7]) if len(parameters)>7 else 128
-    max_seconds=parameters[8] if len(parameters)>8 else .1
-    info=np.zeros(10)
-    info[0],info[1],info[7]=3.,-1.,max_seconds
-    started=_dispatch_clock()
-    s3,events=tcp_dispatch_candidate_arbitration(routes,directions,points,processing,parameters)
-    info[4],info[5],info[6],info[9]=float(s3[3]),float(s3[3]),float(np.count_nonzero(s3[4]>=0)),_dispatch_clock()-started
-    if s3[3] in (0,1,4):
-        if s3[3]==4:return (np.nan,s3[1],s3[2],4,s3[4],s3[5],s3[6]),info
-        return s3,info
-    # S2 restarts original inputs; no partial S3a state is a search root.
-    s2,reason,nodes,elapsed=_tcp_s2_first_native(routes,directions,points,processing,
-        parameters,max_nodes,max_seconds)
-    info[1],info[2],info[3],info[8]=reason,float(nodes),1.,elapsed
-    chosen=s3
-    if s2[3] in (0,4) or np.count_nonzero(s2[4]>=0)>np.count_nonzero(s3[4]>=0):
-        chosen=s2
-        info[0]=2.
-    info[5],info[6]=float(chosen[3]),float(np.count_nonzero(chosen[4]>=0))
-    if chosen[3]==4:return (np.nan,chosen[1],chosen[2],4,chosen[4],chosen[5],chosen[6]),info
-    return chosen,info
 
 
 @njit
 def tcp_unified_dispatch(routes,directions,points,processing,parameters):
-    """The one formal policy: S2-first, original-input S3a deadlock fallback.
-
-    The result retains native operations, completion, executed route positions,
-    skips and the most advanced failure witness. Info fields: selected strategy
-    (2/3), S2 reason (0/1/2 exhausted/3 nodes/4 numeric/5 time), S2 nodes,
-    fallback used, S3a code, final code, completed jobs, time limit, S2 seconds,
-    fallback seconds. A limit is never a physical infeasibility statement.
-    """
-    # Marker 3 is used only by the explicit ordering/cost probe. The formal
-    # numeric_parameters default remains marker 2 until that probe is reviewed.
-    if len(parameters)>6 and parameters[6]==3.:
-        return _tcp_s3a_first_dispatch(routes,directions,points,processing,parameters)
-    max_nodes = int(parameters[7]) if len(parameters)>7 else 128
-    max_seconds = parameters[8] if len(parameters)>8 else .1
-    info = np.zeros(10)
-    info[0],info[4],info[7] = 2.,-1.,max_seconds
-    s2,reason,nodes,elapsed = _tcp_s2_first_native(routes,directions,points,processing,
-        parameters,max_nodes,max_seconds)
-    info[1],info[2],info[5],info[8] = reason,float(nodes),float(s2[3]),elapsed
-    if s2[3] in (0,1,4):
-        info[6] = float(np.count_nonzero(s2[4]>=0))
-        if s2[3]==4:
-            return (np.nan,s2[1],s2[2],4,s2[4],s2[5],s2[6]),info
-        return s2,info
-    # Never use S3a as a search root or inherit the partial S2 state. Its TCP
-    # positions and directions are reconstructed from the original inputs.
-    started = _dispatch_clock()
-    s3,events = tcp_dispatch_candidate_arbitration(routes,directions,points,processing,parameters)
-    info[3],info[4],info[9] = 1.,float(s3[3]),_dispatch_clock()-started
-    chosen = s2
-    if s3[3] in (0,4) or np.count_nonzero(s3[4]>=0)>np.count_nonzero(s2[4]>=0):
-        chosen=s3
-        info[0]=3.
-    info[5],info[6] = float(chosen[3]),float(np.count_nonzero(chosen[4]>=0))
-    if chosen[3]==4:
-        return (np.nan,chosen[1],chosen[2],4,chosen[4],chosen[5],chosen[6]),info
-    return chosen,info
+    """S3a-only: return this decoder's result without any recovery policy."""
+    native,_=tcp_dispatch_candidate_arbitration(routes,directions,points,processing,parameters,False)
+    if native[3]==4:
+        native=(np.nan,native[1],native[2],4,native[4],native[5],native[6])
+    return native,np.array([float(native[3]),float(np.count_nonzero(native[4]>=0))])
 
 
 def event_schedule(solution, config, directions=None, *, scope=None):
@@ -1195,7 +909,7 @@ def event_schedule(solution, config, directions=None, *, scope=None):
         result = replace(result, status=ScheduleStatus.INFEASIBLE if code == 1 else
                          ScheduleStatus.NUMERIC_FAILURE if code==4 else ScheduleStatus.DEADLOCK,
                          diagnostics=(("initial TCP constraints violated" if code == 1 else
-                                       f"unified dispatch failed: S2 reason={int(info[1])}, nodes={int(info[2])}, S3a code={int(info[4])}"),))
+                                       f"S3a-only dispatch failed: code={code}, completed_jobs={int(info[1])}"),))
     if scope is not None:
         result = replace(result, scope_id=scope.scope_id, scope_hash=scope.scope_hash)
     return result

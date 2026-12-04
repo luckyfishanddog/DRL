@@ -253,6 +253,36 @@ def test_k2_training_actual_3000_train_and_old_250_join(k2_training_modules):
     assert pipeline.TRAIN.stat().st_size<100000000
 
 
+@pytest.mark.parametrize('iterations,termination,status',(
+    (200000,'ITERATION_LIMIT','FEASIBLE'),(123456,'TIME_LIMIT','TIME_LIMIT')))
+def test_s3a_pilot_keeps_full_budget_and_classifies_timeout_separately(
+        monkeypatch,k2_training_modules,iterations,termination,status):
+    from types import SimpleNamespace
+    pipeline,_,_=k2_training_modules
+    item,_,_=_k2_tiny_teacher(pipeline)
+    calls=[]
+    result=SimpleNamespace(schedule=SimpleNamespace(feasible=True,cmax=123.),
+        iterations=iterations,termination_reason=termination,certifier_calls=0,
+        actual_runtime=3500. if termination=='TIME_LIMIT' else 100.,
+        initialization_time=10.,search_time=3490. if termination=='TIME_LIMIT' else 90.,reference_calls=456,
+        accounting=dict(tcp_gi_candidate_evaluations=0,vnd_native_candidate_evaluations=2,vnd_unique_calls=2),
+        tcp_diagnostics=dict(terminal_failure=None,initialization_feasible=False,initialization={},search={}))
+    def execute(parents,config,settings,**kwargs):
+        assert settings.max_iterations==200000 and settings.vnd_tcp_candidate_cap==2
+        assert (settings.mu,settings.lambda_size,settings.alpha)==(20,10,20)
+        assert kwargs['time_limit']==3500. and kwargs['seed']==20261129
+        assert kwargs['init_mode']=='original' and kwargs['fixed_taskset'] is item['taskset']
+        assert kwargs['certify'] is False and kwargs['checkpoints']==()
+        calls.append(1)
+        return result
+    monkeypatch.setattr(pipeline.base,'run_adapted_hga',execute)
+    monkeypatch.setattr(pipeline.base,'peak_working_set_mb',lambda:500.)
+    row=pipeline.s3a_job(item,dict.fromkeys(pipeline.S3A_FIELDS,''))
+    assert row['status']==status and row['iterations']==iterations and len(calls)==1
+    assert row['native_cmax_s']==(123. if status=='FEASIBLE' else '')
+    assert row['termination_reason']==termination and row['error']==''
+
+
 def test_k2_training_teacher_serializes_original_k2_without_extra_schedule(monkeypatch,k2_training_modules):
     from types import SimpleNamespace
     pipeline,_,_=k2_training_modules
@@ -686,11 +716,8 @@ def test_iafgi_native_initial_cache_reuses_full_results_and_distinguishes_scienc
     e.native_initial_result(routes,travel,changed,points,p,('a',),(),directions=bits)
     moved=points+.1
     e.native_initial_result(routes,travel,processing,moved,p,('a',),(),directions=bits)
-    node_budget=p.copy();node_budget[7]=64.
-    e.native_initial_result(routes,travel,processing,points,node_budget,('a',),(),directions=bits)
-    time_budget=p.copy();time_budget[8]=.2
-    e.native_initial_result(routes,travel,processing,points,time_budget,('a',),(),directions=bits)
-    assert len(calls)==e.accounting.reference_calls==6 and e.accounting.certifier_calls==0
+    assert len(calls)==e.accounting.reference_calls==4 and e.accounting.certifier_calls==0
+
 
 
 def _itlfoa_workspace(parents, config=None):

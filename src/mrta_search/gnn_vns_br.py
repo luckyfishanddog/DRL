@@ -440,7 +440,7 @@ class FixedWorkspace:
             value,vectors,operations,completion = _priority_arrays(
                 routes,w.travel,w.processing,w.points,w.parameters,bits,diagnostic=trace)
         elif self.config.tcp_constraints:
-            trace=np.zeros(10)
+            trace=np.zeros(2)
             value,vectors,operations,completion = _priority_arrays(
                 routes,w.travel,w.processing,w.points,w.parameters,bits,native_code=native_code,dispatch_info=trace)
         else:
@@ -486,15 +486,9 @@ class FixedWorkspace:
         if trace is None:
             return dict(available=False,evaluation_status=state.status.value)
         if self.config.tcp_constraints:
-            reasons={-1:'NOT_RUN',0:'FEASIBLE',1:'INITIAL_TCP_CONFLICT',2:'BRANCH_SPACE_EXHAUSTED',
-                     3:'BUDGET_LIMIT',4:'NUMERIC_FAILURE',5:'TIME_LIMIT'}
             return dict(available=True,evaluation_status=state.status.value,
-                selected_strategy='S3a' if int(trace[0])==3 else 'S2',
-                s2_reason=reasons.get(int(trace[1]),'UNKNOWN'),s2_nodes=int(trace[2]),
-                fallback_used=bool(trace[3]),s3a_native_code=int(trace[4]),
-                final_native_code=int(trace[5]),completed_jobs=int(trace[6]),
-                max_s2_seconds=float(trace[7]),s2_seconds=float(trace[8]),
-                s3a_seconds=float(trace[9]))
+                selected_strategy='S3a-only',native_code=state.native_code,
+                completed_jobs=int(trace[1]))
         names = ('upper_initial','upper_forward','upper_reverse','lower_initial','lower_forward',
                  'lower_reverse','cross_rail')
         stages = {0:'NONE',1:'SAME_RAIL_INITIAL',2:'FOLLOW_CURRENT_OPERATION',3:'FOLLOW_WAIT',

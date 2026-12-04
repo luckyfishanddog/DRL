@@ -42,7 +42,7 @@ from run_fixed_taskset_experiment import (
     CONFIG, FIELDS, LIMIT, json_text, solution_record, SCIENCE_VERSION, EXPERIMENT_SCOPE,
 )
 
-WEIGHTS=SCALE_WEIGHTS=ROOT/'models/tcp_event_v1/gnn_vns_br_hga_k2_0p5m_unified.pt'
+WEIGHTS=SCALE_WEIGHTS=ROOT/'models/tcp_event_v1/gnn_vns_br_hga_k2_0p5m_s3a.pt'
 SCALE_DATA=ROOT/'data/weld_layout/scale1000'
 OUTPUT_FIELDS=('trial',*FIELDS)
 SCALE_FIELDS=('dataset','variant',*OUTPUT_FIELDS)

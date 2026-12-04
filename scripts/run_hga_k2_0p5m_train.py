@@ -1,4 +1,4 @@
-"""HGA-K2 0.5m teachers, persisted labels, GAT depth training and independent validation."""
+"""S3a-only HGA-K2 pilot, teachers, labels, GAT training and validation."""
 from __future__ import annotations
 
 import argparse
@@ -35,12 +35,12 @@ TRAIN=ROOT/"data/weld_layout/scale1000_0p5m/train.jsonl"
 LEGACY_RESULTS=ROOT/"results/tcp_event_v1/hga_k2_0p5m_teachers"
 LEGACY_MODEL=ROOT/"models/tcp_event_v1/gnn_vns_br_hga_k2_0p5m.pt"
 LEGACY_VALIDATION_RESULTS=ROOT/"results/tcp_event_v1/hga_k2_0p5m_validation"
-RESULTS=ROOT/"results/tcp_event_v1/hga_k2_0p5m_unified_teachers"
-LABELS=ROOT/"data/gnn_rule_guided/hga_k2_0p5m_unified"
-MODEL=ROOT/"models/tcp_event_v1/gnn_vns_br_hga_k2_0p5m_unified.pt"
+RESULTS=ROOT/"results/tcp_event_v1/hga_k2_0p5m_s3a_teachers"
+LABELS=ROOT/"data/gnn_rule_guided/hga_k2_0p5m_s3a"
+MODEL=ROOT/"models/tcp_event_v1/gnn_vns_br_hga_k2_0p5m_s3a.pt"
 SUMMARY=RESULTS/"summary.md"
 VALIDATION=TRAIN.with_name("validation.jsonl")
-VALIDATION_RESULTS=ROOT/"results/tcp_event_v1/hga_k2_0p5m_unified_validation"
+VALIDATION_RESULTS=ROOT/"results/tcp_event_v1/hga_k2_0p5m_s3a_validation"
 LABEL_BATCH=40
 LIMIT=100000000
 TEACHER_FIELDS=("layout_id","geometry_seed","atomic_task_count","spacing_m","teacher",
@@ -842,14 +842,12 @@ def unified_append(row):
 
 def unified_row(item,phase,split,old=None):
     old=old or {}
-    dispatch=hga.numeric_parameters(CONFIG)
     return dict.fromkeys(UNIFIED_FIELDS,'')|dict(phase=phase,split=split,layout_id=item['name'],
         geometry_seed=item['geometry_seed'],atomic_tasks=item.get('atoms',''),seed=SEED,status='ERROR',
         old_status=old.get('status',''),old_cmax_s=old.get('native_cmax_s',''),old_runtime_s=old.get('runtime_s',''),
         old_evaluations=old.get('native_evaluations',old.get('reference_calls','')),
         original_deadlock=int(old.get('status')=='DEADLOCK'),policy=SCOPE.reference_scheduler_policy_id,
-        parameters=base.json_text(dict(search=asdict(SETTINGS),dispatch=dict(
-            order='S3A_FIRST' if dispatch[6]==3 else 'S2_FIRST',max_nodes=int(dispatch[7]),max_s2_seconds=float(dispatch[8])))))
+        parameters=base.json_text(dict(search=asdict(SETTINGS),dispatch=dict(order='S3A_ONLY'))))
 
 
 def unified_selection():
@@ -908,41 +906,9 @@ def unified_warmup(*,hga_search=False):
         if result.iterations!=1 or result.certifier_calls:raise RuntimeError('native HGA compiler warm-up failed')
 
 
-def unified_combined(*,max_s2_seconds=.1,phase='COMBINED',order=2.):
-    import numpy as np
-    from mrta_reference.tcp_scheduler import tcp_unified_dispatch
-    from mrta_baselines.wag_vns import _schedule_from_arrays
-    old=[json.loads(line) for line in (ROOT/'results/tcp_event_v1/dispatch_reorder_0p5m/cases.jsonl').open(encoding='utf-8')]
-    source={(c['layout_id'],c['method']):c for c in old}
-    done=unified_latest();unified_warmup()
-    for case in old:
-        if case['method']!='S0':continue
-        name=case['layout_id']
-        if (phase,name) in done:continue
-        item=dict(name=name,geometry_seed=case['row']['geometry_seed'])
-        row=unified_row(item,phase,'dispatch')
-        if order==3.:row['policy']='EXPERIMENT_S3A_FIRST_BOUNDED_S2'
-        row['parameters']=base.json_text(dict(dispatch=dict(order='S3A_FIRST' if order==3 else 'S2_FIRST',max_nodes=128,max_s2_seconds=max_s2_seconds)))
-        routes=[np.asarray(v,dtype=np.int64) for v in case['routes']]
-        bits=[np.asarray(v,dtype=np.int64) for v in case['directions']]
-        parameters=np.array([*case['parameters'][:6],order,128.,max_s2_seconds])
-        started=time.perf_counter()
-        native,info=tcp_unified_dispatch(routes,bits,np.asarray(case['points']),np.asarray(case['processing']),parameters)
-        elapsed=time.perf_counter()-started;code=int(native[3])
-        status={0:'FEASIBLE',1:'INFEASIBLE',2:'DEADLOCK',4:'NUMERIC_FAILURE'}[code]
-        schedule=_schedule_from_arrays(native[0],bits,native[1],native[2],case['ids'],SCOPE.reference_scheduler_policy_id)
-        prior=source[name,'S2']['row']
-        row.update(status=status,cmax_s=native[0] if code==0 else '',runtime_s=elapsed,
-            iterations=int(info[2]),termination_reason=status,evaluations=1,
-            original_deadlock=int(not case['row']['feasible']),old_status=prior['status'],old_cmax_s=prior['cmax_s'],
-            old_runtime_s=prior['runtime_s'],solution=base.json_text(dict(routes=case['original_routes'],directions=case['directions'])),
-            timeline=base.json_text(experiment.schedule_record(schedule)),
-            diagnostic=base.json_text(dict(dispatch_info=info.tolist(),blockages=[[float(x) if math.isfinite(x) else None for x in b] for b in native[6]],
-                original_feasible=bool(case['row']['feasible']))))
-        unified_append(row)
 
 
-def unified_rescore(train,teachers,*,phase='T1',order=2.,max_s2_seconds=.1):
+def unified_rescore(train,teachers,*,phase='T1'):
     import numpy as np
     from mrta_baselines.wag_vns import _tables_for,_schedule_from_arrays
     from mrta_reference.solution import block_map
@@ -952,8 +918,6 @@ def unified_rescore(train,teachers,*,phase='T1',order=2.,max_s2_seconds=.1):
         name=item['name']
         if (phase,name) in done:continue
         old=teachers[name];row=unified_row(item,phase,'train',old)
-        if order==3.:row['policy']='EXPERIMENT_S3A_FIRST_BOUNDED_S2'
-        row['parameters']=base.json_text(dict(dispatch=dict(order='S3A_FIRST' if order==3 else 'S2_FIRST',max_nodes=128,max_s2_seconds=max_s2_seconds)))
         if old.get('route_available')!='1' or not old.get('solution'):
             row.update(status='NO_SAVED_ROUTE',missing_route=1,runtime_s=0.,evaluations=0,
                 termination_reason='old teacher has no complete route; no replacement is fabricated')
@@ -963,7 +927,7 @@ def unified_rescore(train,teachers,*,phase='T1',order=2.,max_s2_seconds=.1):
         ids,index,points,travel,processing=_tables_for(block_map(solution,CONFIG),CONFIG)
         routes=[np.array([index[j] for j in route.block_ids],np.int64) for route in solution.routes]
         vectors=[np.array(v,np.int64) for v in bits]
-        parameters=numeric_parameters(CONFIG);parameters[6],parameters[8]=order,max_s2_seconds
+        parameters=numeric_parameters(CONFIG)
         native,info=tcp_unified_dispatch(routes,vectors,points,processing,parameters)
         code=int(native[3]);status={0:'FEASIBLE',1:'INFEASIBLE',2:'DEADLOCK',4:'NUMERIC_FAILURE'}[code]
         schedule=_schedule_from_arrays(native[0],vectors,native[1],native[2],ids,SCOPE.reference_scheduler_policy_id)
@@ -977,70 +941,8 @@ def unified_worker_init():
     base.worker_init();unified_warmup(hga_search=True)
 
 
-def unified_timing_worker_init(order,seconds):
-    base.worker_init()
-    original=hga.numeric_parameters
-    def parameters(config):
-        values=original(config);values[6],values[8]=order,seconds
-        return values
-    hga.numeric_parameters=parameters
-    unified_warmup(hga_search=True)
 
 
-def unified_profile(*,cost_only=False,optimized=False,order=2.,reuse_label=False):
-    """Short cost measurements, never counted as completed 200000-child T2."""
-    import numpy as np
-    original_parameters=hga.numeric_parameters
-    names={'hga_iafgi_0p5_0030','hga_iafgi_0p5_0177'}
-    items=load_inputs(wanted=names)
-    print('UNIFIED_PROFILE_COMPILING',flush=True)
-    unified_warmup(hga_search=True)
-    settings=replace(SETTINGS,max_iterations=2000)
-    for seconds in ((.005,.001) if cost_only else (.01,.005,.002,.001)):
-        def parameters(config):
-            values=original_parameters(config)
-            values[6]=order
-            values[8]=seconds
-            return values
-        hga.numeric_parameters=parameters
-        for item in items:
-            prefix=('S3A_PRIMARY_' if order==3. else 'REUSE_' if reuse_label else
-                    'OPTIMIZED_' if optimized else 'COST_' if cost_only else '')
-            phase=f'PROFILE_{prefix}S2_{int(seconds*1000)}MS'
-            if (phase,item['name']) in unified_latest():continue
-            print('UNIFIED_PROFILE_START',phase,item['name'],flush=True)
-            with open(os.devnull,'w') as sink,redirect_stdout(sink):
-                result=base.run_adapted_hga(item['taskset'].parents,CONFIG,settings,seed=SEED,
-                    time_limit=math.inf,scope=SCOPE,checkpoints=(),certify=False,
-                    candidate_evaluator=base.priority_schedule,fixed_taskset=item['taskset'],init_mode='original')
-            measured=[result.tcp_diagnostics[p].get('dispatch_cost',{}) for p in ('initialization','search')]
-            if cost_only:
-                calls=sum(x.get('evaluations',0) for x in measured)
-                if int(calls)!=result.reference_calls:raise RuntimeError('native timing coverage differs from actual evaluation count')
-                print('UNIFIED_PROFILE_COST',base.json_text(dict(layout_id=item['name'],calls=calls,
-                    s2_seconds=sum(x.get('s2_seconds',0) for x in measured),
-                    s3a_seconds=sum(x.get('s3a_seconds',0) for x in measured),
-                    s2_nodes=sum(x.get('s2_nodes',0) for x in measured),
-                    s2_time_limits=sum(x.get('s2_time_limits',0) for x in measured))),flush=True)
-            row=unified_row(item,phase,'train')
-            if order==3.:row['policy']='EXPERIMENT_S3A_FIRST_BOUNDED_S2'
-            feasible=result.schedule is not None and result.schedule.feasible
-            row.update(status='FEASIBLE' if feasible else 'NO_FEASIBLE_IN_SHORT_PROBE',
-                cmax_s=result.schedule.cmax if feasible else '',runtime_s=result.actual_runtime,
-                iterations=result.iterations,termination_reason=result.termination_reason,
-                evaluations=result.reference_calls,vnd_evaluations=result.accounting['vnd_native_candidate_evaluations'],
-                initial_feasible=int(result.tcp_diagnostics['initialization_feasible']),
-                parameters=base.json_text(dict(search=asdict(settings),dispatch=dict(
-                    order='S3A_FIRST' if order==3. else 'S2_FIRST',max_nodes=128,max_s2_seconds=seconds,
-                    proposal_reuse=True))),
-                diagnostic=base.json_text(dict(probe_only=True,formal_child_budget=200000,
-                    linear_200000_s=result.actual_runtime*200000/result.iterations,
-                    local_search_s=result.accounting['local_search_time'],
-                    scheduler_s=result.accounting['scheduler_time'],tcp=result.tcp_diagnostics)))
-            unified_append(row)
-            unified_summary()
-        hga.numeric_parameters=original_parameters
-    hga.numeric_parameters=original_parameters
 
 
 def unified_hga_job(job):
@@ -1049,7 +951,6 @@ def unified_hga_job(job):
     print('UNIFIED_HGA_LAYOUT_START',item['name'],item['atoms'],flush=True)
     result=teacher_job(item,base.resource_info(1),include_timeline=True,time_limit=1800.)
     row=unified_row(item,phase,'train',old)
-    if hga.numeric_parameters(CONFIG)[6]==3.:row['policy']='EXPERIMENT_S3A_FIRST_BOUNDED_S2'
     row.update(status=result['status'],cmax_s=result['native_cmax_s'],runtime_s=result['runtime_s'],
         iterations=result['iterations'],termination_reason=result['termination_reason'],
         evaluations=result['reference_calls'],vnd_evaluations=result['vnd_native_candidate_evaluations'],
@@ -1058,15 +959,13 @@ def unified_hga_job(job):
     return row
 
 
-def unified_hga(train,teachers,workers,alongside_gat=None,*,phase='T2',dispatch=None):
+def unified_hga(train,teachers,workers,alongside_gat=None,*,phase='T2'):
     done=unified_latest()
     pending=[item for item in train if (phase,item['name']) not in done or done[phase,item['name']]['status'] in ('ERROR','INCOMPLETE','INTERRUPTED')]
     if not pending:return
     allocation=base.resource_info(workers);count=allocation['cpu_workers']
     print('UNIFIED_HGA_START',base.json_text(dict(layouts=len(pending),workers=count,iterations=200000,environment=allocation)),flush=True)
-    init_options=(dict(initializer=unified_worker_init) if dispatch is None else
-                  dict(initializer=unified_timing_worker_init,initargs=dispatch))
-    with ProcessPoolExecutor(max_workers=count,**init_options) as pool:
+    with ProcessPoolExecutor(max_workers=count,initializer=unified_worker_init) as pool:
         futures={pool.submit(unified_hga_job,(item,teachers[item['name']],phase)):item['name'] for item in pending}
         def collect(completed):
             for future in completed:
@@ -1193,32 +1092,7 @@ def unified_summary():
 
 
 def unified_pilot(args):
-    if args.unified_phase=='s3a-timing':
-        seconds=args.s2_ms/1000
-        suffix=f'S3A_{args.s2_ms:g}MS'
-        train,teachers,validation,old=unified_selection()
-        unified_combined(max_s2_seconds=seconds,phase='COMBINED_'+suffix,order=3.)
-        unified_rescore(train,teachers,phase='T1_'+suffix,order=3.,max_s2_seconds=seconds)
-        names={'hga_iafgi_0p5_0030','hga_iafgi_0p5_0177'}
-        largest=max((i for i in train if teachers[i['name']]['status']=='FEASIBLE'),key=lambda i:i['atoms'])
-        names.add(largest['name'])
-        chosen=[i for i in train if i['name'] in names]
-        print('UNIFIED_FULL_TIMING',base.json_text(dict(layouts=[i['name'] for i in chosen],children=200000,target_s=1800.,s2_seconds=seconds)),flush=True)
-        unified_hga(chosen,teachers,min(args.workers,3),phase='T2_'+suffix,dispatch=(3.,seconds))
-        unified_summary();return
-    if args.unified_phase=='profile-order':
-        unified_profile(cost_only=True,reuse_label=True)
-        unified_profile(cost_only=True,order=3.);return
-    if args.unified_phase=='profile-optimized':unified_profile(cost_only=True,optimized=True);return
-    if args.unified_phase=='profile-cost':unified_profile(cost_only=True);return
-    if args.unified_phase=='profile':unified_profile();return
-    if args.unified_phase=='profile-dispatch':
-        for seconds in (.01,.005,.002,.001):
-            unified_combined(max_s2_seconds=seconds,phase=f'DISPATCH_S2_{int(seconds*1000)}MS')
-        unified_summary();return
     if args.unified_phase=='summary':unified_summary();return
-    if args.unified_phase in ('combined','all'):unified_combined();unified_summary()
-    if args.unified_phase=='combined':return
     train,teachers,validation,old=unified_selection()
     print('UNIFIED_SELECTION',base.json_text(dict(train=[i['name'] for i in train],validation=[i['name'] for i in validation],
         original_deadlocks=[name for name,row in teachers.items() if row['status']=='DEADLOCK'])),flush=True)
@@ -1231,18 +1105,172 @@ def unified_pilot(args):
         unified_summary()
 
 
+S3A_PILOT=ROOT/'results/tcp_event_v1/hga_k2_0p5m_s3a_pilot'
+S3A_CASES=(('scale_validation_0129',155),('scale_validation_0136',135),
+    ('scale_validation_0347',127),('scale_validation_0012',155),
+    ('scale_validation_0015',135),('scale_validation_0009',127))
+S3A_FIELDS=('layout_id','geometry_seed','atomic_task_count','seed','s0_status','s0_cmax_s',
+    's0_runtime_s','s0_evaluation_policy','status','native_cmax_s','runtime_s',
+    'initialization_runtime_s','search_runtime_s','iterations','termination_reason',
+    'initialization_feasible','terminal_failure_reason','reference_calls',
+    'vnd_native_candidate_evaluations','native_phase_counts','parameters',
+    'scientific_parameters','evaluation_policy','runtime_environment','worker_peak_rss_mb','error')
+
+
+def s3a_history():
+    rows=read_csv(LEGACY_VALIDATION_RESULTS/'hga_k2.csv')
+    if len(rows)!=500 or len({r['layout_id'] for r in rows})!=500:
+        raise ValueError('expected the existing 500 distinct S0 validation results')
+    for row in rows:
+        if (row['evaluation_policy']!='NATIVE_TCP_OPERATION_EVENT_V1'
+            or int(row['iterations'])!=200000 or row['termination_reason']!='ITERATION_LIMIT'
+            or int(row['seed'])!=SEED or not base.matching_parameters(row['parameters'],SETTINGS)
+            or json.loads(row['scientific_parameters'])!=CONFIG.scientific_mapping()):
+            raise ValueError('historical result is not the prescribed original S0 HGA-K2')
+    if Counter(r['status'] for r in rows)!=Counter(FEASIBLE=497,DEADLOCK=3):
+        raise ValueError('historical 497/3 outcomes differ')
+    return rows
+
+
+def s3a_row(item,old,environment):
+    return dict.fromkeys(S3A_FIELDS,'') | dict(layout_id=item['name'],
+        geometry_seed=item['geometry_seed'],atomic_task_count=item['atoms'],seed=SEED,
+        s0_status=old['status'],s0_cmax_s=old['native_cmax_s'],s0_runtime_s=old['runtime_s'],
+        s0_evaluation_policy=old['evaluation_policy'],status='PENDING',iterations=0,
+        parameters=base.json_text(asdict(SETTINGS)),
+        scientific_parameters=base.json_text(CONFIG.scientific_mapping()),
+        evaluation_policy=SCOPE.reference_scheduler_policy_id,
+        runtime_environment=base.json_text(environment))
+
+
+def s3a_job(item,row):
+    started=time.perf_counter()
+    row=dict(row)
+    try:
+        if hga._FIXED_INITIALIZATION_SHORTEST:
+            raise ValueError('original HGA initialization requires shortest=False')
+        result=base.run_adapted_hga(item['taskset'].parents,CONFIG,SETTINGS,seed=SEED,
+            time_limit=3500.,scope=SCOPE,checkpoints=(),certify=False,
+            candidate_evaluator=base.priority_schedule,fixed_taskset=item['taskset'],
+            init_mode='original',initialization_only=False)
+        terminal=result.tcp_diagnostics.get('terminal_failure') or {}
+        feasible=bool(result.schedule is not None and result.schedule.feasible)
+        complete=result.iterations==200000 and result.termination_reason=='ITERATION_LIMIT'
+        reason='' if feasible else terminal.get('reason') or 'unknown'
+        status=('FEASIBLE' if feasible else 'DEADLOCK' if reason=='dispatch_deadlock'
+            else 'INFEASIBLE' if reason=='initial_tcp_conflict' else 'NUMERIC_FAILURE'
+            if reason=='numeric_failure' else 'NO_FEASIBLE_AFTER_FULL_BUDGET')
+        if not complete:
+            status='TIME_LIMIT' if result.termination_reason=='TIME_LIMIT' else 'INCOMPLETE'
+        row.update(status=status,native_cmax_s=result.schedule.cmax if complete and feasible else '',
+            runtime_s=result.actual_runtime,initialization_runtime_s=result.initialization_time,
+            search_runtime_s=result.search_time,iterations=result.iterations,
+            termination_reason=result.termination_reason,
+            initialization_feasible=int(result.tcp_diagnostics['initialization_feasible']),
+            terminal_failure_reason=reason,reference_calls=result.reference_calls,
+            vnd_native_candidate_evaluations=result.accounting['vnd_native_candidate_evaluations'],
+            native_phase_counts=base.json_text({p:result.tcp_diagnostics[p] for p in base.PHASES}))
+        if (result.certifier_calls or result.accounting['tcp_gi_candidate_evaluations']
+            or result.accounting['vnd_native_candidate_evaluations']>2*result.accounting['vnd_unique_calls']):
+            raise RuntimeError('unexpected certification, initialization or VND budget')
+    except Exception as error:
+        row.update(status='ERROR',termination_reason='ERROR',error=repr(error),
+            runtime_s=time.perf_counter()-started,native_cmax_s='')
+    row['worker_peak_rss_mb']=base.peak_working_set_mb()
+    return row
+
+
+def s3a_summary(latest,history):
+    rows=[latest[name] for name,_ in S3A_CASES]
+    finished=[r for r in rows if r['status']!='PENDING']
+    times=[float(r['runtime_s']) for r in finished if r['runtime_s']!='']
+    feasible=[r for r in rows if r['status']=='FEASIBLE']
+    retained=sum(r['s0_status']=='FEASIBLE' for r in feasible)
+    recovered=sum(r['s0_status']=='DEADLOCK' for r in feasible)
+    complete=sum(int(r['iterations'])==200000 and r['termination_reason']=='ITERATION_LIMIT' for r in rows)
+    checks=(len(feasible)>=4,retained==3,recovered>=1,complete==6,
+        len(times)==6 and median(times)<=1800.,len(times)==6 and max(times)<=3500.,
+        len(finished)==6 and all(r['status'] not in ('NUMERIC_FAILURE','ERROR') for r in rows))
+    passed=all(checks)
+    historical_times=[float(r['runtime_s']) for r in history]
+    historical_cmax=[float(r['native_cmax_s']) for r in history if r['status']=='FEASIBLE']
+    lines=['# HGA-K2 S3a-only 六组端到端实验','',
+        '统一入口直接调用既有 S3a；无 S2、分支恢复或其他回退。轻量路径关闭仲裁事件记录。',
+        '固定原始 VALIDATION 几何、任务集、种子20261129；μ20、λ10、α20、200000有效子代；原初始化、EXPLICIT、ROUTE_CYCLE、VND TCP cap=2、certify=False。',
+        'SD=3.5m、DD=3.0m、完整X/Y与连续MOVE/SETUP/WELD/POST/WAIT检查保持不变。','',
+        '历史 S0 的 NATIVE_TCP_OPERATION_EVENT_V1 对应保留的 tcp_dispatch_templates 固定顺序贪心；历史参数、几何种子及预算匹配，直接读取，未重算。',
+        f'历史500组：497/500可行（99.4%）、3死锁；耗时均值{mean(historical_times):.3f}s，中位{median(historical_times):.3f}s，最大{max(historical_times):.3f}s；可行Cmax均值{mean(historical_cmax):.3f}s，中位{median(historical_cmax):.3f}s。',
+        '历史CPU为AMD EPYC 7763（40并发）；本次本地CPU、并发及库版本见CSV。每个worker首例计入冷JIT，后续复用编译。硬件不同，不把耗时比解释为纯软件加速比。','',
+        '|排样|原子数|S0状态|S0 Cmax(s)|S0耗时(s)|S3a状态|S3a Cmax(s)|初始化(s)|搜索(s)|总耗时(s)|有效子代|',
+        '|---|---:|---|---:|---:|---|---:|---:|---:|---:|---:|']
+    def number(value):return '' if value=='' else f'{float(value):.3f}'
+    for r in rows:
+        lines.append('|'+ '|'.join((r['layout_id'],str(r['atomic_task_count']),r['s0_status'],
+            number(r['s0_cmax_s']),number(r['s0_runtime_s']),r['status'],number(r['native_cmax_s']),
+            number(r['initialization_runtime_s']),number(r['search_runtime_s']),number(r['runtime_s']),str(r['iterations'])))+'|')
+    lines+=['',f'已结束{len(finished)}/6；S0选定样本3/6可行；S3a-only {len(feasible)}/6（{len(feasible)/6:.1%}）；保留原可行{retained}/3；恢复原死锁{recovered}/3；完整200000子代{complete}/6。']
+    if times:lines.append(f'已结束样本总耗时：均值{mean(times):.3f}s，中位{median(times):.3f}s，最大{max(times):.3f}s。目标单例1800s，硬上限3500s；TIME_LIMIT不计为完整实验或调度死锁。')
+    for r in finished:
+        if r['status']!='FEASIBLE':lines.append(f"- {r['layout_id']}: {r['status']}，子代{r['iterations']}，结束原因{r['termination_reason']}，原生失败原因{r['terminal_failure_reason']}；{r['error']}")
+    lines+=['',f'七项验收（依任务书顺序）：{list(checks)}。'+('全部通过。' if passed else '未全部通过；实验尚在运行。' if len(finished)<6 else '未通过，暂停全量教师生成。'),
+        '旧训练、验证数据及S0显式对照实现尚未清理；只有六组全部结束且七项全部通过才执行条件清理。',
+        '本阶段未运行全量3000教师、GNN训练、独立50组实验或S0重算；未生成独立认证、备份和额外诊断文件。','']
+    S3A_PILOT.mkdir(parents=True,exist_ok=True)
+    experiment.write_text(S3A_PILOT/'summary.md','\n'.join(lines))
+    return passed
+
+
+def s3a_pilot(workers):
+    history=s3a_history();old={r['layout_id']:r for r in history}
+    wanted=dict(S3A_CASES)
+    items=load_inputs(VALIDATION,500,wanted=wanted)
+    if len(items)!=6:raise ValueError('six existing validation layouts are required')
+    for item in items:
+        record=old[item['name']]
+        if (item['atoms']!=wanted[item['name']] or item['geometry_seed']!=int(record['geometry_seed'])
+            or int(record['atomic_task_count'])!=item['atoms']):
+            raise ValueError('fixed geometry seed or atomic task count differs')
+    environment=base.resource_info(min(workers,3))
+    chosen=max(1,min(3,base.worker_count(environment)))
+    environment['workers']=chosen
+    latest={r['layout_id']:r for r in read_csv(S3A_PILOT/'results.csv')}
+    for item in items:
+        if item['name'] not in latest:
+            row=s3a_row(item,old[item['name']],environment)
+            experiment.append_row('results',row,directory=S3A_PILOT,fieldnames=S3A_FIELDS)
+            latest[item['name']]=row
+    s3a_summary(latest,history)
+    pending=[item for name,_ in S3A_CASES for item in items
+        if item['name']==name and latest[name]['status']=='PENDING']
+    print('S3A_PILOT_START',base.json_text(dict(workers=chosen,pending=len(pending),environment=environment)),flush=True)
+    with ProcessPoolExecutor(max_workers=chosen,initializer=base.worker_init) as pool:
+        active={pool.submit(s3a_job,item,latest[item['name']]):item for item in pending}
+        while active:
+            ready,_=wait(active,timeout=30.,return_when=FIRST_COMPLETED)
+            if not ready:print('S3A_PILOT_WAIT',len(active),flush=True)
+            for future in ready:
+                item=active.pop(future)
+                try:row=future.result()
+                except Exception as error:
+                    row=dict(latest[item['name']],status='ERROR',termination_reason='ERROR',error=repr(error))
+                experiment.append_row('results',row,directory=S3A_PILOT,fieldnames=S3A_FIELDS)
+                latest[item['name']]=row
+                s3a_summary(latest,history)
+                print('S3A_PILOT_SAVED',item['name'],row['status'],row['iterations'],row['runtime_s'],flush=True)
+    passed=s3a_summary(latest,history)
+    print('S3A_PILOT_DONE',base.json_text(dict(passed=passed,results=str(S3A_PILOT))),flush=True)
+    return 0 if passed else 1
+
+
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--stage",choices=("audit","teachers","labels","train","summary","all",
-        "train-depths","validate","validation-summary","depth-audit","depth-all","unified-pilot"),default="audit")
-    parser.add_argument('--unified-phase',choices=('combined','rescore','gat','hga','summary','profile','profile-cost','profile-optimized','profile-order','profile-dispatch','s3a-timing','all'),default='all')
-    parser.add_argument('--s2-ms',type=float,default=1.)
+        "train-depths","validate","validation-summary","depth-audit","depth-all","s3a-pilot"),default="audit")
     parser.add_argument("--workers",type=int,default=56)
     parser.add_argument("--train-threads",type=int,default=56)
     args=parser.parse_args()
-    if not 0<args.s2_ms<=100:parser.error('--s2-ms must be in (0,100]')
     base.cpu_limit(args.workers);base.cpu_limit(args.train_threads)
-    if args.stage=='unified-pilot':unified_pilot(args);return 0
+    if args.stage=='s3a-pilot':return s3a_pilot(args.workers)
     if args.stage in ("train-depths","validate","validation-summary","depth-audit","depth-all"):
         validation=validation_inputs()
         if args.stage in ("train-depths","depth-all"):

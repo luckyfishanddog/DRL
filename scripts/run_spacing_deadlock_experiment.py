@@ -744,7 +744,7 @@ def _reorder_record(base,method,result,runtime,branch=None):
 
 
 def reorder_run(limit=None):
-    from mrta_reference.tcp_scheduler import tcp_dispatch_reorder,tcp_reorder_conflict_search
+    from mrta_reference.tcp_scheduler import tcp_dispatch_reorder
     cases=reorder_cases();base=[record for (name,method),record in cases.items() if method=='S0']
     if len(base)!=50 or not all(record['reconstruction_match'] for record in base):
         raise ValueError('all 50 original candidates must match before evaluating new strategies')
@@ -757,21 +757,15 @@ def reorder_run(limit=None):
         name=record['layout_id'];routes=[np.asarray(route,dtype=np.int64) for route in record['routes']]
         directions=[np.asarray(bits,dtype=np.int64) for bits in record['directions']]
         problem=(routes,directions,np.asarray(record['points']),np.asarray(record['processing']),np.asarray(record['parameters']))
-        for method in ('S1','S2'):
+        for method in ('S1',):
             if (name,method) in cases:
                 saved=cases[name,method]
                 if (name,method) not in done:
                     append_row('results',saved['row'],directory=REORDER_DIR,fieldnames=REORDER_FIELDS)
                 continue
             tick=time.perf_counter()
-            if method=='S1':
-                native=tcp_dispatch_reorder(*problem,np.empty((0,6),np.int64))
-                result=_reorder_record(record,method,native,time.perf_counter()-tick)
-            else:
-                previous=cases[name,'S1'];initial=_reorder_result(previous)
-                native,branch=tcp_reorder_conflict_search(*problem,max_nodes=128,initial_result=initial)
-                result=_reorder_record(record,method,native,
-                    float(previous['row']['runtime_s'])+time.perf_counter()-tick,branch)
+            native=tcp_dispatch_reorder(*problem,np.empty((0,6),np.int64))
+            result=_reorder_record(record,method,native,time.perf_counter()-tick)
             append_reorder_case(result)
             append_row('results',result['row'],directory=REORDER_DIR,fieldnames=REORDER_FIELDS)
             cases[name,method]=result
@@ -876,8 +870,7 @@ ARBITRATION_FIELDS=(*REORDER_FIELDS,'s2_feasible','recovered_s2_failure','lost_s
 
 
 def arbitration_run(limit=None):
-    from mrta_reference.tcp_scheduler import (tcp_dispatch_reorder,
-        tcp_dispatch_candidate_arbitration,tcp_reorder_conflict_search)
+    from mrta_reference.tcp_scheduler import tcp_dispatch_candidate_arbitration
     original=reorder_cases()
     base=[case for (name,method),case in original.items() if method=='S0']
     if len(base)!=50 or any((case['layout_id'],method) not in original for case in base for method in ('S1','S2')):
@@ -888,27 +881,19 @@ def arbitration_run(limit=None):
     empty=[np.empty(0,np.int64) for _ in range(4)]
     warm=(empty,empty,np.empty((0,2,2)),np.empty(0),numeric_parameters(CONFIG))
     tcp_dispatch_candidate_arbitration(*warm)
-    tcp_dispatch_reorder(*warm,np.empty((0,6),np.int64))
     for case in base[:limit] if limit else base:
-        name=case['layout_id'];previous=original[name,'S1'];s2=original[name,'S2']
+        name=case['layout_id'];s2=original[name,'S2']
         routes=[np.asarray(row,dtype=np.int64) for row in case['routes']]
         directions=[np.asarray(row,dtype=np.int64) for row in case['directions']]
         problem=(routes,directions,np.asarray(case['points']),np.asarray(case['processing']),np.asarray(case['parameters']))
-        for method in ('S3a','S3b'):
+        for method in ('S3a',):
             if (name,method) in saved:
                 if (name,method) not in csv_done:
                     append_row('arbitration_results',saved[name,method]['row'],directory=REORDER_DIR,fieldnames=ARBITRATION_FIELDS)
                 continue
-            if method=='S3a':
-                tick=time.perf_counter()
-                native,events=tcp_dispatch_candidate_arbitration(*problem)
-                record=_reorder_record(case,method,native,time.perf_counter()-tick)
-            else:
-                initial=_reorder_result(previous)
-                tick=time.perf_counter()
-                native,branch=tcp_reorder_conflict_search(*problem,max_nodes=128,initial_result=initial,branch_selection='impact')
-                record=_reorder_record(case,method,native,float(previous['row']['runtime_s'])+time.perf_counter()-tick,branch)
-                events=np.empty((0,25))
+            tick=time.perf_counter()
+            native,events=tcp_dispatch_candidate_arbitration(*problem)
+            record=_reorder_record(case,method,native,time.perf_counter()-tick)
             deferred={(int(row[0]),int(row[1])) for row in native[5]}
             deferred.update((int(row[1]),int(row[2])) for row in events)
             completed={(r,int(row[7])) for r,ops in enumerate(native[1]) for row in ops if row[8]==3}
@@ -921,7 +906,7 @@ def arbitration_run(limit=None):
                 pruned_cycles=record['branch'].get('pruned_cycles',0) if record['branch'] else 0)
             record.update(arbitration_events=events.tolist(),ids=case['ids'],
                 fixed_input_source=f"cases.jsonl:{name}/S0",literature_section='4.2.2, pages 16-17',
-                candidate_arbitration=method=='S3a',branch_selection='impact' if method=='S3b' else None)
+                candidate_arbitration=True,branch_selection=None)
             append_reorder_case(record,'arbitration_cases.jsonl')
             append_row('arbitration_results',row,directory=REORDER_DIR,fieldnames=ARBITRATION_FIELDS)
             print('ARBITRATION_RESULT',json_text(row),flush=True)
