@@ -37,9 +37,9 @@ S3a-only已成为统一默认TCP调度器，初始化、M1–M6、子代评价�
 
 这些正式训练产物本阶段尚未创建；GNN默认权重路径与新模型路径一致。
 
-旧产物清理尚未执行。自动审批拒绝批量递归删除，理由是历史数据和模型删除不可逆，需要用户再次明确确认，不能仅依赖实验工具报告认定条件满足。以下10个目标均位于DRL内，合计92个文件、1,070,247,021字节（约1.07GB），等待确认：
+旧产物清理已完成。用户明确回复“删除”后，已删除以下10个目标，合计92个文件、1,070,247,021字节（约1.07GB）。删除前逐项核对绝对路径位于DRL内，删除后确认目标均不存在，并核对17项保留文件仍存在且大小未变；未新增文件：
 
-|拟删除目标（相对DRL）|文件数|字节|
+|已删除目标（相对DRL）|文件数|字节|
 |---|---:|---:|
 |results/tcp_event_v1/hga_k2_0p5m_teachers/|3|79538320|
 |data/gnn_rule_guided/hga_k2_0p5m/|75|925610685|
@@ -52,6 +52,6 @@ S3a-only已成为统一默认TCP调度器，初始化、M1–M6、子代评价�
 |models/tcp_event_v1/gnn_vns_br_hga_k2_0p5m_gat4.pt|1|326906|
 |models/tcp_event_v1/gnn_vns_br_trajectory_pilot.pt|1|127838|
 
-已检查依赖：gnn_local_pilot的选样、监督和模型使用旧HGA教师与旧GAT-2，应随上述产物清理。gnn_initialization的TRAIN来自已有WAG几何选样，VALIDATION只按几何任务数分层；其构建过程不使用HGA教师、标签或GNN模型，因此保留。原始TRAIN/VALIDATION/TEST JSONL、S0与S3a独立50组结果、无关模型与实验结果均保留。历史500组S0总体结果及本次六组对照已保存于本报告和results.csv。
+已检查依赖：gnn_local_pilot的选样、监督和模型使用旧HGA教师与旧GAT-2，已随上述产物清理。gnn_initialization的TRAIN来自已有WAG几何选样，VALIDATION只按几何任务数分层；其构建过程不使用HGA教师、标签或GNN模型，因此保留。原始TRAIN/VALIDATION/TEST JSONL、S0与S3a独立50组结果、无关模型与实验结果均保留。历史500组S0总体结果及本次六组对照已保存于本报告和results.csv。
 
-工程验证已满足后续3000组教师生成的启动条件；待用户确认完成旧产物清理后再进入正式生成阶段，本阶段未启动。
+工程验证与旧产物清理均已完成，可以进入后续3000组教师生成阶段，本阶段未启动。完成后的s3a-pilot入口直接复用保存的六组结果与本汇总，不再读取已删除的旧S0文件，不重复计算HGA。清理后4项针对性测试通过；实际CLI返回S3A_PILOT_REUSED、completed=6，未重新启动HGA。

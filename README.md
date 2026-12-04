@@ -1,5 +1,12 @@
 # 双滑轨四机器人焊缝分配与排序
 
+## 当前训练：S3a-only 3000例HGA-K2与GAT-2
+
+只使用已有0.5m TRAIN，在当前S3a-only下重新执行全部3000例K2搜索，生成75个新监督分片并训练GAT-2。本轮不删除或覆盖历史结果，也不将旧策略结果复用为当前完成记录。
+新输出为`results/tcp_event_v1/hga_k2_0p5m_s3a_teachers/`、`data/gnn_rule_guided/hga_k2_0p5m_s3a/`及`models/tcp_event_v1/gnn_vns_br_hga_k2_0p5m_s3a.pt`。
+现有HPC包使用`commands\run_hga_k2_gat2_s3a.cmd all`，最多56个实际分配的worker/训练线程；`commands\prepare_hga_k2_gat2_s3a_hpc.cmd`直接在现有HPC根目录的commands/project内准备必要文件，不创建嵌套迁移目录。当前正式进度以新教师目录唯一summary.md为准，不重跑已完成六例Pilot或500例验证。
+
+
 ## 文献式候选仲裁与关键阻塞选择（独立50组实测）
 
 直接读取已有50组固定输入与S0/S1/S2记录，没有重建WAG、重复旧策略实验或重训GNN。
@@ -37,7 +44,7 @@ Baseline直接复用历史GAT-2验证，原上限180秒且没有初始Cmax，不
 
 ## 当前阶段：统一调度器与HGA-K2 / GAT-2端到端Pilot
 
-共享TCP入口保持S2-first + S3a-fallback。S2保持first分支、最多128节点；死锁、节点或时间预算终止后，从原路线、方向和初始TCP运行S3a。100ms配置下的HGA长跑已因小时级成本停止，当前先标定严格预算，目标为单例完成200000有效子代且在30分钟以内。S3a-first仅作备选。初始TCP冲突和数值失败不进入普通死锁恢复。SD=3.5m、DD=3.0m、连续运动、WAIT、epsilon及端点规则不变。
+当前共享TCP入口为S3a-only（NATIVE_TCP_S3A_ONLY_V1），直接返回S3a候选仲裁结果，不运行S2-first、S2回退或S3b。SD=3.5m、DD=3.0m以及MOVE/SETUP/WELD/POST/WAIT连续安全检查保持当前实现。旧组合策略实验仅为历史记录，不作为当前教师、标签或模型来源。
 HGA初始化、种群、编译的M1–M6 VND和子代使用同一原生内核，保持200000有效子代及VND TCP候选预算2。GAT-2初始化、候选评价和VNS共用该内核，最终结果复用已算时间线。缓存保留完整调度参数，包括节点和时间预算。
 现有入口为`scripts/run_hga_k2_0p5m_train.py --stage unified-pilot`，使用`D:\pybullet_test\.venv\Scripts\python.exe -B -u -X utf8`从DRL目录运行。当前先运行`--unified-phase profile --workers 1`，2000有效子代短跑不计入完整T2；`profile-cost`用于分项计时，`profile-dispatch`用于固定输入的限时测量。预算确定后再运行combined、rescore、hga、gat。阶段结果保存在`results/tcp_event_v1/unified_scheduler_pilot/{results.csv,summary.md}`。
 组合调度50例实测44例可行，保留原19例；50份旧教师中45份完整路线可直接重调度，其余5份无保存路线；GAT-2诊断50例全部可行。HGA完整T2重算进度和最终3000例教师决策以本轮summary为准。本阶段不训练网络、不重新生成排样、不运行WAG或其他GAT深度，也不启动3000例全量教师搜索。

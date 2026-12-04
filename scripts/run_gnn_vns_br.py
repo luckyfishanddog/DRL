@@ -381,8 +381,9 @@ def build_k2_supervision(name, taskset, teacher, *, seed=20261126,
     """Only the saved HGA-K2 state and bounded M1--M6 perturbations are sources."""
     expected=json.loads(teacher['parameters'])
     if (teacher.get('init_mode')!='original' or expected.get('vnd_tcp_candidate_cap')!=2
-        or teacher.get('teacher')!='HGA-K2' or int(teacher.get('seed',0))!=20261129):
-        raise ValueError('this supervision accepts only original-initialized HGA-K2 teachers')
+        or teacher.get('teacher')!='HGA-K2' or int(teacher.get('seed',0))!=20261129
+        or teacher.get('evaluation_policy')!=EXPERIMENT_SCOPE.reference_scheduler_policy_id):
+        raise ValueError('this supervision accepts only original-initialized HGA-K2 teachers under the current dispatch policy')
     stats=dict(layout_id=name,teacher_route_available=0,states=0,pairs=0,FEASIBLE=0,
         DEADLOCK=0,INFEASIBLE=0,NUMERIC_FAILURE=0,structural_actions_masked=0,
         native_evaluations=0,teacher_restore_evaluations=0,candidate_native_evaluations=0)

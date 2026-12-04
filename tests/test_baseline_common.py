@@ -40,6 +40,200 @@ def _k2_tiny_teacher(pipeline):
     return item,solution,directions
 
 
+def _s3a_complete_failure(pipeline,item):
+    row=pipeline.teacher_row(item)
+    row.update(status="DEADLOCK",iterations=200000,termination_reason="ITERATION_LIMIT",final_feasible=0,
+        runtime_s=10.,terminal_failure_reason="dispatch_deadlock",tcp_gi_candidate_evaluations=0,
+        route_available=0,route_missing_reason="no_complete_route_returned")
+    return row
+
+
+def test_s3a_training_paths_and_all_stage_never_read_or_run_old_experiments(monkeypatch,k2_training_modules):
+    import sys
+    pipeline,_,_=k2_training_modules
+    assert pipeline.SCOPE.reference_scheduler_policy_id=="NATIVE_TCP_S3A_ONLY_V1"
+    assert pipeline.RESULTS.name=="hga_k2_0p5m_s3a_teachers" and pipeline.LABELS.name=="hga_k2_0p5m_s3a"
+    assert pipeline.MODEL.name=="gnn_vns_br_hga_k2_0p5m_s3a.pt"
+    calls=[];items=[dict(name="a")]
+    monkeypatch.setattr(sys,"argv",["run_hga_k2_0p5m_train.py","--stage","all","--workers","56","--train-threads","56"])
+    monkeypatch.setattr(pipeline,"load_inputs",lambda:items)
+    monkeypatch.setattr(pipeline,"read_teachers",lambda cohort:{})
+    monkeypatch.setattr(pipeline,"audit_environment",lambda workers:calls.append(("audit",workers)))
+    def forbidden(*args,**kwargs):pytest.fail("out-of-scope experiment or legacy read")
+    for name in ("old_route_audit","s3a_pilot","validation_inputs","train_depths_stage"):
+        monkeypatch.setattr(pipeline,name,forbidden)
+    monkeypatch.setattr(pipeline,"teachers_stage",lambda cohort,workers:calls.append(("teachers",workers)) or True)
+    monkeypatch.setattr(pipeline,"labels_stage",lambda cohort,workers:calls.append(("labels",workers)) or True)
+    monkeypatch.setattr(pipeline,"train_stage",lambda cohort,threads:calls.append(("train",threads)) or {})
+    monkeypatch.setattr(pipeline,"write_summary",lambda *args,**kwargs:None)
+    assert pipeline.main()==0
+    assert calls==[("audit",56),("teachers",56),("labels",56),("train",56)]
+
+
+def test_s3a_training_teacher_resume_rejects_old_policy_errors_and_incomplete(monkeypatch,tmp_path,k2_training_modules):
+    from concurrent.futures import Future
+    pipeline,_,_=k2_training_modules
+    items=[dict(name=name,geometry_seed=index,atoms=4) for index,name in enumerate(("complete","error","incomplete"))]
+    monkeypatch.setattr(pipeline,"RESULTS",tmp_path)
+    monkeypatch.setattr(pipeline,"write_summary",lambda *args,**kwargs:None)
+    monkeypatch.setattr(pipeline.base,"resource_info",lambda workers:dict(cpu_workers=1,memory_budget_mb=2048.))
+    for item in items:
+        row=_s3a_complete_failure(pipeline,item)
+        if item["name"]!="complete":row.update(status=item["name"].upper(),error="interrupted or failed")
+        pipeline.experiment.append_row("teachers",row,directory=tmp_path,fieldnames=pipeline.TEACHER_FIELDS,allow_shards=True)
+    row=_s3a_complete_failure(pipeline,items[0])
+    assert pipeline.valid_teacher(row,items[0])
+    assert not pipeline.valid_teacher({**row,"evaluation_policy":"NATIVE_TCP_EVENT_DISPATCH_V1"},items[0])
+    called=[]
+    class Pool:
+        def __init__(self,**kwargs):pass
+        def submit(self,fn,item,environment):
+            called.append(item["name"]);future=Future();future.set_result(_s3a_complete_failure(pipeline,item));return future
+        def shutdown(self,**kwargs):pass
+    monkeypatch.setattr(pipeline,"ProcessPoolExecutor",Pool)
+    assert pipeline.teachers_stage(items,56) and called==["error","incomplete"]
+    assert len(pipeline.read_teachers(items))==3
+    assert pipeline.teachers_stage(items,56) and called==["error","incomplete"]
+
+
+def test_s3a_training_old_teacher_is_rejected_before_native_restoration(monkeypatch,k2_training_modules):
+    pipeline,training,_=k2_training_modules;item,_,_=_k2_tiny_teacher(pipeline)
+    row=_s3a_complete_failure(pipeline,item)
+    monkeypatch.setattr(training,"FixedWorkspace",lambda *args,**kwargs:pytest.fail("old teacher was scheduled"))
+    with pytest.raises(ValueError,match="only original-initialized"):
+        training.build_k2_supervision("tiny",item["taskset"],{**row,"evaluation_policy":"OLD_POLICY"})
+    examples,stats=training.build_k2_supervision("tiny",item["taskset"],row)
+    assert examples==[] and stats["route_missing"] and stats["FEASIBLE"]==stats["DEADLOCK"]==0
+
+
+def test_s3a_training_labels_cross_40_boundaries_use_56_and_resume(monkeypatch,tmp_path,k2_training_modules):
+    from concurrent.futures import Future
+    from dataclasses import asdict
+    import torch
+    pipeline,training,search=k2_training_modules
+    items=[dict(name=f"item_{i:03d}",geometry_seed=i,atoms=4,taskset=None) for i in range(120)]
+    monkeypatch.setattr(pipeline,"LABELS",tmp_path)
+    monkeypatch.setattr(pipeline,"read_teachers",lambda cohort:{item["name"]:dict(final_feasible=0) for item in cohort})
+    monkeypatch.setattr(training,"fit_training_normalization",lambda **kwargs:search.FeatureConfig())
+    monkeypatch.setattr(pipeline.base,"resource_info",lambda workers:dict(cpu_workers=56,memory_budget_mb=100000.))
+    monkeypatch.setattr(pipeline.base,"worker_count",lambda *args,**kwargs:56)
+    submitted=[];interrupted=[False]
+    class InterruptOnce(Future):
+        def result(self,*args,**kwargs):
+            if not interrupted[0]:interrupted[0]=True;raise KeyboardInterrupt
+            return super().result(*args,**kwargs)
+    class Pool:
+        def __init__(self,**kwargs):assert kwargs["max_workers"]==56
+        def submit(self,fn,job):
+            item=job[0];submitted.append(item["name"]);future=InterruptOnce()
+            future.set_result(dict(layout_id=item["name"],geometry_seed=item["geometry_seed"],atomic_task_count=4,
+                examples=[],stats=dict(route_missing=True),worker_peak_rss_mb=500.))
+            return future
+        def shutdown(self,**kwargs):pass
+    monkeypatch.setattr(pipeline,"ProcessPoolExecutor",Pool)
+    assert not pipeline.labels_stage(items,56)
+    assert len(submitted)==80 and len(list(tmp_path.glob("labels_*.pt")))==2
+    first=torch.load(tmp_path/"labels_001.pt",weights_only=True)
+    assert first["worker_count"]==56 and pipeline.matches_dispatch_metadata(first)
+    assert pipeline.labels_stage(items,56) and pipeline.labels_stage(items,56)
+    assert len(submitted)==len(set(submitted))==120
+    for path,batch in pipeline.label_batches(items):assert pipeline.read_label_batch(path,batch,asdict(search.FeatureConfig()))
+    old=torch.load(tmp_path/"labels_001.pt",weights_only=True);old.pop("evaluation_policy");torch.save(old,tmp_path/"labels_001.pt")
+    with pytest.raises(ValueError,match="different cohort"):
+        pipeline.labels_stage(items,56)
+
+
+def test_s3a_training_checkpoint_is_policy_tagged_gat2_and_old_copy_is_not_reused(monkeypatch,tmp_path,k2_training_modules):
+    from dataclasses import asdict
+    import torch
+    pipeline,training,search=k2_training_modules
+    graph=_k2_small_graph(search);names=[f"item_{i:04d}" for i in range(3000)]
+    examples=[(name,graph,torch.tensor([[0,2]]),torch.tensor([1.,0.,1.])) for name in names[:2]]
+    records=[dict(layout_id=name,examples=[1],stats={}) for name in names[:2]]
+    monkeypatch.setattr(pipeline,"MODEL",tmp_path/"models/new_s3a.pt")
+    monkeypatch.setattr(pipeline,"RESULTS",tmp_path/"results")
+    monkeypatch.setattr(training,"ROOT",tmp_path)
+    monkeypatch.setattr(pipeline,"label_data",lambda cohort:(examples,records,asdict(graph.normalization)))
+    model=pipeline.train_stage([dict(name=name) for name in names],1)
+    assert pipeline.matches_dispatch_metadata(model) and model["gat_layers"]==2 and model["with_feasibility"]
+    assert model["training"]["epochs"]==24 and model["training"]["seed"]==20261126
+    learning=model["learning"]["full_gnn"]
+    assert len(learning["train_layouts"])==2400 and len(learning["held_train_layouts"])==600
+    assert not set(learning["train_layouts"])&set(learning["held_train_layouts"])
+    original=pipeline.MODEL.read_bytes()
+    monkeypatch.setattr(pipeline,"label_data",lambda *args:pytest.fail("completed S3a model retrained"))
+    assert pipeline.train_stage([],1)["evaluation_policy"]=="NATIVE_TCP_S3A_ONLY_V1"
+    assert pipeline.MODEL.read_bytes()==original
+    model.pop("evaluation_policy");torch.save(model,pipeline.MODEL)
+    with pytest.raises(ValueError,match="another experiment"):
+        pipeline.train_stage([],1)
+
+
+def test_s3a_training_minimal_package_is_reusable_and_imports_without_legacy_data(tmp_path,k2_training_modules):
+    import os,subprocess,sys
+    pipeline,_,_=k2_training_modules
+    target=tmp_path/"transfer";pipeline.prepare_hpc_package(target)
+    files={p.relative_to(target) for p in target.rglob("*") if p.is_file()}
+    assert all(p.stat().st_size<100000000 for p in target.rglob("*") if p.is_file())
+    assert not any(p.suffix in (".pt",".csv",".zip") or '.git' in p.parts or '.venv' in p.parts for p in files)
+    from pathlib import Path
+    assert {p for p in files if p.suffix==".jsonl"}=={Path("project/data/weld_layout/scale1000_0p5m/train.jsonl")}
+    before={p:(target/p).stat().st_mtime_ns for p in files}
+    pipeline.prepare_hpc_package(target)
+    assert before=={p:(target/p).stat().st_mtime_ns for p in files}
+    environment=dict(os.environ);environment.pop("PYTHONPATH",None);environment["PYTHONDONTWRITEBYTECODE"]="1"
+    code="import sys;sys.path.insert(0,'scripts');import run_hga_k2_0p5m_train as p;p.audit_environment(56);x=p.load_inputs();assert len(x)==3000 and not p.read_teachers(x);assert p.SCOPE.reference_scheduler_policy_id=='NATIVE_TCP_S3A_ONLY_V1';print('PURE_S3A_PACKAGE_IMPORT_OK')"
+    result=subprocess.run([sys.executable,"-B","-X","utf8","-c",code],cwd=target/"project",env=environment,
+        capture_output=True,text=True,encoding="utf-8",timeout=90)
+    assert result.returncode==0,result.stdout+result.stderr
+    assert "PURE_S3A_PACKAGE_IMPORT_OK" in result.stdout
+
+
+def test_s3a_training_hpc_prepare_merges_existing_root_in_place(monkeypatch,tmp_path,k2_training_modules):
+    from pathlib import Path
+    pipeline,_,_=k2_training_modules
+    source=tmp_path/"source_project";source.mkdir()
+    (tmp_path/"commands").mkdir()
+    for name in ("prepare_hga_k2_gat2_s3a_hpc.cmd","run_hga_k2_gat2_s3a.cmd"):
+        (tmp_path/"commands"/name).write_text("@echo off\n",encoding="utf-8")
+    readme=tmp_path/"README_HPC_CMD.md";readme.write_text("# Full instructions\n\n## Earlier records\nPreserve this too.\n",encoding="utf-8")
+    script=Path("scripts/entry.py");train=Path("data/train.jsonl")
+    for rel,content in ((script,"source code"),(train,"original TRAIN")):
+        (source/rel).parent.mkdir(parents=True,exist_ok=True);(source/rel).write_text(content,encoding="utf-8")
+    keep=tmp_path/"project/results/old.csv";keep.parent.mkdir(parents=True);keep.write_bytes(b"historical result")
+    environment=tmp_path/".venv/keep.txt";environment.parent.mkdir();environment.write_bytes(b"existing environment")
+    monkeypatch.setattr(pipeline,"ROOT",source)
+    monkeypatch.setattr(pipeline,"TRAIN",source/train)
+    monkeypatch.setattr(pipeline,"hpc_source_files",lambda:[script,train])
+    before_dirs={p.name for p in tmp_path.iterdir() if p.is_dir()};before_readme=readme.read_bytes()
+    pipeline.prepare_hpc_package(tmp_path)
+    assert (tmp_path/"project"/script).read_text()=="source code"
+    assert (tmp_path/"project"/train).read_text()=="original TRAIN"
+    assert keep.read_bytes()==b"historical result" and environment.read_bytes()==b"existing environment"
+    assert readme.read_bytes()==before_readme and before_dirs=={p.name for p in tmp_path.iterdir() if p.is_dir()}
+    monkeypatch.setattr(pipeline,"ROOT",tmp_path/"project")
+    monkeypatch.setattr(pipeline,"TRAIN",tmp_path/"project"/train)
+    pipeline.prepare_hpc_package(tmp_path)
+    assert keep.read_bytes()==b"historical result" and readme.read_bytes()==before_readme
+
+
+def test_s3a_training_summary_uses_only_current_results_and_feasible_cmax(monkeypatch,tmp_path,k2_training_modules):
+    pipeline,_,_=k2_training_modules
+    monkeypatch.setattr(pipeline,"ROOT",tmp_path)
+    monkeypatch.setattr(pipeline,"RESULTS",tmp_path/"results")
+    monkeypatch.setattr(pipeline,"SUMMARY",tmp_path/"results/summary.md")
+    monkeypatch.setattr(pipeline,"LABELS",tmp_path/"labels")
+    monkeypatch.setattr(pipeline,"MODEL",tmp_path/"model.pt")
+    monkeypatch.setattr(pipeline,"old_route_audit",lambda *args:pytest.fail("legacy cohort read"))
+    items=[dict(name=name,geometry_seed=i,atoms=4) for i,name in enumerate(("f","d"))]
+    rows={item["name"]:_s3a_complete_failure(pipeline,item) for item in items}
+    rows["f"].update(status="FEASIBLE",final_feasible=1,native_cmax_s=20.,runtime_s=2.)
+    pipeline.write_summary(items,rows)
+    text=pipeline.SUMMARY.read_text(encoding="utf-8")
+    assert "可行率 50.00%" in text and "均值 20.000s" in text
+    assert "NATIVE_TCP_S3A_ONLY_V1" in text and "尚无" not in text.split("可行原生Cmax：")[1].split("；")[0]
+
+
 @pytest.mark.parametrize("depth",(1,2,3,4))
 def test_k2_depth_joint_training_preserves_split_and_only_changes_encoder(k2_training_modules,depth):
     import torch
@@ -283,6 +477,35 @@ def test_s3a_pilot_keeps_full_budget_and_classifies_timeout_separately(
     assert row['termination_reason']==termination and row['error']==''
 
 
+@pytest.mark.parametrize('complete',(True,False))
+def test_s3a_pilot_after_old_data_cleanup_reuses_only_complete_matching_results(
+        monkeypatch,k2_training_modules,complete):
+    pipeline,_,_=k2_training_modules
+    class SavedPath:
+        def __init__(self,present):self.present=present
+        def __truediv__(self,name):return self
+        def exists(self):return self.present
+        def __str__(self):return 'saved-pilot'
+    rows=[dict(layout_id=name,status='FEASIBLE',runtime_s='10',iterations='200000',
+        termination_reason='ITERATION_LIMIT',s0_status='DEADLOCK' if i<3 else 'FEASIBLE',
+        evaluation_policy=pipeline.SCOPE.reference_scheduler_policy_id,seed=str(pipeline.SEED),error='',
+        parameters=pipeline.base.json_text(pipeline.asdict(pipeline.SETTINGS)),
+        scientific_parameters=pipeline.base.json_text(pipeline.CONFIG.scientific_mapping()))
+        for i,(name,_) in enumerate(pipeline.S3A_CASES)]
+    if not complete:rows[0].update(status='TIME_LIMIT',iterations='123456',termination_reason='TIME_LIMIT')
+    def forbidden(*args,**kwargs):raise AssertionError('completed pilot must not reload or rerun old experiments')
+    monkeypatch.setattr(pipeline,'LEGACY_VALIDATION_RESULTS',SavedPath(False))
+    monkeypatch.setattr(pipeline,'S3A_PILOT',SavedPath(True))
+    monkeypatch.setattr(pipeline,'read_csv',lambda path:rows)
+    monkeypatch.setattr(pipeline,'s3a_history',forbidden)
+    monkeypatch.setattr(pipeline,'load_inputs',forbidden)
+    monkeypatch.setattr(pipeline.base,'run_adapted_hga',forbidden)
+    if complete:assert pipeline.s3a_pilot(3)==0
+    else:
+        with pytest.raises(ValueError,match='complete matching saved pilot'):
+            pipeline.s3a_pilot(3)
+
+
 def test_k2_training_teacher_serializes_original_k2_without_extra_schedule(monkeypatch,k2_training_modules):
     from types import SimpleNamespace
     pipeline,_,_=k2_training_modules
@@ -400,7 +623,7 @@ def test_k2_training_pt_data_roundtrip_and_resume_metadata(tmp_path,k2_training_
     stored=pipeline.stored_record(record)
     data=dict(teacher="HGA-K2",layout_ids=["tiny"],records=[stored],normalization=asdict(graph.normalization),
         teacher_parameters=asdict(pipeline.SETTINGS),candidate_settings=asdict(search.BRConfig()),
-        training_seed=pipeline.TRAINING_SEED)
+        training_seed=pipeline.TRAINING_SEED,**pipeline.dispatch_metadata())
     path=tmp_path/"labels_001.pt";torch.save(data,path)
     loaded=pipeline.read_label_batch(path,[item],asdict(graph.normalization))
     assert loaded["records"][0]["examples"][0]["outcomes"]["native_cmax_s"][1] is None
@@ -434,7 +657,7 @@ def test_k2_training_actual_native_labels_reuse_workspace_cache(monkeypatch,k2_t
     assert teacher_state.feasible
     row=dict(teacher="HGA-K2",init_mode="original",seed=20261129,
         parameters=json.dumps(asdict(pipeline.SETTINGS)),solution=json.dumps(payload),
-        final_feasible=1,native_cmax_s=teacher_state.value)
+        final_feasible=1,native_cmax_s=teacher_state.value,evaluation_policy=pipeline.SCOPE.reference_scheduler_policy_id)
     monkeypatch.setattr(training,"FixedWorkspace",lambda *args,**kwargs:workspace)
     monkeypatch.setattr(workspace,"initialize",lambda *args,**kwargs:pytest.fail("greedy was used as a teacher source"))
     examples,stats=training.build_k2_supervision("tiny",item["taskset"],row,states_per_teacher=2)
@@ -514,7 +737,8 @@ def test_k2_training_structural_invalid_is_masked_before_tcp_negative_label(monk
     monkeypatch.setattr(training,"candidate_actions",lambda *args:[bad,good])
     monkeypatch.setattr(training,"local_graph",lambda *args:graph)
     teacher=dict(teacher="HGA-K2",init_mode="original",seed=20261129,
-        parameters=json.dumps(asdict(pipeline.SETTINGS)),solution="{}",final_feasible=1,native_cmax_s=10.)
+        parameters=json.dumps(asdict(pipeline.SETTINGS)),solution="{}",final_feasible=1,native_cmax_s=10.,
+        evaluation_policy=pipeline.SCOPE.reference_scheduler_policy_id)
     examples,stats=training.build_k2_supervision("tiny",item["taskset"],teacher,states_per_teacher=1)
     assert calls==[["good"]] and stats["structural_actions_masked"]==1
     assert stats["INFEASIBLE"]==1 and examples[0][3].tolist()==[0.]

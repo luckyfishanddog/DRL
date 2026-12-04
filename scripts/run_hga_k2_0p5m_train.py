@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import argparse
-from collections import Counter
+from collections import Counter, deque
 from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
 from concurrent.futures.process import BrokenProcessPool
 from contextlib import redirect_stdout, nullcontext
@@ -102,6 +102,66 @@ def read_csv(path):
 
 def teacher_paths():
     return experiment.result_paths("teachers",RESULTS)
+
+
+def dispatch_metadata():
+    return dict(evaluation_policy=SCOPE.reference_scheduler_policy_id,scope_id=SCOPE.scope_id,
+        scientific_configuration=CONFIG.configuration_id,scientific_parameters=CONFIG.scientific_mapping())
+
+
+def matches_dispatch_metadata(data):
+    return all(data.get(key)==value for key,value in dispatch_metadata().items())
+
+
+def audit_environment(workers):
+    import struct
+    import torch
+    import numpy as np
+    import numba
+    from mrta_reference.tcp_scheduler import numeric_parameters
+    if sys.version_info<(3,11) or struct.calcsize("P")!=8:raise RuntimeError("Python 3.11+ x64 is required")
+    for name,version,minimum in (("NumPy",np.__version__,(1,24)),("Numba",numba.__version__,(0,68)),
+                                 ("PyTorch",torch.__version__,(2,0))):
+        if tuple(int(part) for part in version.split(".")[:2])<minimum:raise RuntimeError(f"{name} {version} is below the existing project requirement")
+    if SCOPE.reference_scheduler_policy_id!="NATIVE_TCP_S3A_ONLY_V1" or numeric_parameters(CONFIG)[-1]!=4.:
+        raise RuntimeError("this entry requires the existing S3a-only native dispatcher")
+    torch.set_num_threads(1)
+    environment=base.resource_info(workers);environment["torch"]=torch.__version__
+    print("S3A_ENVIRONMENT",base.json_text(environment),flush=True)
+    return environment
+
+
+def hpc_source_files():
+    files=[Path("scripts")/name for name in ("run_hga_k2_0p5m_train.py","run_hga_tcp_candidate_cap_2_validation_100.py",
+        "run_fixed_taskset_experiment.py","run_gnn_vns_br.py")]
+    files += [path.relative_to(ROOT) for path in sorted((ROOT/"src/mrta_reference").glob("*.py"))]
+    files += [Path("src/mrta_baselines")/name for name in ("__init__.py","common.py","hga.py","wag_vns.py")]
+    files += [Path("src/mrta_search")/name for name in ("__init__.py","direction.py","gnn_vns_br.py")]
+    return files+[Path("pyproject.toml"),Path("README.md"),TRAIN.relative_to(ROOT)]
+
+
+def prepare_hpc_package(destination):
+    destination=destination.resolve()
+    package=ROOT.parent
+    if not (package/"commands/run_hga_k2_gat2_s3a.cmd").exists():package=ROOT.parent/"DRL_HPC_TRAIN_PACKAGE"
+    if destination==ROOT or (destination in ROOT.parents and destination!=package.resolve()):
+        raise ValueError("HPC preparation must not replace the source project")
+    inputs={Path("project")/rel:ROOT/rel for rel in hpc_source_files()}
+    for name in ("prepare_hga_k2_gat2_s3a_hpc.cmd","run_hga_k2_gat2_s3a.cmd"):
+        inputs[Path("commands")/name]=package/"commands"/name
+    inputs[Path("README_HPC_CMD.md")]=package/"README_HPC_CMD.md"
+    copied=0
+    for rel,source in inputs.items():
+        if not source.is_file():raise FileNotFoundError(source)
+        if source.stat().st_size>=LIMIT:raise ValueError(f"package file exceeds 100MB: {rel}")
+        target=destination/rel
+        if source.resolve()==target.resolve():continue
+        content=source.read_bytes()
+        if target.exists() and target.read_bytes()==content:continue
+        target.parent.mkdir(parents=True,exist_ok=True);target.write_bytes(content);copied+=1
+    print("S3A_HPC_PACKAGE_READY",str(destination),"files",len(inputs),"copied_or_updated",copied,
+        "TRAIN_bytes",TRAIN.stat().st_size,"existing_environment_and_other_files_preserved",flush=True)
+    return destination
 
 
 def valid_teacher(row,item):
@@ -296,6 +356,7 @@ def read_label_batch(path,batch,normalization):
         return None
     if (data.get("teacher")!="HGA-K2" or data["layout_ids"]!=[item["name"] for item in batch]
         or data["teacher_parameters"]!=asdict(SETTINGS) or data["training_seed"]!=TRAINING_SEED
+        or not matches_dispatch_metadata(data)
         or data["normalization"]!=normalization or data["candidate_settings"]!=asdict(learning_modules()[1].BRConfig())):
         raise ValueError("saved label shard has a different cohort or training recipe")
     if ([record["layout_id"] for record in data["records"]]!=data["layout_ids"]
@@ -317,45 +378,48 @@ def labels_stage(items,workers):
     environment=base.resource_info(workers)
     peak=None;chosen=base.worker_count(environment);limit=chosen;stopping=False
     seeds={item["name"]:TRAINING_SEED+index for index,item in enumerate(items)}
-    pool=ProcessPoolExecutor(max_workers=chosen,initializer=label_worker_init)
     LABELS.mkdir(parents=True,exist_ok=True)
+    batches={path:batch for path,batch in label_batches(items)
+             if read_label_batch(path,batch,normalization) is None}
+    if not batches:
+        print("K2_LABEL_BATCHES_REUSED",len(label_batches(items)),flush=True);return True
+    pending=deque((path,item) for path,batch in batches.items() for item in batch)
+    records={};active={};started_batches=set();peak_active=0
+    pool=ProcessPoolExecutor(max_workers=chosen,initializer=label_worker_init)
     try:
-        for path,batch in label_batches(items):
-            if read_label_batch(path,batch,normalization) is not None:
-                print("K2_LABEL_BATCH_REUSED",path.name,flush=True);continue
-            pending=iter(batch);active={};records={};exhausted=False;batch_peak_active=0
-            while not exhausted or active:
-                try:
-                    while not exhausted and len(active)<chosen:
-                        item=next(pending,None)
-                        if item is None:exhausted=True;break
-                        job=(item,complete[item["name"]],normalization,seeds[item["name"]])
-                        active[pool.submit(label_job,job)]=item
-                    batch_peak_active=max(batch_peak_active,len(active))
-                    if not active:break
-                    ready,_=wait(active,timeout=30.,return_when=FIRST_COMPLETED)
-                    if not ready:print("K2_LABEL_BATCH_WAIT",path.name,len(records),"/",len(batch),flush=True)
-                    for future in ready:
-                        item=active[future];record=future.result()
-                        if record["layout_id"]!=item["name"]:raise RuntimeError("label worker returned another layout")
-                        records[item["name"]]=stored_record(record);active.pop(future)
-                        if record.get("worker_peak_rss_mb"):
-                            peak=max(peak or 0.,record["worker_peak_rss_mb"])
-                            chosen=min(limit,base.worker_count(environment,peak))
-                except KeyboardInterrupt:
-                    stopping=True
-                    print("K2_LABEL_STOP: finishing and saving the current fixed batch",flush=True)
-            if len(records)!=len(batch):raise RuntimeError("label batch is incomplete")
-            import torch
-            payload=dict(teacher="HGA-K2",layout_ids=[item["name"] for item in batch],
-                records=[records[item["name"]] for item in batch],normalization=normalization,
-                teacher_parameters=asdict(SETTINGS),candidate_settings=asdict(search.BRConfig()),
-                training_seed=TRAINING_SEED,worker_count=batch_peak_active)
-            data=io.BytesIO();torch.save(payload,data)
-            if data.tell()>=LIMIT:raise ValueError("label batch exceeds 100MB; no oversized file written")
-            path.write_bytes(data.getvalue())
-            print("K2_LABEL_BATCH_SAVED",path.name,len(batch),path.stat().st_size,flush=True)
-            if stopping:break
+        while pending or active:
+            try:
+                while pending and len(active)<chosen:
+                    path,item=pending[0]
+                    if stopping and path not in started_batches:break
+                    pending.popleft();started_batches.add(path)
+                    job=(item,complete[item["name"]],normalization,seeds[item["name"]])
+                    active[pool.submit(label_job,job)]=(path,item)
+                peak_active=max(peak_active,len(active))
+                if not active:break
+                ready,_=wait(active,timeout=30.,return_when=FIRST_COMPLETED)
+                if not ready:print("K2_LABEL_WAIT",len(active),"active; pending",len(pending),flush=True)
+                for future in ready:
+                    path,item=active[future];record=future.result()
+                    if record["layout_id"]!=item["name"]:raise RuntimeError("label worker returned another layout")
+                    records.setdefault(path,{})[item["name"]]=stored_record(record);active.pop(future)
+                    if record.get("worker_peak_rss_mb"):
+                        peak=max(peak or 0.,record["worker_peak_rss_mb"])
+                        chosen=min(limit,base.worker_count(environment,peak))
+                    batch=batches[path]
+                    if len(records[path])==len(batch):
+                        import torch
+                        payload=dict(teacher="HGA-K2",layout_ids=[i["name"] for i in batch],
+                            records=[records[path][i["name"]] for i in batch],normalization=normalization,
+                            teacher_parameters=asdict(SETTINGS),candidate_settings=asdict(search.BRConfig()),
+                            training_seed=TRAINING_SEED,worker_count=peak_active,**dispatch_metadata())
+                        data=io.BytesIO();torch.save(payload,data)
+                        if data.tell()>=LIMIT:raise ValueError("label batch exceeds 100MB; no oversized file written")
+                        path.write_bytes(data.getvalue());records.pop(path)
+                        print("K2_LABEL_BATCH_SAVED",path.name,len(batch),path.stat().st_size,flush=True)
+            except KeyboardInterrupt:
+                stopping=True
+                print("K2_LABEL_STOP: finishing and saving only the already-started batches",flush=True)
     finally:
         pool.shutdown(wait=True,cancel_futures=True)
     return not stopping
@@ -385,7 +449,9 @@ def train_stage(items,threads):
         if (checkpoint.get("teacher")!="HGA-K2" or checkpoint.get("teacher_parameters")!=asdict(SETTINGS)
             or checkpoint.get("dataset")!="scale1000_0p5m"
             or checkpoint.get("training",{}).get("epochs")!=24
-            or checkpoint.get("training",{}).get("seed")!=TRAINING_SEED):
+            or checkpoint.get("training",{}).get("seed")!=TRAINING_SEED
+            or checkpoint.get("gat_layers")!=2 or checkpoint.get("with_feasibility") is not True
+            or not matches_dispatch_metadata(checkpoint)):
             raise ValueError("existing model belongs to another experiment and is preserved")
         print("K2_MODEL_REUSED",str(MODEL),flush=True);return checkpoint
     examples,records,normalization=label_data(items)
@@ -397,7 +463,7 @@ def train_stage(items,threads):
     with training._torch_threads(thread_count):
         model,learning=search.train_feasibility_ranker(examples,
             layout_ids=[item["name"] for item in items],seed=TRAINING_SEED,epochs=24,
-            learning_rate=3.e-4,epoch_callback=epoch_saved)
+            learning_rate=3.e-4,epoch_callback=epoch_saved,gat_layers=2)
     data_stats=Counter()
     missing=[]
     for record in records:
@@ -408,13 +474,13 @@ def train_stage(items,threads):
     training_record=dict(epochs=24,seed=TRAINING_SEED,training_s=training_seconds,
         total_offline_s=training_seconds,offline_timing_scope="GNN training stage; persisted labels reused",
         training_threads=thread_count,data=dict(data_stats),layouts_without_labels=missing,
-        validation_used_for_labels=False,test_used_for_labels=False)
+        validation_used_for_labels=False,test_used_for_labels=False,runtime_environment=allocation)
     checkpoint=dict(teacher="HGA-K2",teacher_parameters=asdict(SETTINGS),dataset="scale1000_0p5m",
         training=training_record,gat_layers=2,with_feasibility=True,
         settings=asdict(search.BRConfig()),node_features=search.NODE_FEATURES,robot_features=search.ROBOT_FEATURES,
         edge_features=search.EDGE_FEATURES,edge_relations=search.EDGE_RELATIONS,
         action_features=search.ACTION_FEATURES,normalization=normalization,
-        models={"full_gnn":model.state_dict()},learning={"full_gnn":learning})
+        models={"full_gnn":model.state_dict()},learning={"full_gnn":learning},**dispatch_metadata())
     training._save_training_checkpoint(MODEL,checkpoint,model.state_dict(),examples[0][:3])
     restored,_=training.load_model("scale1000",path=MODEL)
     with torch.no_grad():
@@ -426,66 +492,73 @@ def train_stage(items,threads):
 
 def write_summary(items,teachers=None,checkpoint=None):
     teachers=read_teachers(items) if teachers is None else teachers
-    audit=old_route_audit(items)
     counts=Counter(row["status"] for row in teachers.values())
     routes=sum(int(row["route_available"]) for row in teachers.values())
+    feasible=[row for row in teachers.values() if row["status"]=="FEASIBLE"]
+    times=[float(row["runtime_s"]) for row in teachers.values()]
+    values=[float(row["native_cmax_s"]) for row in feasible]
     environments=[json.loads(row["runtime_environment"]) for row in teachers.values() if row.get("runtime_environment")]
     used_workers=sorted({env.get("workers_at_submission",env.get("cpu_workers")) for env in environments
                          if env.get("workers_at_submission",env.get("cpu_workers")) is not None})
-    label_stats=Counter();labelled_layouts=0;layouts_without_labels=[];label_workers=set()
+    label_stats=Counter();labelled_layouts=0;layouts_without_labels=[];label_workers=set();shards=0
     if LABELS.exists():
-        import torch
-        for path in sorted(LABELS.glob("labels_*.pt")):
-            try:data=torch.load(path,map_location="cpu",weights_only=True)
-            except Exception:continue
-            label_workers.add(int(data.get("worker_count",0)))
+        training,search=learning_modules()
+        normalization=asdict(training.fit_training_normalization(tasksets=[(i["name"],i["taskset"]) for i in items]))
+        for path,batch in label_batches(items):
+            data=read_label_batch(path,batch,normalization)
+            if data is None:continue
+            shards+=1;label_workers.add(int(data.get("worker_count",0)))
             for record in data["records"]:
                 labelled_layouts+=1
                 if not record["examples"]:layouts_without_labels.append(record["layout_id"])
                 for key in ("states","pairs","FEASIBLE","DEADLOCK","INFEASIBLE","NUMERIC_FAILURE",
                             "native_evaluations","structural_actions_masked"):
                     label_stats[key]+=record["stats"].get(key,0)
-    lines=["# HGA-K2 0.5m TRAIN教师与监督训练", "",
-        f"TRAIN：{len(items)}/3000，layout_id唯一、spacing=0.5、已通过固定任务集转换。仅使用TRAIN。",
-        f"旧250例与TRAIN匹配 {audit['matched']}/250；旧比较CSV没有完整路线。缺失名单为原layout_selection.csv全部250行，已获用户授权重新计算补存solution，原结果不覆盖。",
-        "教师仅为original初始化的HGA-K2，200000次有效子代，VND TCP cap=2；无WAG、TCP-GI或其他教师。",
-        "", "## 教师结果", "",
-        f"完整运行 {len(teachers)}/3000；状态计数："+base.json_text(dict(counts))+"。",
-        f"完整路线可用 {routes}；已完成但路线缺失 {len(teachers)-routes}。",
-        "实际教师并发进程数记录："+base.json_text(used_workers)+"。",
-        "FEASIBLE保存真实原生Cmax；失败Cmax为空。solution使用现有solution_record，包含四机器人路线、方向、原子分配。失败且没有返回完整路线时明确记录，不伪造负状态或使用greedy替代。",
-        "", "## 监督数据", "",
-        f"持久化分片 {len(list(LABELS.glob('labels_*.pt'))) if LABELS.exists() else 0}/75；每片最多40个排样，单文件严格小于100MB。",
-        f"已持久化排样记录 {labelled_layouts}/3000；其中无可用动作标签 {len(layouts_without_labels)}。",
-        "已持久化正负标签及排序对计数："+base.json_text(dict(label_stats))+"。",
-        "标签实际并发进程数记录："+base.json_text(sorted(label_workers))+"。",
-        "每个有完整教师路线的排样：1个原始状态和最多1个受控局部扰动，沿用BRConfig候选规模及M1-M6。一次必要教师状态恢复用于操作反馈，其余候选通过FixedWorkspace现有缓存避免重复调度，无最终认证。",
-        "结构性非法动作先屏蔽；FEASIBLE=1，DEADLOCK及结构合法后的初始TCP冲突=0；NUMERIC_FAILURE=-1并排除监督。当前事件调度未返回的同轨/跨轨细分类别不推断。",
-        "只在两个FEASIBLE动作之间按真实Cmax建立排序对；失败没有虚构Cmax。分片保存图、动作、可行性标签、状态、原生Cmax（失败为None）和排序对。",
-        "", "## GNN", "",
-        "节点12维、机器人12维、边4维、动作16维、7种关系保持不变；两层GAT、hidden=64、heads=4，总参数28266（新增可行性头273）。旧checkpoint默认不启用新头并保持加载兼容。",
-        "L=BCE+Pairwise；类别权重仅由训练子集统计。固定训练seed=20261126、24轮、Adam lr=3e-4。",
-        "按完整layout_id划分2400训练、600内部留出；同一排样所有状态同侧，不使用VALIDATION/TEST。没有可用路线/标签的排样显式记录，不改用其他教师。",
-        "教师及已保存标签断点跳过。模型完成后加载验证并跳过；若训练在最终模型保存前中断，复用标签、以固定seed重新训练24轮。", ""]
-    if checkpoint is None and MODEL.exists():
-        _,checkpoint=learning_modules()[0].load_model("scale1000",path=MODEL)
+    def statistics(numbers):
+        return "尚无完整结果" if not numbers else f"均值 {mean(numbers):.3f}s，中位数 {median(numbers):.3f}s"
+    rate=f"{len(feasible)/len(teachers):.2%}" if teachers else "尚无完整结果"
+    lines=["# S3a-only：3000组HGA-K2教师与GAT-2监督训练", "",
+        f"策略 {SCOPE.reference_scheduler_policy_id}；TCP_SCOPE_V1；仅使用0.5m TRAIN {len(items)}/3000。",
+        "沿用原始layout_id、geometry_seed及现有固定任务集转换；不生成新排样，不改原子拆分。VALIDATION/TEST不参与教师、标签、归一化或训练。",
+        "S3a-only直接仲裁，无S2-first/S2回退/S3b；SD=3.5m、DD=3.0m及连续操作安全规则保持当前实现。",
+        "本轮不读取、删除或覆盖旧策略目录，不将旧结果作为当前完成记录；本次全体3000例重新搜索。", "",
+        "## 教师结果", "",
+        f"完整200000有效子代：{len(teachers)}/3000；可行 {len(feasible)}；死锁 {counts['DEADLOCK']}；可行率 {rate}。",
+        "完整结果状态计数："+base.json_text(dict(counts))+"；ERROR/INCOMPLETE不计完成，恢复时补算。",
+        f"完整路线可用 {routes}；已完成但没有完整路线 {len(teachers)-routes}。",
+        "教师总运行时间："+statistics(times)+"；累计 "+f"{sum(times):.3f}s（各排样累计，不是并行墙钟时间）。",
+        "可行原生Cmax："+statistics(values)+"；失败Cmax为空。",
+        "实际教师worker数："+base.json_text(used_workers)+"；环境和计时口径保留在CSV中。",
+        "original、shortest=False、mu=20、lambda=10、alpha=20、200000有效子代、累计VND TCP cap=2；time_limit=inf、checkpoints=()、certify=False。",
+        "使用已有solution_record保存四机器人路线、分配和方向；复用HGA最后原生数组，不追加最终调度或独立认证。", "",
+        "## 监督标签", "",
+        f"有效分片 {shards}/75，每40个排样一片，单文件小于100MB；已保存 {labelled_layouts}/3000 排样记录。",
+        "实际标签worker数："+base.json_text(sorted(label_workers))+"；跨分片最多56任务并发，每worker内Torch/Numba/BLAS单线程。",
+        "标签与状态计数："+base.json_text(dict(label_stats))+"。",
+        f"没有候选标签的排样 {len(layouts_without_labels)}："+base.json_text(layouts_without_labels)+"。",
+        "有完整教师路线时使用原始状态及最多1个受控局部扰动，沿用现有M1-M6动作与缓存。结构非法动作先屏蔽。",
+        "FEASIBLE=1，DEADLOCK/INFEASIBLE=0，NUMERIC_FAILURE=-1且排除损失；仅在两个FEASIBLE候选之间根据真实Cmax建立排序对。",
+        "失败无路线时保留空标签记录，不用WAG或贪心替代；空标签排样不算负样本。", "",
+        "## GAT-2", "",
+        "节点/机器人12维、边4维、动作16维、7种关系；两层GAT，hidden=64，heads=4，原有双头BCE+Pairwise。",
+        "完整layout_id固定划分2400训练/600内部留出，seed=20261126、Adam lr=3e-4、24轮；类别权重只用训练子集。"]
+    if checkpoint is None and MODEL.exists():checkpoint=learning_modules()[0].load_model("scale1000",path=MODEL)[1]
     if checkpoint is not None:
+        if not matches_dispatch_metadata(checkpoint):raise ValueError("summary cannot use a checkpoint from another dispatch policy")
         training=checkpoint["training"];learning=checkpoint["learning"]["full_gnn"]
-        lines += ["## 已完成训练", "",
-            "标签计数："+base.json_text(training["data"]),
-            f"训练/内部留出排样：{len(learning['train_layouts'])}/{len(learning['held_train_layouts'])}；"
-            f"有标签的排样：{len(learning['labelled_train_layouts'])}/{len(learning['labelled_held_train_layouts'])}。",
-            f"参数量 {learning['parameters']}；CPU线程 {training['training_threads']}；训练耗时 {training['training_s']:.3f}s。",
-            f"checkpoint：{MODEL.relative_to(ROOT).as_posix()}，{MODEL.stat().st_size}字节，已执行重载。",
-            "每轮指标："+base.json_text(learning["history"]),
-            "没有标签的排样："+base.json_text(training["layouts_without_labels"]),
-            "内部留出只反映监督拟合，不代表GNN超过HGA-K2。"]
-    else:
-        lines += ["训练尚未完成，无正式训练损失、分类指标或checkpoint结果。"]
-    lines += ["", "## 设置与输出", "", base.json_text(asdict(SETTINGS)),
-        "教师seed=20261129，TCP_SCIENTIFIC_CONFIG_V1 / TCP_SCOPE_V1，time_limit=inf，certify=False。",
-        "results/tcp_event_v1/hga_k2_0p5m_teachers/teachers.csv及续片、training.csv、summary.md；"
-        "data/gnn_rule_guided/hga_k2_0p5m/labels_*.pt；models/tcp_event_v1/gnn_vns_br_hga_k2_0p5m.pt。"]
+        best=next(record for record in learning["history"] if record["epoch"]==learning["selected_epoch"])
+        lines += [f"已完成 {training['epochs']}轮，最佳epoch={learning['selected_epoch']}，实际Torch线程={training['training_threads']}，训练耗时={training['training_s']:.3f}s。",
+            "最佳epoch指标："+base.json_text(best)+"。",
+            "有标签训练/留出排样："+str(len(learning['labelled_train_layouts']))+"/"+str(len(learning['labelled_held_train_layouts']))+"。",
+            f"模型：{MODEL.relative_to(ROOT).as_posix()}；{MODEL.stat().st_size}字节，保存后已重载验证。",
+            "完整逐轮指标见同目录training.csv；内部留出只反映监督拟合，不代表优于HGA-K2。"]
+    else:lines += ["训练尚未完成，无正式训练损失、内部留出指标或新checkpoint。"]
+    lines += ["", "## 输出与恢复", "", base.json_text(asdict(SETTINGS)),
+        f"教师seed={SEED}；科学配置={CONFIG.configuration_id}；策略={SCOPE.reference_scheduler_policy_id}。",
+        f"教师/逐轮指标/唯一汇总：{RESULTS.relative_to(ROOT).as_posix()}/teachers*.csv、training.csv、summary.md。",
+        f"标签：{LABELS.relative_to(ROOT).as_posix()}/labels_001.pt至labels_075.pt；模型：{MODEL.relative_to(ROOT).as_posix()}。",
+        "CSV逐条flush并按100MB续片。当前策略完整教师和分片直接复用；中断后补未完成项，训练在最终保存前中断则复用标签重训24轮。",
+        "本阶段不运行Pilot、500例验证、初始化50/100实验或其他GAT深度。未完成不能宣称正式实验结论。"]
     RESULTS.mkdir(parents=True,exist_ok=True)
     base.write_text(SUMMARY,"\n".join(lines)+"\n")
 
@@ -1180,6 +1253,18 @@ def s3a_job(item,row):
     return row
 
 
+def s3a_acceptance(rows):
+    finished=[r for r in rows if r['status']!='PENDING']
+    times=[float(r['runtime_s']) for r in finished if r['runtime_s']!='']
+    feasible=[r for r in rows if r['status']=='FEASIBLE']
+    return (len(feasible)>=4,
+        sum(r['s0_status']=='FEASIBLE' for r in feasible)==3,
+        sum(r['s0_status']=='DEADLOCK' for r in feasible)>=1,
+        sum(int(r['iterations'])==200000 and r['termination_reason']=='ITERATION_LIMIT' for r in rows)==6,
+        len(times)==6 and median(times)<=1800.,len(times)==6 and max(times)<=3500.,
+        len(finished)==6 and all(r['status'] not in ('NUMERIC_FAILURE','ERROR') for r in rows))
+
+
 def s3a_summary(latest,history):
     rows=[latest[name] for name,_ in S3A_CASES]
     finished=[r for r in rows if r['status']!='PENDING']
@@ -1188,9 +1273,7 @@ def s3a_summary(latest,history):
     retained=sum(r['s0_status']=='FEASIBLE' for r in feasible)
     recovered=sum(r['s0_status']=='DEADLOCK' for r in feasible)
     complete=sum(int(r['iterations'])==200000 and r['termination_reason']=='ITERATION_LIMIT' for r in rows)
-    checks=(len(feasible)>=4,retained==3,recovered>=1,complete==6,
-        len(times)==6 and median(times)<=1800.,len(times)==6 and max(times)<=3500.,
-        len(finished)==6 and all(r['status'] not in ('NUMERIC_FAILURE','ERROR') for r in rows))
+    checks=s3a_acceptance(rows)
     passed=all(checks)
     historical_times=[float(r['runtime_s']) for r in history]
     historical_cmax=[float(r['native_cmax_s']) for r in history if r['status']=='FEASIBLE']
@@ -1221,6 +1304,21 @@ def s3a_summary(latest,history):
 
 
 def s3a_pilot(workers):
+    latest={r['layout_id']:r for r in read_csv(S3A_PILOT/'results.csv')}
+    if not (LEGACY_VALIDATION_RESULTS/'hga_k2.csv').exists():
+        rows=[latest[name] for name,_ in S3A_CASES if name in latest]
+        if (len(rows)==6 and all(s3a_acceptance(rows))
+            and all(r['evaluation_policy']==SCOPE.reference_scheduler_policy_id
+                and int(r['seed'])==SEED and not r.get('error')
+                and base.matching_parameters(r['parameters'],SETTINGS)
+                and json.loads(r['scientific_parameters'])==CONFIG.scientific_mapping() for r in rows)
+            and (S3A_PILOT/'summary.md').exists()):
+            # Cleanup removes old S0 data only after a completed successful pilot.
+            # Its six paired metrics and 500-case aggregate remain in these outputs.
+            print('S3A_PILOT_REUSED',base.json_text(dict(passed=True,completed=6,
+                results=str(S3A_PILOT))),flush=True)
+            return 0
+        raise ValueError('old S0 data were removed and a complete matching saved pilot is unavailable')
     history=s3a_history();old={r['layout_id']:r for r in history}
     wanted=dict(S3A_CASES)
     items=load_inputs(VALIDATION,500,wanted=wanted)
@@ -1233,7 +1331,6 @@ def s3a_pilot(workers):
     environment=base.resource_info(min(workers,3))
     chosen=max(1,min(3,base.worker_count(environment)))
     environment['workers']=chosen
-    latest={r['layout_id']:r for r in read_csv(S3A_PILOT/'results.csv')}
     for item in items:
         if item['name'] not in latest:
             row=s3a_row(item,old[item['name']],environment)
@@ -1265,11 +1362,15 @@ def s3a_pilot(workers):
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--stage",choices=("audit","teachers","labels","train","summary","all",
-        "train-depths","validate","validation-summary","depth-audit","depth-all","s3a-pilot"),default="audit")
+        "train-depths","validate","validation-summary","depth-audit","depth-all","s3a-pilot","prepare-hpc"),default="audit")
     parser.add_argument("--workers",type=int,default=56)
     parser.add_argument("--train-threads",type=int,default=56)
+    parser.add_argument("--hpc-directory",type=Path,help="HPC root containing commands/project; used only by prepare-hpc")
     args=parser.parse_args()
     base.cpu_limit(args.workers);base.cpu_limit(args.train_threads)
+    if args.stage=="prepare-hpc":
+        if args.hpc_directory is None:parser.error("prepare-hpc requires --hpc-directory")
+        prepare_hpc_package(args.hpc_directory);return 0
     if args.stage=='s3a-pilot':return s3a_pilot(args.workers)
     if args.stage in ("train-depths","validate","validation-summary","depth-audit","depth-all"):
         validation=validation_inputs()
@@ -1294,11 +1395,11 @@ def main():
         validation_summary(validation)
         print("K2_DEPTH_STAGE_DONE",args.stage,str(VALIDATION_RESULTS),flush=True)
         return 0
+    audit_environment(args.workers)
     items=load_inputs()
-    audit=old_route_audit(items)
-    print("K2_0P5_TRAIN_AUDIT",base.json_text(dict(records=len(items),old_selected=audit["selected"],
-        old_missing_routes=len(audit["missing_route_ids"]),old_route_recomputation_authorized=True,
-        configuration=CONFIG.configuration_id,teacher_parameters=asdict(SETTINGS))),flush=True)
+    print("S3A_0P5_TRAIN_AUDIT",base.json_text(dict(records=len(items),complete_teachers=len(read_teachers(items)),
+        evaluation_policy=SCOPE.reference_scheduler_policy_id,configuration=CONFIG.configuration_id,
+        teacher_parameters=asdict(SETTINGS),teachers=str(RESULTS),labels=str(LABELS),model=str(MODEL))),flush=True)
     checkpoint=None
     if args.stage in ("teachers","all") and not teachers_stage(items,args.workers):return 130
     if args.stage in ("labels","all") and not labels_stage(items,args.workers):return 130
