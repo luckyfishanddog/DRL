@@ -1665,14 +1665,21 @@ def train_feasibility_ranker(examples, *, layout_ids, seed=20261126, epochs=24,
 
 
 
+class GNNInitializationError(RuntimeError):
+    """A regular initialization failure with the already computed native context."""
+
+
 def run_gnn_vns_br(taskset, model, *, seed, settings=BRConfig(), config=ScientificConfig(), progress=None,
-                   diagnose=False, state_callback=None):
+                   diagnose=False, state_callback=None, initial_solution=None,
+                   reconstruction_seed=None, reconstruction_time_limit=None):
     """Independent initialization, bottleneck VNS and bounded guided shaking.
 
     Returns the best native-feasible state with its cached native timeline.
     The experiment entry point packages these arrays without rescheduling.
     """
     started = time.perf_counter()
+    if reconstruction_time_limit is not None and not 0 < reconstruction_time_limit < math.inf:
+        raise ValueError('reconstruction time limit must be finite and positive')
     deadline = started + settings.time_limit
     rng = random.Random(seed)
     options = dict(normalization=getattr(model,'normalization',FeatureConfig()))
@@ -1681,10 +1688,17 @@ def run_gnn_vns_br(taskset, model, *, seed, settings=BRConfig(), config=Scientif
     workspace = FixedWorkspace(taskset,config,**options)
     initialization_options = (dict(mode=settings.initialization_mode)
                               if settings.initialization_mode != 'first_feasible' else {})
-    current = workspace.initialize_feasible(rng, min(deadline, started + 5.), **initialization_options)
+    if initial_solution is None:
+        current = workspace.initialize_feasible(rng, min(deadline, started + 5.), **initialization_options)
+    else:
+        current = workspace.restore(initial_solution)
+        workspace.initialization = dict(method='RESTORED_HGA_INITIAL_CANDIDATE',status=current.status.value,
+            native_evaluations=workspace.evaluations)
     if (current is None or current.status is not ScheduleStatus.FEASIBLE or
             current.native_code != 0 or not math.isfinite(current.value)):
-        raise RuntimeError(f'FEASIBLE initialization failed: {workspace.initialization}')
+        failure = GNNInitializationError(f'FEASIBLE initialization failed: {workspace.initialization}')
+        failure.workspace, failure.state = workspace, current
+        raise failure
     workspace.validate(current.routes, current.bits)
     best = current
     initial_value = current.value
@@ -1695,6 +1709,12 @@ def run_gnn_vns_br(taskset, model, *, seed, settings=BRConfig(), config=Scientif
         if state_callback is not None and feasible(state):
             state_callback(workspace, state, event)
     visited(current, 'initial')
+    initialization_calls = workspace.evaluations
+    reconstruction_started = time.perf_counter()
+    if reconstruction_seed is not None:
+        rng = random.Random(reconstruction_seed)
+    if reconstruction_time_limit is not None:
+        deadline = reconstruction_started + reconstruction_time_limit
     rounds = accepted = shakes = encodings = 0
     generated_by_move = [0] * 6
     evaluated_by_move = [0] * 6
@@ -1794,6 +1814,11 @@ def run_gnn_vns_br(taskset, model, *, seed, settings=BRConfig(), config=Scientif
         generated_by_move=generated_by_move, evaluated_by_move=evaluated_by_move,
         feasible_by_move=feasible_by_move, accepted_by_move=accepted_by_move,
         initial_native_cmax_s=initial_value if math.isfinite(initial_value) else None,
+        initialization_runtime_s=reconstruction_started-started,
+        reconstruction_runtime_s=time.perf_counter()-reconstruction_started,
+        initialization_native_evaluations=initialization_calls,
+        reconstruction_native_evaluations=workspace.evaluations-initialization_calls,
+        reconstruction_seed=reconstruction_seed,reconstruction_time_limit_s=reconstruction_time_limit,
         search_runtime_s=time.perf_counter() - started,
         termination_reason='TIME_LIMIT' if time.perf_counter() >= deadline else
                            'ROUND_LIMIT' if rounds >= settings.max_rounds else 'LOCAL_OPTIMUM',

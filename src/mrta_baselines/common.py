@@ -461,6 +461,9 @@ class CommonBaselineEvaluator:
         if hasattr(self,'_initial_native_times'):
             self._initial_native_times.clear()
         if self.config.tcp_constraints:
+            # Include numeric workspace preparation in a shared-start experiment's
+            # end-to-end initialization cost; legacy population-only timing stays intact.
+            self.tcp_diagnostics['initialization_elapsed_s'] = self.elapsed
             self.tcp_diagnostics['initialization_accounting_snapshot'] = dict(
                 reference_calls=self.accounting.reference_calls,
                 initial_tcp_conflict=self.accounting.initial_tcp_conflict,

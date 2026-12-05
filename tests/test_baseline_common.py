@@ -4,6 +4,274 @@ import pytest
 
 
 @pytest.fixture(scope="module")
+def s3a_validation_module():
+    import importlib.util
+    from pathlib import Path
+    path=Path(__file__).resolve().parents[1]/"scripts/run_s3a_validation_200.py"
+    spec=importlib.util.spec_from_file_location("s3a_validation_batch_test",path)
+    module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
+    return module
+
+
+def _s3a_validation_row(runner,item,method,*,initial=120.,final=100.):
+    _,solution,directions=_k2_tiny_teacher(runner.pipeline)
+    row=runner.new_row(item,method,{})
+    row.update(initial_status="FEASIBLE",final_status="FEASIBLE",initial_cmax_s=initial,final_cmax_s=final,
+        initialization_runtime_s=3.,search_runtime_s=4.,runtime_s=7.,shared_initialization_runtime_s=3. if method=="C" else 0.,
+        initial_native_evaluations=1,search_native_evaluations=2,native_evaluations=3,
+        restore_native_evaluations=int(method=="C"),shared_initial_native_evaluations=int(method=="C"),
+        selected_epoch="" if method=="A" else 24,iterations=200000 if method=="A" else 2,
+        termination_reason="ITERATION_LIMIT" if method=="A" else "LOCAL_OPTIMUM")
+    if method=="A":
+        row["initial_solution"]=row["final_solution"]=runner.base.json_text(
+            runner.pipeline.experiment.solution_record(solution,directions,runner.CONFIG))
+    return runner.finish_costs(row)
+
+
+def test_s3a_validation_actual_selection_is_200_stratified_nonpilot_and_resumes(monkeypatch,tmp_path,s3a_validation_module):
+    from collections import Counter
+    runner=s3a_validation_module
+    monkeypatch.setattr(runner,"SELECTION",tmp_path/"layout_selection.csv")
+    selected=runner.selection()
+    assert len(selected)==len({item["name"] for item in selected})==200
+    assert Counter(item["stratum"] for item in selected)=={layer:20 for layer in range(1,11)}
+    assert not ({item["name"] for item in selected}&{name for name,_ in runner.pipeline.S3A_CASES})
+    before=runner.SELECTION.read_bytes()
+    assert b"\r\r\n" not in before and len(before.splitlines())==201
+    assert [item["name"] for item in runner.selection()]==[item["name"] for item in selected]
+    assert runner.SELECTION.read_bytes()==before
+    runner.SELECTION.write_bytes(before.replace(b"20261129",b"20261128",1))
+    with pytest.raises(ValueError,match="preserved without resampling"):runner.selection()
+
+
+def test_s3a_validation_a_uses_the_same_full_hga_initial_snapshot_without_extra_tcp(monkeypatch,s3a_validation_module):
+    import json
+    from types import SimpleNamespace
+    runner=s3a_validation_module
+    item,solution,directions=_k2_tiny_teacher(runner.pipeline);item["stratum"]=1
+    initial_bits=((1,),(0,),(1,),(0,))
+    result=SimpleNamespace(certifier_calls=0,initial_candidate=SimpleNamespace(solution=solution,directions=initial_bits,
+        schedule=SimpleNamespace(feasible=True,cmax=120.)),schedule=SimpleNamespace(feasible=True,cmax=100.),
+        solution=solution,directions=directions,tcp_diagnostics={"initialization_elapsed_s":5.},initialization_time=3.,search_time=9.,actual_runtime=12.,
+        initial_reference_calls=40,reference_calls=600040,iterations=200000,termination_reason="ITERATION_LIMIT")
+    calls=[]
+    def execute(parents,config,settings,**options):
+        calls.append(options)
+        assert settings is runner.pipeline.SETTINGS and settings.vnd_tcp_candidate_cap==2
+        assert options==dict(seed=20261129,time_limit=float("inf"),scope=runner.SCOPE,checkpoints=(),certify=False,
+            candidate_evaluator=runner.base.priority_schedule,fixed_taskset=item["taskset"],init_mode="original",initialization_only=False)
+        return result
+    monkeypatch.setattr(runner.base,"run_adapted_hga",execute)
+    row=runner.run_a(item,runner.new_row(item,"A",{}))
+    assert len(calls)==1 and row["initial_cmax_s"]==120. and row["final_cmax_s"]==100.
+    assert json.loads(row["initial_solution"])["directions"]==[[1],[0],[1],[0]]
+    assert json.loads(row["final_solution"])["directions"]==[[0],[0],[0],[0]]
+    assert row["initial_native_evaluations"]==40 and row["search_native_evaluations"]==600000
+    assert row["initialization_runtime_s"]==5. and row["search_runtime_s"]==7.
+    assert runner.complete(row,item,"A")
+
+
+def test_s3a_validation_initial_cost_includes_existing_evaluator_preparation(monkeypatch,s3a_validation_module):
+    from mrta_baselines import common
+    runner=s3a_validation_module
+    item,_,_=_k2_tiny_teacher(runner.pipeline)
+    evaluator=common.CommonBaselineEvaluator(item["taskset"].parents,runner.CONFIG,runner.SCOPE,
+        time_limit=float("inf"),checkpoints=(),certify=False,candidate_evaluator=runner.base.priority_schedule)
+    evaluator.started=10.
+    monkeypatch.setattr(common.time,"perf_counter",lambda:17.)
+    evaluator.accounting.reference_calls=40
+    evaluator.start_tcp_search()
+    assert evaluator.tcp_phase=="search" and evaluator.tcp_diagnostics["initialization_elapsed_s"]==7.
+    assert evaluator.tcp_diagnostics["initialization_accounting_snapshot"]["reference_calls"]==40
+
+
+def test_s3a_validation_c_no_feasible_init_does_not_use_a_final_solution(monkeypatch,s3a_validation_module):
+    runner=s3a_validation_module
+    item,_,_=_k2_tiny_teacher(runner.pipeline);item["stratum"]=1
+    a_row=_s3a_validation_row(runner,item,"A")
+    a_row.update(initial_status="NO_FEASIBLE_HGA_INIT",initial_cmax_s="",initial_solution="")
+    assert a_row["final_status"]=="FEASIBLE"
+    monkeypatch.setattr(runner,"_CHECKPOINT",{"learning":{"full_gnn":{"selected_epoch":24}}},raising=False)
+    def forbidden(*args,**kwargs):pytest.fail("C cannot substitute the later GA solution or run another initialization")
+    monkeypatch.setattr(runner.search,"run_gnn_vns_br",forbidden)
+    row=runner.run_gnn(item,"C",runner.new_row(item,"C",{}),a_row)
+    assert row["final_status"]=="NO_FEASIBLE_HGA_INIT" and row["final_cmax_s"]==""
+    assert row["runtime_s"]==row["native_evaluations"]==0 and row["end_to_end_runtime_s"]==3.
+    assert runner.complete(row,item,"C",24)
+
+
+def test_s3a_validation_native_c_restore_matches_a_and_reuses_final_arrays(monkeypatch,s3a_validation_module):
+    from dataclasses import replace
+    runner=s3a_validation_module
+    item,solution,directions=_k2_tiny_teacher(runner.pipeline);item["stratum"]=1
+    model,checkpoint=runner.model_data()
+    monkeypatch.setattr(runner,"_MODEL",model,raising=False);monkeypatch.setattr(runner,"_CHECKPOINT",checkpoint,raising=False)
+    monkeypatch.setattr(runner,"BR_SETTINGS",replace(runner.BR_SETTINGS,max_rounds=1))
+    monkeypatch.setattr(runner.search,"candidate_actions",lambda *args:[])
+    initial=runner.base.priority_schedule(solution,runner.CONFIG,directions=directions)
+    assert initial.feasible
+    a_row=_s3a_validation_row(runner,item,"A",initial=initial.cmax,final=initial.cmax)
+    calls=[];original=runner.search._priority_arrays
+    def native(*args,**options):
+        calls.append(1);return original(*args,**options)
+    def forbidden(*args,**kwargs):pytest.fail("the shared start must bypass independent initialization")
+    monkeypatch.setattr(runner.search,"_priority_arrays",native)
+    monkeypatch.setattr(runner.search.FixedWorkspace,"initialize_feasible",forbidden)
+    row=runner.run_gnn(item,"C",runner.new_row(item,"C",{}),a_row)
+    assert len(calls)==row["native_evaluations"]==row["restore_native_evaluations"]==1
+    assert row["initial_cmax_s"]==row["final_cmax_s"]==initial.cmax
+    assert row["search_native_evaluations"]==0 and row["end_to_end_native_evaluations"]==2
+    a_row["initial_cmax_s"]+=1.
+    failed=runner.run_case((item,"C",a_row,{}))
+    assert failed["final_status"]=="ERROR" and failed["final_cmax_s"]==""
+    assert "Cmax/call count differs" in failed["error"] and not runner.complete(failed,item,"C",24)
+
+
+@pytest.mark.parametrize("native_code,expected",[(1,"INFEASIBLE"),(2,"DEADLOCK"),(4,"NUMERIC_FAILURE"),(None,"NO_FEASIBLE_GNN_INIT")])
+def test_s3a_validation_regular_gnn_failures_are_terminal_without_fake_cmax(
+        monkeypatch,s3a_validation_module,native_code,expected):
+    from types import SimpleNamespace
+    runner=s3a_validation_module
+    item,_,_=_k2_tiny_teacher(runner.pipeline);item["stratum"]=1
+    monkeypatch.setattr(runner,"_CHECKPOINT",{"learning":{"full_gnn":{"selected_epoch":24}}},raising=False)
+    monkeypatch.setattr(runner,"_MODEL",object(),raising=False)
+    def fail(*args,**options):
+        assert options["reconstruction_seed"]==20261129 and options["reconstruction_time_limit"]==175.
+        assert options["settings"].top_k==runner.search.BRConfig().top_k and options["settings"].max_rounds==200
+        error=runner.search.GNNInitializationError("no feasible initialization")
+        error.workspace=SimpleNamespace(evaluations=7,initialization={"failure_native_code":native_code,"status":"TIME_LIMIT"})
+        raise error
+    monkeypatch.setattr(runner.search,"run_gnn_vns_br",fail)
+    row=runner.run_gnn(item,"B",runner.new_row(item,"B",{}),None)
+    assert row["final_status"]==expected and row["final_cmax_s"]==row["initial_cmax_s"]==""
+    assert row["native_evaluations"]==7 and runner.complete(row,item,"B",24)
+
+
+def test_s3a_validation_pairwise_signs_and_failed_cmax_are_excluded(s3a_validation_module):
+    runner=s3a_validation_module
+    item,_,_=_k2_tiny_teacher(runner.pipeline);item["stratum"]=1
+    rows={(item["name"],method):_s3a_validation_row(runner,item,method,initial=120. if method=="B" else 100.,
+        final={"A":100.,"B":110.,"C":90.}[method]) for method in runner.METHODS}
+    c_row=runner.enriched(rows[item["name"],"C"],rows)
+    assert c_row["final_vs_a_delta_s"]==-10. and c_row["final_vs_a_relative_pct"]==-10.
+    assert c_row["initial_vs_b_relative_pct"]==pytest.approx(-100./6.)
+    assert c_row["improvement_relative_pct"]==-10.
+    stats=runner.paired(rows,"B","A")
+    assert stats["n"]==1 and stats["losses"]==1 and stats["mean_relative_pct"]==10.
+    rows[item["name"],"B"].update(final_status="DEADLOCK",final_cmax_s="")
+    assert runner.paired(rows,"B","A")["n"]==0
+    assert runner.enriched(rows[item["name"],"B"],rows)["final_vs_a_relative_pct"]==""
+
+
+def test_s3a_validation_resume_keeps_a_and_retries_only_error_phases(monkeypatch,tmp_path,s3a_validation_module):
+    from concurrent.futures import Future
+    runner=s3a_validation_module
+    item,_,_=_k2_tiny_teacher(runner.pipeline);item["stratum"]=1
+    monkeypatch.setattr(runner,"DIRECTORY",tmp_path)
+    monkeypatch.setattr(runner,"SUMMARY",tmp_path/"summary.md")
+    monkeypatch.setattr(runner.base,"worker_count",lambda *args:1)
+    calls=[];fail_b=[True]
+    class Pool:
+        def __init__(self,**kwargs):assert kwargs["max_workers"]==1
+        def submit(self,function,job):
+            layout,method,a_row,environment=job;calls.append(method)
+            if method=="C":
+                # A has already been persisted; a crash here cannot lose it.
+                saved,_=runner.read_outcomes([item],24)
+                assert saved[item["name"],"A"]["iterations"]=="200000"
+            row=_s3a_validation_row(runner,layout,method)
+            if method=="B" and fail_b[0]:row.update(final_status="ERROR",final_cmax_s="",error="interrupted")
+            future=Future();future.set_result(row);return future
+        def shutdown(self,**kwargs):pass
+    monkeypatch.setattr(runner,"ProcessPoolExecutor",Pool)
+    with pytest.raises(RuntimeError,match="ERROR/incomplete"):runner.run([item],{},24)
+    assert calls==["A","B","C"]
+    saved,latest=runner.read_outcomes([item],24)
+    assert set(saved)=={("tiny","A"),("tiny","C")} and latest["tiny","B"]["final_status"]=="ERROR"
+    fail_b[0]=False;calls.clear()
+    assert runner.run([item],{},24) and calls==["B"]
+    saved,_=runner.read_outcomes([item],24)
+    assert len(saved)==3 and saved["tiny","C"]["final_vs_b_relative_pct"]=="0.0"
+    assert b"\r\r\n" not in (tmp_path/"results.csv").read_bytes()
+    calls.clear();assert runner.run([item],{},24) and calls==[]
+    # An interrupted physical row is ignored and removed on the next append.
+    with (tmp_path/"results.csv").open("ab") as stream:stream.write(b"unfinished,")
+    assert len(runner.read_outcomes([item],24)[0])==3
+    runner.append(saved["tiny","A"])
+    assert b"unfinished" not in (tmp_path/"results.csv").read_bytes()
+
+
+def test_s3a_validation_dead_worker_is_not_an_algorithm_failure(monkeypatch,tmp_path,s3a_validation_module):
+    from concurrent.futures import Future
+    from concurrent.futures.process import BrokenProcessPool
+    runner=s3a_validation_module
+    item,_,_=_k2_tiny_teacher(runner.pipeline);item["stratum"]=1
+    monkeypatch.setattr(runner,"DIRECTORY",tmp_path);monkeypatch.setattr(runner,"SUMMARY",tmp_path/"summary.md")
+    monkeypatch.setattr(runner.base,"worker_count",lambda *args:1)
+    class Pool:
+        def __init__(self,**kwargs):pass
+        def submit(self,*args):
+            future=Future();future.set_exception(BrokenProcessPool("initializer could not load model"));return future
+        def shutdown(self,**kwargs):pass
+    monkeypatch.setattr(runner,"ProcessPoolExecutor",Pool)
+    with pytest.raises(BrokenProcessPool):runner.run([item],{},24)
+    assert runner.read_outcomes([item],24)==({},{})
+
+
+def test_s3a_validation_pool_failure_preserves_another_finished_a(monkeypatch,tmp_path,s3a_validation_module):
+    from concurrent.futures import Future
+    from concurrent.futures.process import BrokenProcessPool
+    runner=s3a_validation_module
+    item,_,_=_k2_tiny_teacher(runner.pipeline);item["stratum"]=1
+    items=[item,dict(item,name="second",geometry_seed=2)]
+    monkeypatch.setattr(runner,"DIRECTORY",tmp_path);monkeypatch.setattr(runner,"SUMMARY",tmp_path/"summary.md")
+    monkeypatch.setattr(runner.base,"worker_count",lambda *args:2)
+    class Pool:
+        def __init__(self,**kwargs):pass
+        def submit(self,function,job):
+            layout,method,*_=job;future=Future()
+            if layout["name"]=="second":future.set_exception(BrokenProcessPool("another worker died"))
+            else:future.set_result(_s3a_validation_row(runner,layout,method))
+            return future
+        def shutdown(self,**kwargs):pass
+    monkeypatch.setattr(runner,"ProcessPoolExecutor",Pool)
+    with pytest.raises(BrokenProcessPool):runner.run(items,{},24)
+    saved,latest=runner.read_outcomes(items,24)
+    assert set(saved)==set(latest)=={("tiny","A")}
+
+
+def test_s3a_validation_summary_requires_both_start_and_reconstruction_evidence(monkeypatch,tmp_path,s3a_validation_module):
+    runner=s3a_validation_module
+    item,_,_=_k2_tiny_teacher(runner.pipeline);item["stratum"]=1
+    monkeypatch.setattr(runner,"SUMMARY",tmp_path/"summary.md")
+    rows={(item["name"],method):_s3a_validation_row(runner,item,method,initial=120. if method=="B" else 100.,
+        final={"A":100.,"B":110.,"C":90.}[method]) for method in runner.METHODS}
+    runner.summarize([item],rows,rows)
+    assert "这些配对结果支持" in runner.SUMMARY.read_text(encoding="utf-8")
+    rows[item["name"],"C"].update(final_cmax_s=105.)  # The same starting advantage alone is insufficient.
+    runner.summarize([item],rows,rows)
+    assert "不能直接归因于独立初始化拖累" in runner.SUMMARY.read_text(encoding="utf-8")
+
+
+def test_s3a_validation_windows_spawn_loads_existing_model_and_fixed_tasksets(monkeypatch):
+    import importlib
+    from concurrent.futures import ProcessPoolExecutor
+    from pathlib import Path
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1]/"scripts"))
+    runner=importlib.import_module("run_s3a_validation_200")
+    item,_,_=_k2_tiny_teacher(runner.pipeline);item["stratum"]=1
+    a_row=_s3a_validation_row(runner,item,"A")
+    a_row.update(initial_status="NO_FEASIBLE_HGA_INIT",initial_cmax_s="",initial_solution="")
+    # Two synthetic tasks test the actual Windows process/import/model path.
+    # No VALIDATION layout, teacher, labeling or formal HGA/GNN search is run.
+    with ProcessPoolExecutor(max_workers=2,initializer=runner.worker_init) as pool:
+        futures=[pool.submit(runner.run_case,(dict(item,name=f"synthetic_{i}"),"C",a_row,{})) for i in range(2)]
+        rows=[future.result(timeout=180.) for future in futures]
+    assert all(row["final_status"]=="NO_FEASIBLE_HGA_INIT" and row["native_evaluations"]==0 for row in rows)
+    assert all(row["selected_epoch"]==24 and row["error"]=="" for row in rows)
+
+
+@pytest.fixture(scope="module")
 def k2_training_modules():
     import importlib.util
     from pathlib import Path

@@ -906,3 +906,71 @@ def test_expanded_search_evaluates_score_top_five_per_neighborhood_without_sampl
     assert best is initial and stats["action_uncertainty"] > .99
 
 
+def test_shared_start_keeps_one_native_restore_and_never_runs_independent_initialization(workspace, monkeypatch):
+    from types import SimpleNamespace
+    from pathlib import Path
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1]/"scripts"))
+    initial = complete_deadlock(workspace)
+    calls = fake_native(monkeypatch, 0)
+    # The regular serialization includes whole-job merging and explicit directions.
+    from run_fixed_taskset_experiment import solution_record
+    payload = solution_record(workspace.solution(initial), initial.bits, CONFIG)
+    monkeypatch.setattr(search, "FixedWorkspace", lambda *args, **kwargs: workspace)
+    def forbidden(*args, **kwargs):
+        raise AssertionError("C must restore A's initial state rather than construct another one")
+    monkeypatch.setattr(workspace, "initialize_feasible", forbidden)
+    monkeypatch.setattr(search, "candidate_actions", lambda *args: [])
+    events = []
+    result_ws, state, detail = search.run_gnn_vns_br(workspace.taskset, SimpleNamespace(eval=lambda: None),
+        seed=20261129, config=CONFIG, settings=search.BRConfig(max_rounds=1), initial_solution=payload,
+        reconstruction_seed=20261129, reconstruction_time_limit=175.,
+        state_callback=lambda ws, current, event: events.append(event))
+    assert result_ws is workspace and state.feasible and events == ["initial", "stagnation"]
+    assert len(calls) == detail["initialization_native_evaluations"] == 1
+    assert detail["reconstruction_native_evaluations"] == 0
+    assert solution_record(workspace.solution(state), state.bits, CONFIG) == payload
+    workspace.schedule_result(state)
+    assert len(calls) == 1  # Packaging the final arrays never schedules a second time.
+
+
+def test_reconstruction_rng_is_independent_of_init_and_has_its_own_175_second_budget(monkeypatch):
+    from types import SimpleNamespace
+    clock = [0.]
+    traces = []
+    current = SimpleNamespace(status=ScheduleStatus.FEASIBLE,native_code=0,value=10.,routes=[],bits=[])
+    class Workspace:
+        def __init__(self, *args, **kwargs):
+            self.evaluations=1;self.initialization={}
+        def initialize_feasible(self, rng, deadline, **kwargs):
+            assert deadline == 5.
+            for _ in range(17):rng.random()
+            clock[0] += 4.
+            return current
+        def restore(self, payload):
+            clock[0] += 4.
+            return current
+        def validate(self, *args):return True
+    def actions(workspace, state, settings, rng):
+        traces.append(rng.random());clock[0] += 174.
+        return []
+    monkeypatch.setattr(search, "FixedWorkspace", Workspace)
+    monkeypatch.setattr(search.time, "perf_counter", lambda: clock[0])
+    monkeypatch.setattr(search, "candidate_actions", actions)
+    model=SimpleNamespace(eval=lambda: None)
+    for payload in (None,{"routes":"the saved HGA initial state"}):
+        clock[0]=0.
+        _, _, detail=search.run_gnn_vns_br(object(),model,seed=20261129,config=CONFIG,
+            settings=search.BRConfig(time_limit=175.),initial_solution=payload,
+            reconstruction_seed=20261129,reconstruction_time_limit=175.)
+        assert detail["initialization_runtime_s"] == 4.
+        assert detail["reconstruction_runtime_s"] == 174.
+        assert detail["termination_reason"] == "LOCAL_OPTIMUM"  # 178 < 4 + 175, despite 178 > 175.
+    assert traces == [random.Random(20261129).random()] * 2
+    clock[0]=0.;traces.clear()
+    search.run_gnn_vns_br(object(),model,seed=20261129,config=CONFIG,
+        settings=search.BRConfig(time_limit=175.))
+    legacy_rng=random.Random(20261129)
+    for _ in range(17):legacy_rng.random()
+    assert traces == [legacy_rng.random()]  # Existing callers retain their RNG stream.
+
+

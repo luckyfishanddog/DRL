@@ -1,5 +1,13 @@
 # 双滑轨四机器人焊缝分配与排序
 
+## 当前验证：S3a-only 200例HGA/GNN/共享初始化配对
+
+复用完成的3000例S3a HGA-K2教师、75个正负标签分片和S3a GAT-2模型；本轮不重新训练或生成标签。
+`scripts/run_s3a_validation_200.py`从独立0.5m VALIDATION 500例按原子任务规模分10层、固定种子各抽20例，排除已有六例Pilot。
+A为完整200000子代HGA-K2；B为现有first_feasible初始化+GNN；C原样恢复同一次A的initial_candidate后运行相同GNN重构。B/C各175秒、最多200轮，初始化与重构随机数独立。C恢复只有一次原生TCP，最终复用原生数组。
+当前固定清单和真实完成数量见`results/tcp_event_v1/s3a_validation_200/`。正常失败保留；ERROR/中断项续跑，已完成的A/B/C不会重复执行。
+现有HPC包的`commands\run_s3a_validation_200.cmd`默认完成验证和汇总；`audit`仅检查，`summary`仅汇总。解释器和执行目录见包根`README_HPC_CMD.md`，最多56个按实际资源分配的单线程工作进程。当前本地为8核笔记本，无远程连接配置；正式结果尚未在本会话运行。
+
 ## 当前训练：S3a-only 3000例HGA-K2与GAT-2
 
 只使用已有0.5m TRAIN，在当前S3a-only下重新执行全部3000例K2搜索，生成75个新监督分片并训练GAT-2。本轮不删除或覆盖历史结果，也不将旧策略结果复用为当前完成记录。
