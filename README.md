@@ -1,19 +1,12 @@
 # 双滑轨四机器人焊缝分配与排序
 
-## 当前验证：S3a-only 200例HGA/GNN/共享初始化配对
+## 当前产物状态：保留S3a-only HGA-K2教师
 
-复用完成的3000例S3a HGA-K2教师、75个正负标签分片和S3a GAT-2模型；本轮不重新训练或生成标签。
-`scripts/run_s3a_validation_200.py`从独立0.5m VALIDATION 500例按原子任务规模分10层、固定种子各抽20例，排除已有六例Pilot。
-A为完整200000子代HGA-K2；B为现有first_feasible初始化+GNN；C原样恢复同一次A的initial_candidate后运行相同GNN重构。B/C各175秒、最多200轮，初始化与重构随机数独立。C恢复只有一次原生TCP，最终复用原生数组。
-当前固定清单和真实完成数量见`results/tcp_event_v1/s3a_validation_200/`。正常失败保留；ERROR/中断项续跑，已完成的A/B/C不会重复执行。
-现有HPC包的`commands\run_s3a_validation_200.cmd`默认完成验证和汇总；`audit`仅检查，`summary`仅汇总。解释器和执行目录见包根`README_HPC_CMD.md`，最多56个按实际资源分配的单线程工作进程。当前本地为8核笔记本，无远程连接配置；正式结果尚未在本会话运行。
-
-## 当前训练：S3a-only 3000例HGA-K2与GAT-2
-
-只使用已有0.5m TRAIN，在当前S3a-only下重新执行全部3000例K2搜索，生成75个新监督分片并训练GAT-2。本轮不删除或覆盖历史结果，也不将旧策略结果复用为当前完成记录。
-新输出为`results/tcp_event_v1/hga_k2_0p5m_s3a_teachers/`、`data/gnn_rule_guided/hga_k2_0p5m_s3a/`及`models/tcp_event_v1/gnn_vns_br_hga_k2_0p5m_s3a.pt`。
-现有HPC包使用`commands\run_hga_k2_gat2_s3a.cmd all`，最多56个实际分配的worker/训练线程；`commands\prepare_hga_k2_gat2_s3a_hpc.cmd`直接在现有HPC根目录的commands/project内准备必要文件，不创建嵌套迁移目录。当前正式进度以新教师目录唯一summary.md为准，不重跑已完成六例Pilot或500例验证。
-
+已完成的3000组0.5m TRAIN教师完整保留：全部完成200000有效子代、全部FEASIBLE，四机器人分配、连续合并、路线顺序、方向、Cmax和运行记录仍在。
+教师文件为`results/tcp_event_v1/hga_k2_0p5m_s3a_teachers/teachers*.csv`，参数与教师汇总保留在同目录`summary.md`，供下一阶段直接复用。
+本轮S3a-only的75个正负标签分片、GAT-2模型和逐轮训练指标已清理；200组A/B/C选样与结果、同批六例Pilot输出已清理，原验证集来源的A组HGA结果也不保留。
+原始0.5m TRAIN（3000组）、VALIDATION（500组）、TEST以及0.3m原始排样数据均保留。算法、Python脚本及命令入口保持原样；本阶段只清理派生产物，没有重新运行教师、生成标签、训练、排样或验证。
+现有HPC迁移包的`project`中对应副本按同一范围清理，保留教师与现有原始排样。
 
 ## 文献式候选仲裁与关键阻塞选择（独立50组实测）
 
