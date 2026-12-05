@@ -206,11 +206,10 @@ class SparseGATLayer(nn.Module):
         return output.reshape(len(x), -1) + self.bias
 
 
-class BottleneckGAT(nn.Module):
-    """A shared 1..4-layer encoder and the unchanged scalar ranking head."""
+class RelationalGATEncoder(nn.Module):
+    """Encode task and robot nodes with the same relation-aware layers."""
 
-    def __init__(self, hidden=64, heads=4, *, use_edge_features=True, normalization=FeatureConfig(), gat_layers=2,
-                 with_feasibility=False):
+    def __init__(self, hidden=64, heads=4, *, use_edge_features=True, normalization=FeatureConfig(), gat_layers=2):
         super().__init__()
         if type(gat_layers) is not int or gat_layers not in (1,2,3,4):
             raise ValueError('GAT depth must be 1, 2, 3 or 4')
@@ -223,11 +222,6 @@ class BottleneckGAT(nn.Module):
         # Keep layer1/layer2 names and construction order for old checkpoints.
         for index in range(1,gat_layers+1):
             setattr(self,f'layer{index}',SparseGATLayer(hidden,hidden,heads))
-        self.scorer = nn.Sequential(
-            nn.Linear(4 * hidden + len(ACTION_FEATURES), hidden), nn.ELU(),
-            nn.Linear(hidden, 1))
-        # Opt-in only: old checkpoints keep exactly their original state keys.
-        self.feasibility = nn.Linear(4 * hidden + len(ACTION_FEATURES), 1) if with_feasibility else None
 
     def encode(self, graph):
         if graph.normalization != self.normalization:
@@ -242,6 +236,20 @@ class BottleneckGAT(nn.Module):
         for index in range(1,self.gat_layers+1):
             h = F.elu(getattr(self,f'layer{index}')(h,graph.edges,graph.relations,edge_attr))
         return h
+
+
+class BottleneckGAT(RelationalGATEncoder):
+    """A shared 1..4-layer encoder and the unchanged scalar ranking head."""
+
+    def __init__(self, hidden=64, heads=4, *, use_edge_features=True, normalization=FeatureConfig(), gat_layers=2,
+                 with_feasibility=False):
+        super().__init__(hidden, heads, use_edge_features=use_edge_features,
+                         normalization=normalization, gat_layers=gat_layers)
+        self.scorer = nn.Sequential(
+            nn.Linear(4 * hidden + len(ACTION_FEATURES), hidden), nn.ELU(),
+            nn.Linear(hidden, 1))
+        # Opt-in only: old checkpoints keep exactly their original state keys.
+        self.feasibility = nn.Linear(4 * hidden + len(ACTION_FEATURES), 1) if with_feasibility else None
 
     def action_context(self, graph, embedding):
         members, groups = graph.action_members
@@ -262,6 +270,30 @@ class BottleneckGAT(nn.Module):
 
     def forward(self, graph):
         return self.score(graph, self.encode(graph))
+
+
+def _task_to_robot_edges(graph):
+    is_task = graph.nodes[:, 0].bool()
+    return (graph.relations == EDGE_RELATIONS.index('task_robot')) & is_task[graph.edges[0]]
+
+
+class AssignmentGAT(RelationalGATEncoder):
+    """Predict the four masked robot scores for each unassigned atomic task."""
+
+    def __init__(self, *, normalization=FeatureConfig()):
+        hidden = 64
+        super().__init__(hidden, heads=4, normalization=normalization, gat_layers=2)
+        self.match = nn.Sequential(
+            nn.Linear(2 * hidden + len(EDGE_FEATURES), hidden), nn.ELU(), nn.Linear(hidden, 1))
+
+    def forward(self, graph):
+        embedding = self.encode(graph)
+        pairs = _task_to_robot_edges(graph)
+        tasks, robots = graph.edges[:, pairs]
+        attributes = graph.edge_attr[pairs]
+        # local_graph sorts task-to-robot edges by task, then robot index.
+        scores = self.match(torch.cat((embedding[tasks], embedding[robots], attributes), dim=1)).reshape(-1, 4)
+        return scores.masked_fill(~attributes[:, 0].reshape(-1, 4).bool(), -torch.inf)
 
 
 class ActionMLP(nn.Module):
@@ -1450,6 +1482,13 @@ def local_graph(workspace, state, actions):
         tuple(t.task_id for t in workspace.taskset.tasks),
         tuple(t.source_parent_id for t in workspace.taskset.tasks), workspace.atom_nodes,
         torch.from_numpy(feedback), norm)
+
+
+def initial_assignment_graph(workspace):
+    """Build the graph available before assigning or scheduling any task."""
+    zeros = np.zeros(4)
+    empty = State([()] * 4, [()] * 4, math.inf, zeros, zeros, zeros, [], ScheduleStatus.INFEASIBLE)
+    return local_graph(workspace, empty, ())
 
 
 def ranking_pairs(values, rng, limit=256, *, feasible_only=False):

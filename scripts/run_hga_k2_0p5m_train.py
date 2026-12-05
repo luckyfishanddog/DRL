@@ -12,10 +12,13 @@ import json
 import math
 import os
 from pathlib import Path
+import random
 import signal
 from statistics import mean, median
 import sys
+import tempfile
 import time
+from types import SimpleNamespace
 
 ROOT=Path(__file__).resolve().parents[1]
 sys.path[:0]=[str(ROOT/"src"),str(ROOT/"scripts")]
@@ -38,6 +41,16 @@ LEGACY_VALIDATION_RESULTS=ROOT/"results/tcp_event_v1/hga_k2_0p5m_validation"
 RESULTS=ROOT/"results/tcp_event_v1/hga_k2_0p5m_s3a_teachers"
 LABELS=ROOT/"data/gnn_rule_guided/hga_k2_0p5m_s3a"
 MODEL=ROOT/"models/tcp_event_v1/gnn_vns_br_hga_k2_0p5m_s3a.pt"
+ASSIGNMENT_MODEL=ROOT/"models/tcp_event_v1/gnn_init_vns/assignment.pt"
+ASSIGNMENT_VALIDATION=ROOT/"experiments/gnn_init_vns"
+ASSIGNMENT_METHODS=("B", "C")
+ASSIGNMENT_FIELDS=("layout_id", "atomic_task_count", "seed", "elapsed_s", *ASSIGNMENT_METHODS, "solutions")
+ASSIGNMENT_HGA_FIELDS=(
+    "layout_id", "geometry_seed", "atomic_task_count", "seed", "status", "iterations", "termination_reason",
+    "initialization_feasible", "initial_cmax_s", "native_cmax_s", "initialization_runtime_s", "search_runtime_s",
+    "runtime_s", "reference_calls", "initial_reference_calls", "parameters", "evaluation_policy",
+    "terminal_failure_reason", "solution", "timeline", "error",
+)
 SUMMARY=RESULTS/"summary.md"
 VALIDATION=TRAIN.with_name("validation.jsonl")
 VALIDATION_RESULTS=ROOT/"results/tcp_event_v1/hga_k2_0p5m_s3a_validation"
@@ -255,6 +268,9 @@ def teacher_job(item,environment,*,include_timeline=False,time_limit=math.inf):
             row.update(status="INCOMPLETE",error="not a complete prescribed teacher result")
         if include_timeline:
             row['timeline']=base.json_text(experiment.schedule_record(result.schedule))
+            initial = result.initial_candidate
+            row['initial_cmax_s'] = initial.schedule.cmax if initial is not None and initial.schedule.feasible else ""
+            row['initial_reference_calls'] = result.initial_reference_calls
     except Exception as error:
         row.update(status="ERROR",error=repr(error),runtime_s=time.perf_counter()-started)
     row["worker_peak_rss_mb"]=base.peak_working_set_mb()
@@ -490,6 +506,201 @@ def train_stage(items,threads):
     return checkpoint
 
 
+def _build_assignment_example(job):
+    item, teacher, normalization = job
+    import torch
+    from mrta_search.gnn_vns_br import FixedWorkspace, initial_assignment_graph
+
+    workspace = FixedWorkspace(item['taskset'], CONFIG, normalization=normalization)
+    graph = initial_assignment_graph(workspace)
+    assigned = json.loads(teacher['solution'])['assignments']
+    labels = torch.tensor([assigned[atom] for atom in graph.task_ids], dtype=torch.long)
+    eligible = torch.from_numpy(workspace.numeric.eligible[list(graph.atom_nodes)]).bool()
+    if not len(labels) or ((labels < 0) | (labels >= 4)).any() or not eligible.gather(1, labels[:, None]).all():
+        raise ValueError(f"{item['name']}: invalid teacher robot assignment")
+    # NumPy serialization keeps worker results independent of shared Torch storages.
+    return tuple(tensor.numpy() for tensor in
+                 (graph.nodes, graph.edges, graph.relations, graph.edge_attr, graph.feedback_valid, labels))
+
+
+def _assignment_batch(examples, normalization):
+    import torch
+
+    nodes, edges, relations, attributes, feedback, labels = zip(*examples)
+    shifted_edges = []
+    offset = 0
+    for features, edge in zip(nodes, edges):
+        shifted_edges.append(edge + offset)
+        offset += len(features)
+    graph = SimpleNamespace(
+        nodes=torch.cat(nodes), edges=torch.cat(shifted_edges, dim=1), relations=torch.cat(relations),
+        edge_attr=torch.cat(attributes), feedback_valid=torch.cat(feedback), normalization=normalization,
+    )
+    counts = torch.tensor([len(layout) for layout in labels], dtype=torch.long)
+    return graph, torch.cat(labels), counts
+
+
+def _assignment_loss(model, graph, labels, counts, spatial_weight):
+    import torch
+    from torch.nn import functional as F
+    from mrta_search.gnn_vns_br import EDGE_RELATIONS
+
+    logits = model(graph)
+    groups = torch.arange(len(counts)).repeat_interleave(counts)
+    node_to_task = graph.nodes[:, 0].long().cumsum(0) - 1
+    spatial = graph.relations == EDGE_RELATIONS.index('space_neighbor')
+    source, target = node_to_task[graph.edges[:, spatial]]
+    eligible = logits.ne(-torch.inf)
+    same_owner = labels[source].eq(labels[target])
+    common_robot = (eligible[source] & eligible[target]).any(dim=1)
+    distance_m = graph.edge_attr[spatial].amin(dim=1) * graph.normalization.time_ref * CONFIG.empty_speed
+    weights = (same_owner & common_robot) / (1 + distance_m)
+    probabilities = logits.softmax(dim=1)
+    differences = (probabilities[source] - probabilities[target]).square().sum(dim=1)
+    spatial_groups = groups[source]
+    zeros = logits.new_zeros(len(counts))
+    cross_entropy = F.cross_entropy(logits, labels, reduction='none')
+    classification = zeros.index_add(0, groups, cross_entropy) / counts
+    consistency = (zeros.index_add(0, spatial_groups, weights * differences)
+                   / zeros.index_add(0, spatial_groups, weights).clamp_min(torch.finfo(logits.dtype).tiny))
+    return (classification + spatial_weight * consistency).mean(), logits
+
+
+def _assignment_epoch(model, examples, settings, optimizer=None):
+    import torch
+
+    total_loss, correct, task_count = 0., 0, 0
+    batch_size = settings['batch_size']
+    model.train(optimizer is not None)
+    with torch.set_grad_enabled(optimizer is not None):
+        for start in range(0, len(examples), batch_size):
+            graph, labels, counts = _assignment_batch(examples[start:start + batch_size], model.normalization)
+            loss, logits = _assignment_loss(model, graph, labels, counts, settings['spatial_weight'])
+            if optimizer is not None:
+                optimizer.zero_grad(set_to_none=True)
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 5., error_if_nonfinite=True)
+                optimizer.step()
+            else:
+                correct += int(logits.argmax(dim=1).eq(labels).sum())
+                task_count += len(labels)
+            total_loss += float(loss.detach()) * len(counts)
+    return total_loss / len(examples), correct / task_count if task_count else None
+
+
+def _save_assignment_checkpoint(path, checkpoint):
+    import torch
+
+    payload = io.BytesIO()
+    torch.save(checkpoint, payload)
+    if payload.tell() >= LIMIT:
+        raise ValueError('assignment checkpoint would exceed 100MB')
+    path.parent.mkdir(parents=True, exist_ok=True)
+    stream = tempfile.NamedTemporaryFile(dir=path.parent, suffix='.tmp', delete=False)
+    temporary = Path(stream.name)
+    try:
+        with stream:
+            stream.write(payload.getbuffer())
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def assignment_train_stage(args):
+    """Supervise atomic ownership directly from the saved 0.5m teachers."""
+    import copy
+    import torch
+    from mrta_search.gnn_vns_br import AssignmentGAT
+    from run_gnn_vns_br import _torch_threads, fit_training_normalization
+
+    started = time.perf_counter()
+    print('ASSIGNMENT_READ_TRAIN', str(TRAIN), flush=True)
+    items = load_inputs()
+    if args.assignment_benchmark_layouts is not None:
+        items.sort(key=lambda item: (item['atoms'], item['name']))
+        count = args.assignment_benchmark_layouts
+        items = [items[(2 * i + 1) * len(items) // (2 * count)] for i in range(count)]
+    random.Random(TRAINING_SEED).shuffle(items)
+    held_count = max(1, len(items) // 10)
+    training_items = items[held_count:]
+    normalization = fit_training_normalization(tasksets=[(i['name'], i['taskset']) for i in training_items])
+    benchmark = args.assignment_benchmark_epochs > 0
+    settings = dict(
+        epochs=args.assignment_benchmark_epochs if benchmark else 24, seed=TRAINING_SEED,
+        learning_rate=3.e-4, spatial_weight=.02, batch_size=args.assignment_batch_size,
+        normalization=asdict(normalization), training_layouts=[i['name'] for i in training_items],
+        held_train_layouts=[i['name'] for i in items[:held_count]],
+    )
+    checkpoint = None
+    if not benchmark and ASSIGNMENT_MODEL.exists():
+        checkpoint = torch.load(ASSIGNMENT_MODEL, map_location='cpu', weights_only=True)
+        if checkpoint['settings'] != settings:
+            raise ValueError(f'{ASSIGNMENT_MODEL}: saved training settings differ')
+        if len(checkpoint['history']) == settings['epochs']:
+            print('ASSIGNMENT_MODEL_COMPLETE', str(ASSIGNMENT_MODEL), flush=True)
+            return
+
+    teachers = read_teachers(items)
+    missing = [i['name'] for i in items if teachers.get(i['name'], {}).get('status') != 'FEASIBLE'
+               or teachers[i['name']]['route_available'] != '1']
+    if missing:
+        raise ValueError(f'{len(missing)} usable S3a teachers missing (first layouts: {missing[:5]})')
+    environment = base.resource_info(args.workers)
+    workers = min(base.worker_count(environment), len(items))
+    train_threads = base.resource_info(args.train_threads)['cpu_workers']
+    read_s = time.perf_counter() - started
+    graph_started = time.perf_counter()
+    print('ASSIGNMENT_BUILD_GRAPHS', len(items), 'workers', workers, flush=True)
+    jobs = ((item, teachers[item['name']], normalization) for item in items)
+    if workers == 1:
+        raw_examples = list(map(_build_assignment_example, jobs))
+    else:
+        with ProcessPoolExecutor(max_workers=workers) as pool:
+            raw_examples = list(pool.map(_build_assignment_example, jobs, chunksize=4))
+    examples = [tuple(map(torch.from_numpy, row)) for row in raw_examples]
+    del raw_examples
+    held, training = examples[:held_count], examples[held_count:]
+    timing = dict(read_s=read_s, graph_s=time.perf_counter() - graph_started, graph_workers=workers,
+                  train_threads=train_threads)
+    print('ASSIGNMENT_DATA', base.json_text(dict(layouts=len(examples), train=len(training), holdout=len(held),
+          atoms=sum(len(row[-1]) for row in examples), benchmark=benchmark, **timing)), flush=True)
+
+    torch.manual_seed(TRAINING_SEED)
+    model = AssignmentGAT(normalization=normalization)
+    optimizer = torch.optim.Adam(model.parameters(), lr=settings['learning_rate'])
+    history, best_epoch, best_loss, best_state = [], 0, math.inf, None
+    if checkpoint is not None:
+        model.load_state_dict(checkpoint['last_state_dict'])
+        optimizer.load_state_dict(checkpoint['optimizer_state_dict'])
+        history, best_epoch, best_state = checkpoint['history'], checkpoint['selected_epoch'], checkpoint['state_dict']
+        best_loss = history[best_epoch - 1]['held_loss']
+        print('ASSIGNMENT_RESUME', len(history), flush=True)
+    with _torch_threads(train_threads):
+        for epoch in range(len(history) + 1, settings['epochs'] + 1):
+            order = list(training)
+            random.Random(TRAINING_SEED + epoch).shuffle(order)
+            epoch_started = time.perf_counter()
+            train_loss, _ = _assignment_epoch(model, order, settings, optimizer=optimizer)
+            train_s = time.perf_counter() - epoch_started
+            held_loss, held_accuracy = _assignment_epoch(model, held, settings)
+            if not math.isfinite(held_loss) or not math.isfinite(train_loss):
+                raise RuntimeError(f'nonfinite assignment loss in epoch {epoch}')
+            if held_loss < best_loss:
+                best_epoch, best_loss, best_state = epoch, held_loss, copy.deepcopy(model.state_dict())
+            record = dict(epoch=epoch, train_loss=train_loss, held_loss=held_loss, held_accuracy=held_accuracy,
+                          train_s=train_s, epoch_s=time.perf_counter() - epoch_started)
+            history.append(record)
+            if not benchmark:
+                _save_assignment_checkpoint(ASSIGNMENT_MODEL, dict(
+                    settings=settings, history=history, selected_epoch=best_epoch, state_dict=best_state,
+                    last_state_dict=model.state_dict(), optimizer_state_dict=optimizer.state_dict(),
+                    timing=timing, **dispatch_metadata(),
+                ))
+            print('ASSIGNMENT_EPOCH', base.json_text(record), flush=True)
+    print('ASSIGNMENT_DONE', base.json_text(dict(selected_epoch=best_epoch, total_s=time.perf_counter() - started,
+          output=None if benchmark else str(ASSIGNMENT_MODEL))), flush=True)
+
+
 def write_summary(items,teachers=None,checkpoint=None):
     teachers=read_teachers(items) if teachers is None else teachers
     counts=Counter(row["status"] for row in teachers.values())
@@ -653,6 +864,248 @@ def validation_inputs():
     if {item["geometry_seed"] for item in items}&{row["geometry_seed"] for row in train_rows}:
         raise ValueError("independent VALIDATION repeats a TRAIN geometry seed")
     return items
+
+
+def _assignment_validation_order(items):
+    ordered = sorted(items, key=lambda item: (item['atoms'], item['name']))
+    strata = [experiment._midpoint_sample(ordered[i:i + 50], 5) for i in range(0, 500, 50)]
+    pilot = [item for layer in zip(*strata) for item in layer]
+    used = {item['name'] for item in pilot}
+    return pilot + [item for item in ordered if item['name'] not in used]
+
+
+def _assignment_worker_init():
+    import torch
+    from numba import set_num_threads
+    from mrta_search.gnn_vns_br import AssignmentGAT, FeatureConfig
+
+    global _ASSIGNMENT_MODEL
+    set_num_threads(1)
+    torch.set_num_threads(1)
+    checkpoint = torch.load(ASSIGNMENT_MODEL, map_location='cpu', weights_only=True)
+    _ASSIGNMENT_MODEL = AssignmentGAT(normalization=FeatureConfig(**checkpoint['settings']['normalization']))
+    _ASSIGNMENT_MODEL.load_state_dict(checkpoint['state_dict'])
+    _ASSIGNMENT_MODEL.eval()
+
+
+def _assignment_validation_job(item):
+    from mrta_search.gnn_vns_br import FixedWorkspace
+    from mrta_search.traditional_vns import (
+        initialize_assignment, run_vns, CONVERGENCE_ROUNDS, VNS_ROUNDS, VNS4, VNS6,
+    )
+
+    started = time.perf_counter()
+    workspace = FixedWorkspace(item['taskset'], CONFIG, normalization=_ASSIGNMENT_MODEL.normalization)
+    initial = initialize_assignment(workspace, SEED, _ASSIGNMENT_MODEL)
+    saved = dict(gnn=dict(routes=[[workspace.numeric.ids[n] for n in route] for route in initial.state.routes],
+                          directions=[bits.tolist() for bits in initial.state.bits]))
+    row = dict(layout_id=item['name'], atomic_task_count=item['atoms'], seed=SEED)
+    for group, (method, operators) in zip(ASSIGNMENT_METHODS, (
+            ('GNN-Init + VNS-4 + TCP', VNS4),
+            ('GNN-Init + VNS-6 + TCP', VNS6))):
+        result = run_vns(workspace, initial.state, operators, SEED)
+        start_cmax = initial.state.value if initial.state.feasible else None
+        end_cmax = result.state.value if result.state.feasible else None
+        improvement = 100 * (start_cmax - end_cmax) / start_cmax if start_cmax and end_cmax is not None else None
+        row[group] = experiment.json_text(dict(
+            method=method, initial_source='gnn', initial_status=initial.state.status.value,
+            initial_cmax_s=start_cmax, final_status=result.state.status.value, final_cmax_s=end_cmax,
+            improvement_percent=improvement, iterations=VNS_ROUNDS,
+            **{f'cmax_{n}_s': value for n, value in zip(CONVERGENCE_ROUNDS, result.convergence)},
+            initialization_candidates=initial.candidates, initialization_evaluations=initial.evaluations,
+            repair_evaluations=initial.repair_evaluations, vns_evaluations=result.evaluations,
+            initialization_s=initial.seconds, vns_s=result.seconds, total_s=initial.seconds + result.seconds,
+        ))
+        # These operations are packaged from the winning native call already in memory.
+        schedule = workspace.schedule_result(result.state)
+        solution = experiment.solution_record(workspace.solution(result.state), result.state.bits, CONFIG)
+        solution['timeline'] = [
+            [op.robot_id, op.kind.value, op.start_time, op.end_time, op.start, op.end, op.block_id]
+            for op in schedule.operations
+        ]
+        saved[group] = solution
+    row['elapsed_s'] = time.perf_counter() - started
+    row['solutions'] = experiment.json_text(saved)
+    return row
+
+
+def _assignment_results():
+    complete = {}
+    for stem in ('gnn_vns', 'results'):
+        for row in experiment.read_rows(stem, directory=ASSIGNMENT_VALIDATION):
+            name = row['layout_id']
+            if name in complete or not row.get('solutions') or any(not row.get(g) for g in ASSIGNMENT_METHODS):
+                continue
+            complete[name] = {group: json.loads(row[group]) for group in ASSIGNMENT_METHODS}
+            if stem == 'results':
+                prior = json.loads(row['solutions'])
+                row = {field: row[field] for field in ASSIGNMENT_FIELDS}
+                row['elapsed_s'] = ''
+                row['solutions'] = experiment.json_text({key: prior[key] for key in ('gnn', *ASSIGNMENT_METHODS)})
+                experiment.append_row('gnn_vns', row, directory=ASSIGNMENT_VALIDATION,
+                                      fieldnames=ASSIGNMENT_FIELDS, allow_shards=True)
+    return complete
+
+
+def _assignment_hga_job(item):
+    # Reuse the complete K2 solver and its already returned S3a schedule.
+    with open(os.devnull, 'w') as sink, redirect_stdout(sink):
+        result = teacher_job(item, {}, include_timeline=True)
+    return {field: result.get(field, '') for field in ASSIGNMENT_HGA_FIELDS}
+
+
+def _complete_assignment_hga(row):
+    return (str(row['iterations']) == str(SETTINGS.max_iterations)
+            and row['termination_reason'] == 'ITERATION_LIMIT' and not row['error']
+            and str(row['seed']) == str(SEED)
+            and row['evaluation_policy'] == SCOPE.reference_scheduler_policy_id
+            and base.matching_parameters(row['parameters'], SETTINGS))
+
+
+def _assignment_hga_results():
+    return {
+        row['layout_id']: row for row in experiment.read_rows('hga_k2', directory=ASSIGNMENT_VALIDATION)
+        if _complete_assignment_hga(row)
+    }
+
+
+def _assignment_validation_summary(complete, hga_rows, pilot):
+    from mrta_search.traditional_vns import CONVERGENCE_ROUNDS
+
+    def average(values):
+        present = [v for v in values if v is not None]
+        return f'{mean(present):.2f}' if present else '—'
+
+    metrics = {group: {name: record[group] for name, record in complete.items()} for group in ASSIGNMENT_METHODS}
+    metrics['HGA-K2'] = {}
+    for name, row in hga_rows.items():
+        start = float(row['initial_cmax_s']) if row['initial_cmax_s'] else None
+        end = float(row['native_cmax_s']) if row['native_cmax_s'] else None
+        metrics['HGA-K2'][name] = dict(
+            method='HGA-K2', initial_cmax_s=start, final_cmax_s=end,
+            improvement_percent=100 * (start - end) / start if start and end is not None else None,
+            initialization_s=float(row['initialization_runtime_s']), search_s=float(row['search_runtime_s']),
+            total_s=float(row['runtime_s']),
+        )
+    paired = complete.keys() & hga_rows.keys()
+    labels = {'HGA-K2': 'HGA-K2', 'B': 'B GNN-Init + VNS-4 + TCP', 'C': 'C GNN-Init + VNS-6 + TCP'}
+    text = [
+        '# GNN-Init-VNS 配对验证',
+        '',
+        f'B/C 已完成 {len(complete)}/500 组，HGA-K2 已完成 {len(hga_rows)}/500 组。'
+        f'三组齐备 {len(paired)}/500，首批分层样本三组齐备 {len(pilot & paired)}/50。',
+        'HGA-K2 每例执行 200,000 个有效子代。B/C 共用同一份 GNN 初始解，各运行 1,000 轮 VNS，'
+        '每轮最多 24 次完整 S3a TCP 评价。',
+        '均值取可行例。配对差值取两种方法在同排样均可行的结果。',
+        '',
+        '| 方法 | 初始可行 | 最终可行 | 初始平均 Cmax（秒） | 最终平均 Cmax（秒） | 平均改善率（%） | 平均初始化（秒） | 平均搜索（秒） | 平均总计（秒） |',
+        '|---|---:|---:|---:|---:|---:|---:|---:|---:|',
+    ]
+    for group, label in labels.items():
+        rows = list(metrics[group].values())
+        start = [row['initial_cmax_s'] for row in rows]
+        end = [row['final_cmax_s'] for row in rows]
+        search_field = 'search_s' if group == 'HGA-K2' else 'vns_s'
+        average_fields = [average(row[field] for row in rows) for field in
+                          ('improvement_percent', 'initialization_s', search_field, 'total_s')]
+        text.append(f"| {label} | {sum(v is not None for v in start)}/{len(rows)} | "
+                    f"{sum(v is not None for v in end)}/{len(rows)} | {average(start)} | {average(end)} | "
+                    f"{' | '.join(average_fields)} |")
+    text.extend([
+        '', '| 比较 | 最终共同可行 | 平均最终 Cmax 差值（秒） |',
+        '|---|---:|---:|',
+    ])
+    for reference, trial in (('HGA-K2', 'B'), ('HGA-K2', 'C'), ('B', 'C')):
+        before, after = metrics[reference], metrics[trial]
+        field = 'final_cmax_s'
+        pairs = [after[name][field] - before[name][field] for name in sorted(before.keys() & after.keys())
+                 if before[name][field] is not None and after[name][field] is not None]
+        text.append(f"| {trial} − {reference} | {len(pairs)} | {average(pairs)} |")
+    text.extend([
+        '', '| VNS 轮次 | B 平均 Cmax（可行数） | C 平均 Cmax（可行数） |',
+        '|---|---:|---:|',
+    ])
+    for iteration in CONVERGENCE_ROUNDS:
+        columns = []
+        for group in ASSIGNMENT_METHODS:
+            viable = [record[group][f'cmax_{iteration}_s'] for record in complete.values()
+                      if record[group][f'cmax_{iteration}_s'] is not None]
+            columns.append(f'{average(viable)} ({len(viable)})')
+        text.append(f"| {iteration} | {' | '.join(columns)} |")
+    text.extend([
+        '',
+        'gnn_vns CSV 每行保存同一排样的 B/C 指标、共用初始解和两组最终解。时间线每项依次为机器人编号、'
+        '操作类型、开始秒数、结束秒数、起点坐标、终点坐标和关联作业。hga_k2 CSV 独立保存 HGA-K2 的结果及时间线。',
+        '',
+    ])
+    experiment.write_text(ASSIGNMENT_VALIDATION / 'summary.md', '\n'.join(text))
+
+
+def _run_assignment_jobs(pending, pilot, workers, initializer, job, save):
+    if not pending:
+        return
+    workers = min(base.worker_count(base.resource_info(workers)), len(pending))
+    print('ASSIGNMENT_PENDING', job.__name__, len(pending), 'layouts', workers, 'workers', flush=True)
+    if workers == 1:
+        initializer()
+        for item in pending:
+            save(job(item))
+        return
+    batches = ([item for item in pending if item['name'] in pilot],
+               [item for item in pending if item['name'] not in pilot])
+    with ProcessPoolExecutor(max_workers=workers, initializer=initializer) as pool:
+        for batch in batches:
+            remaining = iter(batch[workers:])
+            active = {pool.submit(job, item) for item in batch[:workers]}
+            while active:
+                ready, active = wait(active, return_when=FIRST_COMPLETED)
+                for future in ready:
+                    save(future.result())
+                    item = next(remaining, None)
+                    if item is not None:
+                        active.add(pool.submit(job, item))
+
+
+def assignment_validation_stage(cases, workers, phase):
+    ASSIGNMENT_VALIDATION.mkdir(parents=True, exist_ok=True)
+    ordered = _assignment_validation_order(validation_inputs())
+    pilot = {item['name'] for item in ordered[:50]}
+    complete = _assignment_results()
+    hga_rows = _assignment_hga_results()
+    started = time.perf_counter()
+
+    def save_gnn(row):
+        experiment.append_row('gnn_vns', row, directory=ASSIGNMENT_VALIDATION,
+                              fieldnames=ASSIGNMENT_FIELDS, allow_shards=True)
+        groups = {group: json.loads(row[group]) for group in ASSIGNMENT_METHODS}
+        complete[row['layout_id']] = groups
+        print('ASSIGNMENT_VNS_SAVED', row['layout_id'], len(complete), round(row['elapsed_s'], 2),
+              experiment.json_text({g: [r['initial_cmax_s'], r['final_cmax_s'], r['vns_evaluations']]
+                                    for g, r in groups.items()}), flush=True)
+
+    def save_hga(row):
+        experiment.append_row('hga_k2', row, directory=ASSIGNMENT_VALIDATION,
+                              fieldnames=ASSIGNMENT_HGA_FIELDS, allow_shards=True)
+        if _complete_assignment_hga(row):
+            hga_rows[row['layout_id']] = row
+        print('ASSIGNMENT_HGA_SAVED', row['layout_id'], len(hga_rows), row['iterations'], row['status'],
+              row['native_cmax_s'], row['error'], flush=True)
+
+    selected = ordered[:cases]
+    try:
+        if phase in ('gnn', 'all'):
+            pending = [item for item in selected if item['name'] not in complete]
+            _run_assignment_jobs(pending, pilot, workers, _assignment_worker_init, _assignment_validation_job, save_gnn)
+        if phase in ('hga', 'all'):
+            pending = [item for item in selected if item['name'] not in hga_rows]
+            _run_assignment_jobs(pending, pilot, workers, base.worker_init, _assignment_hga_job, save_hga)
+            if any(item['name'] not in hga_rows for item in selected):
+                raise RuntimeError('incomplete HGA-K2 layouts remain in the saved output')
+    finally:
+        _assignment_validation_summary(complete, hga_rows, pilot)
+    print('ASSIGNMENT_VALIDATION_COMPLETE', 'GNN pairs', len(complete), 'HGA-K2 layouts', len(hga_rows),
+          'wall_s', round(time.perf_counter() - started, 2),
+          str(ASSIGNMENT_VALIDATION), flush=True)
 
 
 def validation_row(item,depth,environment):
@@ -1362,12 +1815,33 @@ def s3a_pilot(workers):
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--stage",choices=("audit","teachers","labels","train","summary","all",
-        "train-depths","validate","validation-summary","depth-audit","depth-all","s3a-pilot","prepare-hpc"),default="audit")
+        "train-depths","validate","validation-summary","depth-audit","depth-all","s3a-pilot","prepare-hpc",
+        "assignment-train","assignment-validate"),default="audit")
     parser.add_argument("--workers",type=int,default=56)
     parser.add_argument("--train-threads",type=int,default=56)
     parser.add_argument("--hpc-directory",type=Path,help="HPC root containing commands/project; used only by prepare-hpc")
+    parser.add_argument("--assignment-batch-size", type=int, default=8, help="layouts per assignment training batch")
+    parser.add_argument("--assignment-benchmark-epochs", type=int, default=0, help="time training without saving a model")
+    parser.add_argument("--assignment-benchmark-layouts", type=int, help="sample by task count for an assignment benchmark")
+    parser.add_argument("--assignment-validation-cases", type=int, default=50,
+                        help="complete this many paired layouts, up to all 500, reusing saved layouts")
+    parser.add_argument("--assignment-validation-phase", choices=("all","gnn","hga","summary"), default="all",
+                        help="run the GNN VNS pair, the full HGA-K2 group, or summarize saved results")
     args=parser.parse_args()
     base.cpu_limit(args.workers);base.cpu_limit(args.train_threads)
+    if args.stage == "assignment-validate":
+        if not 1 <= args.assignment_validation_cases <= 500:
+            parser.error("assignment validation cases must be in 1..500")
+        assignment_validation_stage(args.assignment_validation_cases, args.workers, args.assignment_validation_phase)
+        return 0
+    if args.stage == "assignment-train":
+        if args.assignment_batch_size < 1 or args.assignment_benchmark_epochs < 0:
+            parser.error("assignment batch size must be positive and benchmark epochs must be nonnegative")
+        if args.assignment_benchmark_layouts is not None and (
+                not args.assignment_benchmark_epochs or not 2 <= args.assignment_benchmark_layouts <= 3000):
+            parser.error("assignment benchmark layouts must be in 2..3000 and require benchmark epochs")
+        assignment_train_stage(args)
+        return 0
     if args.stage=="prepare-hpc":
         if args.hpc_directory is None:parser.error("prepare-hpc requires --hpc-directory")
         prepare_hpc_package(args.hpc_directory);return 0
