@@ -7,20 +7,20 @@ S3a-only直接仲裁，无S2-first/S2回退/S3b；SD=3.5m、DD=3.0m及连续操�
 
 ## 教师结果
 
-完整200000有效子代：0/3000；可行 0；死锁 0；可行率 尚无完整结果。
-完整结果状态计数：{}；ERROR/INCOMPLETE不计完成，恢复时补算。
-完整路线可用 0；已完成但没有完整路线 0。
-教师总运行时间：尚无完整结果；累计 0.000s（各排样累计，不是并行墙钟时间）。
-可行原生Cmax：尚无完整结果；失败Cmax为空。
-实际教师worker数：[]；环境和计时口径保留在CSV中。
+完整200000有效子代：3000/3000；可行 3000；死锁 0；可行率 100.00%。
+完整结果状态计数：{"FEASIBLE":3000}；ERROR/INCOMPLETE不计完成，恢复时补算。
+完整路线可用 3000；已完成但没有完整路线 0。
+教师总运行时间：均值 1033.997s，中位数 902.199s；累计 3101992.272s（各排样累计，不是并行墙钟时间）。
+可行原生Cmax：均值 6093.999s，中位数 5957.135s；失败Cmax为空。
+实际教师worker数：[56]；环境和计时口径保留在CSV中。
 original、shortest=False、mu=20、lambda=10、alpha=20、200000有效子代、累计VND TCP cap=2；time_limit=inf、checkpoints=()、certify=False。
 使用已有solution_record保存四机器人路线、分配和方向；复用HGA最后原生数组，不追加最终调度或独立认证。
 
 ## 监督标签
 
-有效分片 0/75，每40个排样一片，单文件小于100MB；已保存 0/3000 排样记录。
-实际标签worker数：[]；跨分片最多56任务并发，每worker内Torch/Numba/BLAS单线程。
-标签与状态计数：{}。
+有效分片 75/75，每40个排样一片，单文件小于100MB；已保存 3000/3000 排样记录。
+实际标签worker数：[56]；跨分片最多56任务并发，每worker内Torch/Numba/BLAS单线程。
+标签与状态计数：{"states":6000,"pairs":1531527,"FEASIBLE":643879,"DEADLOCK":616091,"INFEASIBLE":141450,"NUMERIC_FAILURE":0,"native_evaluations":1399288,"structural_actions_masked":0}。
 没有候选标签的排样 0：[]。
 有完整教师路线时使用原始状态及最多1个受控局部扰动，沿用现有M1-M6动作与缓存。结构非法动作先屏蔽。
 FEASIBLE=1，DEADLOCK/INFEASIBLE=0，NUMERIC_FAILURE=-1且排除损失；仅在两个FEASIBLE候选之间根据真实Cmax建立排序对。
@@ -30,7 +30,11 @@ FEASIBLE=1，DEADLOCK/INFEASIBLE=0，NUMERIC_FAILURE=-1且排除损失；仅在�
 
 节点/机器人12维、边4维、动作16维、7种关系；两层GAT，hidden=64，heads=4，原有双头BCE+Pairwise。
 完整layout_id固定划分2400训练/600内部留出，seed=20261126、Adam lr=3e-4、24轮；类别权重只用训练子集。
-训练尚未完成，无正式训练损失、内部留出指标或新checkpoint。
+已完成 24轮，最佳epoch=24，实际Torch线程=56，训练耗时=1735.837s。
+最佳epoch指标：{"epoch":24,"train_loss":0.8187221990401546,"train_feasibility_loss":0.45871376993445057,"train_rank_loss":0.3600084286959221,"held_train_loss":0.8296144032478332,"held_feasibility_loss":0.4632210829357306,"held_rank_loss":0.3663933210385342,"held_feasibility_accuracy":0.8027192313828373,"held_precision":0.7829019946927458,"held_recall":0.798399112138166,"held_f1":0.7905746157435983,"held_pair_accuracy":0.8321578354738165,"held_label_count":282065,"held_pair_count":306395,"max_gradient_norm":4.682534217834473}。
+有标签训练/留出排样：2400/600。
+模型：models/tcp_event_v1/gnn_vns_br_hga_k2_0p5m_s3a.pt；288478字节，保存后已重载验证。
+完整逐轮指标见同目录training.csv；内部留出只反映监督拟合，不代表优于HGA-K2。
 
 ## 输出与恢复
 
