@@ -1,9 +1,8 @@
-"""Run the original WAG+VNS on the shared 50-layout S3a validation cohort."""
+"""Run the original WAG+VNS on the shared S3a validation or TEST cohort."""
 from __future__ import annotations
 
 import argparse
 from collections import Counter
-from concurrent.futures import ProcessPoolExecutor, as_completed
 import csv
 from dataclasses import asdict
 from itertools import islice
@@ -69,14 +68,14 @@ def solve_layout(item):
     )
 
 
-def summarize(rows, cohort):
+def summarize(rows, cohort, dataset=pipeline.VALIDATION):
     failures = Counter(row['failure_reason'] for row in rows if row['failure_reason'])
     feasible = [row for row in rows if int(row['final_feasible'])]
     total = len(rows)
     initialized = sum(int(row['initial_feasible']) for row in rows)
     deadlocks = failures['dispatch_deadlock']
     return dict(
-        dataset=str(pipeline.VALIDATION.relative_to(pipeline.ROOT)), cohort=cohort,
+        dataset=str(dataset.relative_to(pipeline.ROOT)), cohort=cohort,
         scheduler=pipeline.SCOPE.reference_scheduler_policy_id, scope=pipeline.SCOPE.scope_id,
         scientific_configuration=pipeline.CONFIG.configuration_id, seed=pipeline.SEED,
         wag_settings=asdict(SETTINGS), init_mode='original', initialization_only=False, certify=False,
@@ -96,30 +95,46 @@ def summarize(rows, cohort):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--split', choices=('validation', 'test'), default='validation')
     parser.add_argument('--workers', type=int, default=min(os.cpu_count() or 1, 4))
     args = parser.parse_args()
-    if args.workers < 1:
-        parser.error('--workers must be positive')
+    if not 1 <= args.workers <= 56:
+        parser.error('--workers must be in 1..56')
 
-    items, cohort = validation_sample()
+    if args.split == 'test':
+        dataset, output, stem = pipeline.TEST, pipeline.TEST_BASELINES, 'wag_vns_s3a'
+        items = pipeline.load_inputs(dataset, expected_count=500)
+        cohort = 'all 500 TEST layouts'
+        fields = (*FIELDS, 'runtime_environment')
+        summary_name = f'{stem}_summary.json'
+    else:
+        dataset, output, stem = pipeline.VALIDATION, OUTPUT, 'results'
+        items, cohort = validation_sample()
+        fields, summary_name = FIELDS, 'summary.json'
     names = {item['name'] for item in items}
     experiment = pipeline.experiment
-    rows = {row['layout_id']: row for row in experiment.read_rows('results', directory=OUTPUT)
+    rows = {row['layout_id']: row for row in experiment.read_rows(stem, directory=output)
             if row['layout_id'] in names}
     pending = [item for item in items if item['name'] not in rows]
-    if pending:
-        workers = min(args.workers, len(pending))
-        print('WAG_VALIDATION', 'layouts', len(items), 'pending', len(pending), 'workers', workers, flush=True)
-        with ProcessPoolExecutor(max_workers=workers) as pool:
-            for completed in as_completed(pool.submit(solve_layout, item) for item in pending):
-                row = completed.result()
-                experiment.append_row('results', row, directory=OUTPUT, fieldnames=FIELDS)
-                rows[row['layout_id']] = row
-                print('WAG_SAVED', len(rows), '/', len(items), row['layout_id'],
-                      row['iterations'], row['final_cmax_s'], row['failure_reason'], flush=True)
+    provenance = None
+    if pending and args.split == 'test':
+        environment = pipeline.base.resource_info(args.workers)
+        provenance = experiment.json_text({key: environment[key] for key in
+                                           ('hostname', 'cpu_model', 'threads_per_worker')})
 
-    report = json.dumps(summarize(list(rows.values()), cohort), indent=2, ensure_ascii=False, allow_nan=False)
-    experiment.write_text(OUTPUT / 'summary.json', report + '\n')
+    def save(row):
+        if provenance is not None:
+            row['runtime_environment'] = provenance
+        experiment.append_row(stem, row, directory=output, fieldnames=fields)
+        rows[row['layout_id']] = row
+        print('WAG_SAVED', len(rows), '/', len(items), row['layout_id'],
+              row['iterations'], row['final_cmax_s'], row['failure_reason'], flush=True)
+
+    print('WAG_S3A', args.split, 'layouts', len(items), 'pending', len(pending), flush=True)
+    pipeline._run_assignment_jobs(pending, set(), args.workers, None, solve_layout, save)
+    report = json.dumps(summarize(list(rows.values()), cohort, dataset), indent=2,
+                        ensure_ascii=False, allow_nan=False)
+    experiment.write_text(output / summary_name, report + '\n')
     print(report, flush=True)
 
 
