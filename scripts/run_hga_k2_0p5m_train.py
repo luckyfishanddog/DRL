@@ -47,6 +47,8 @@ ASSIGNMENT_MODEL=ROOT/"models/tcp_event_v1/gnn_init_vns/assignment.pt"
 ASSIGNMENT_VALIDATION=ROOT/"experiments/gnn_init_vns"
 ASSIGNMENT_DEPTH_RESULTS=ROOT/"experiments/gnn_depth_sensitivity"
 ASSIGNMENT_DEPTHS=(1, 3, 4)
+ASSIGNMENT_TEST_RESULTS=ROOT/"experiments/test_gnn_init_vns"
+ASSIGNMENT_TEST_DEPTHS=(3, 2)
 TEST_BASELINES=ROOT/"experiments/test_baselines"
 HYBRID_RESULTS="hybrid_vns_4"
 HYBRID_FIELDS=(
@@ -63,6 +65,7 @@ ASSIGNMENT_DEPTH_FIELDS=(
     "initialization_candidates", "initialization_evaluations", "repair_evaluations", "vns_evaluations",
     "initialization_s", "vns_s", "total_s", "solution",
 )
+ASSIGNMENT_TEST_FIELDS=(*ASSIGNMENT_DEPTH_FIELDS, "runtime_environment", "error")
 ASSIGNMENT_HGA_FIELDS=(
     "layout_id", "geometry_seed", "atomic_task_count", "seed", "status", "iterations", "termination_reason",
     "initialization_feasible", "initial_cmax_s", "native_cmax_s", "initialization_runtime_s", "search_runtime_s",
@@ -1136,7 +1139,7 @@ def _assignment_validation_summary(complete, hga_rows, pilot):
     experiment.write_text(ASSIGNMENT_VALIDATION / 'summary.md', '\n'.join(text))
 
 
-def _run_assignment_jobs(pending, pilot, workers, initializer, job, save, *, threaded=False):
+def _run_assignment_jobs(pending, pilot, workers, initializer, job, save, *, threaded=False, initargs=()):
     if not pending:
         return
     environment = base.resource_info(workers)
@@ -1144,14 +1147,14 @@ def _run_assignment_jobs(pending, pilot, workers, initializer, job, save, *, thr
     print('ASSIGNMENT_PENDING', job.__name__, len(pending), 'layouts', workers, 'workers', flush=True)
     if workers == 1:
         if initializer is not None:
-            initializer()
+            initializer(*initargs)
         for item in pending:
             save(job(item))
         return
     batches = ([item for item in pending if item['name'] in pilot],
                [item for item in pending if item['name'] not in pilot])
     executor = ThreadPoolExecutor if threaded else ProcessPoolExecutor
-    with executor(max_workers=workers, initializer=initializer) as pool:
+    with executor(max_workers=workers, initializer=initializer, initargs=initargs) as pool:
         for batch in batches:
             remaining = iter(batch[workers:])
             active = {pool.submit(job, item) for item in batch[:workers]}
@@ -1233,27 +1236,41 @@ def _assignment_depth_reference(items):
     return results
 
 
-def _assignment_depth_worker_init():
+def _assignment_depth_worker_init(depths=ASSIGNMENT_DEPTHS):
     import torch
     from numba import set_num_threads
 
     global _ASSIGNMENT_DEPTH_MODELS
     set_num_threads(1)
     torch.set_num_threads(1)
-    _ASSIGNMENT_DEPTH_MODELS = {depth: _load_assignment_model(depth) for depth in ASSIGNMENT_DEPTHS}
+    if depths == ASSIGNMENT_TEST_DEPTHS and torch.get_num_interop_threads() != 1:
+        torch.set_num_interop_threads(1)
+    _ASSIGNMENT_DEPTH_MODELS = {depth: _load_assignment_model(depth) for depth in depths}
 
 
-def _assignment_depth_validation_job(item):
+def _assignment_depth_job(item, split):
     from mrta_search.traditional_vns import VNS6
 
     depth = item['gat_layers']
     workspace, initial, start = _assignment_start(item, _ASSIGNMENT_DEPTH_MODELS[depth])
     metrics, solution = _assignment_vns_result(workspace, initial, VNS6, 'GNN-Init + VNS-6 + TCP')
     return dict(
-        split='validation', layout_id=item['name'], geometry_seed=item['geometry_seed'],
+        split=split, layout_id=item['name'], geometry_seed=item['geometry_seed'],
         atomic_task_count=item['atoms'], gat_layers=depth, seed=SEED, evaluation_policy=SCOPE.reference_scheduler_policy_id,
         **metrics, solution=experiment.json_text(dict(gnn=start, final=solution)),
     )
+
+
+def _assignment_depth_validation_job(item):
+    return _assignment_depth_job(item, 'validation')
+
+
+def _matches_assignment_vns6_result(row, item, depth, split):
+    return (row['split'] == split and int(row['gat_layers']) == depth and int(row['seed']) == SEED
+            and int(row['geometry_seed']) == item['geometry_seed']
+            and int(row['atomic_task_count']) == item['atoms']
+            and row['evaluation_policy'] == SCOPE.reference_scheduler_policy_id
+            and bool(row['solution']) and _complete_assignment_vns6(row))
 
 
 def _read_assignment_depth_results(items):
@@ -1262,12 +1279,8 @@ def _read_assignment_depth_results(items):
     for row in experiment.read_rows('results', directory=ASSIGNMENT_DEPTH_RESULTS):
         name, depth = row['layout_id'], int(row['gat_layers'])
         item = cohort.get(name)
-        if (item is None or depth not in ASSIGNMENT_DEPTHS or row['split'] != 'validation'
-                or int(row['seed']) != SEED or int(row['geometry_seed']) != item['geometry_seed']
-                or int(row['atomic_task_count']) != item['atoms']
-                or row['evaluation_policy'] != SCOPE.reference_scheduler_policy_id):
-            continue
-        if row['solution'] and _complete_assignment_vns6(row):
+        if item is not None and depth in ASSIGNMENT_DEPTHS and _matches_assignment_vns6_result(
+                row, item, depth, 'validation'):
             complete[depth, name] = {key: value for key, value in row.items() if key != 'solution'}
     return complete
 
@@ -1421,10 +1434,8 @@ def _hga_k2_test_summary(total, complete, latest, batches, wall_s):
     experiment.write_text(TEST_BASELINES/'hga_k2_summary.md', '\n'.join(lines))
 
 
-def hga_k2_test_stage(workers):
-    items = load_inputs(TEST, expected_count=None)
+def _read_hga_k2_test_results(items):
     cohort = {item['name']: item for item in items}
-    TEST_BASELINES.mkdir(parents=True, exist_ok=True)
     complete, latest, batches = {}, {}, {}
     for row in experiment.read_rows('hga_k2', directory=TEST_BASELINES):
         name = row['layout_id']
@@ -1438,7 +1449,13 @@ def hga_k2_test_stage(workers):
             complete[name] = row
         batch = row['batch_started_ns']
         batches[batch] = max(batches.get(batch, 0.), float(row['batch_elapsed_s']))
+    return complete, latest, batches
 
+
+def hga_k2_test_stage(workers):
+    items = load_inputs(TEST, expected_count=None)
+    TEST_BASELINES.mkdir(parents=True, exist_ok=True)
+    complete, latest, batches = _read_hga_k2_test_results(items)
     pending = [item for item in items if item['name'] not in complete]
     started_ns = time.time_ns()
     started = time.perf_counter()
@@ -1464,6 +1481,148 @@ def hga_k2_test_stage(workers):
     if len(complete) != len(items):
         raise RuntimeError('HGA-K2 TEST has unfinished layouts in the saved result directory')
     print('HGA_K2_TEST_COMPLETE', len(complete), str(TEST_BASELINES), flush=True)
+
+
+def _assignment_test_job(item):
+    try:
+        return _assignment_depth_job(item, 'test') | dict(error='')
+    except Exception as error:
+        return dict.fromkeys(ASSIGNMENT_TEST_FIELDS, '') | dict(
+            split='test', layout_id=item['name'], geometry_seed=item['geometry_seed'],
+            atomic_task_count=item['atoms'], gat_layers=item['gat_layers'], seed=SEED,
+            evaluation_policy=SCOPE.reference_scheduler_policy_id, final_status='ERROR', error=repr(error),
+        )
+
+
+def _read_assignment_test_results(items):
+    cohort = {item['name']: item for item in items}
+    complete = {}
+    for depth in ASSIGNMENT_TEST_DEPTHS:
+        for row in experiment.read_rows(f'gat{depth}_vns6', directory=ASSIGNMENT_TEST_RESULTS):
+            name = row['layout_id']
+            item = cohort.get(name)
+            if item is not None and not row.get('error') and _matches_assignment_vns6_result(row, item, depth, 'test'):
+                complete[depth, name] = {key: value for key, value in row.items() if key != 'solution'}
+    return complete
+
+
+def _assignment_test_summary(total, complete, hga_rows):
+    from mrta_search.traditional_vns import CONVERGENCE_ROUNDS
+
+    def numbers(rows, field):
+        return [float(row[field]) for row in rows if row[field] not in ('', None)]
+
+    def display(values, statistic=mean):
+        return f'{statistic(values):.2f}' if values else '—'
+
+    def rate(count):
+        return f'{count}/{total} ({count / total:.1%})'
+
+    labels = {0: 'HGA-K2', 2: 'GAT-2 + VNS-6', 3: 'GAT-3 + VNS-6'}
+    by_method = {
+        0: {name: dict(
+            initial_cmax_s=row['initial_cmax_s'], final_cmax_s=row['native_cmax_s'],
+            initialization_s=row['initialization_runtime_s'], vns_s=row['search_runtime_s'], total_s=row['runtime_s'],
+        ) for name, row in hga_rows.items()},
+        **{depth: {name: row for (g, name), row in complete.items() if depth == g} for depth in ASSIGNMENT_TEST_DEPTHS},
+    }
+    lines = [
+        '# GAT-3 与 GAT-2 独立 TEST',
+        '',
+        f'两组 GNN 各以 {total} 个 TEST 排样为分母。当前保存 {len(complete)}/{2 * total} 条完整结果。'
+        'HGA-K2 使用同一批排样的历史 TEST 记录。',
+        'Cmax 按可行解统计，时间按各组已完成排样统计。GNN 各运行 1,000 轮 VNS-6，每轮至多 24 次完整 TCP 评价。',
+        '',
+        '| 方法 | 完成数 | 初始可行率 | 最终可行率 | 初始平均 Cmax | 最终平均 Cmax | 最终 Cmax 中位数 | '
+        '最终 Cmax 总体标准差 | 平均初始化 | 平均搜索 | 平均在线耗时 |',
+        '|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|',
+    ]
+    for depth, rows in by_method.items():
+        initial = numbers(rows.values(), 'initial_cmax_s')
+        final = numbers(rows.values(), 'final_cmax_s')
+        timing = [display(numbers(rows.values(), field)) for field in ('initialization_s', 'vns_s', 'total_s')]
+        lines.append(
+            f'| {labels[depth]} | {len(rows)}/{total} | {rate(len(initial))} | {rate(len(final))} | '
+            f'{display(initial)} | {display(final)} | {display(final, median)} | {display(final, pstdev)} | '
+            f'{" | ".join(timing)} |'
+        )
+    environments = Counter()
+    for row in complete.values():
+        info = json.loads(row['runtime_environment'])
+        environments[info['hostname'], info['cpu_model']] += 1
+    lines.extend(['', 'Cmax 和耗时单位均为秒。HGA-K2 耗时取自原 TEST 实验，GNN 耗时随记录保存运行环境。'])
+    for (host, cpu), count in sorted(environments.items()):
+        lines.append(f'- {host}（{cpu.strip()}）贡献 {count} 条 GNN 计时记录。')
+    lines.extend([
+        '', '收敛表各单元格为平均 Cmax（秒）和可行排样数。', '',
+        '| VNS 轮次 | GAT-3 + VNS-6 | GAT-2 + VNS-6 |',
+        '|---:|---:|---:|',
+    ])
+    for iteration in CONVERGENCE_ROUNDS:
+        result = [numbers(by_method[g].values(), f'cmax_{iteration}_s') for g in ASSIGNMENT_TEST_DEPTHS]
+        lines.append(f'| {iteration} | ' + ' | '.join(f'{display(x)} / {len(x)}' for x in result) + ' |')
+    lines.extend([
+        '',
+        '配对只使用同一排样上双方均可行的结果。平均改善率按每例相对对照组的 Cmax 降幅计算，平局容差为 1e-8 秒。',
+        '',
+        '| 方法 | 对照 | 共同可行 | 胜 | 平 | 负 | 平均 Cmax 改善率（%） |',
+        '|---|---|---:|---:|---:|---:|---:|',
+    ])
+    for depth, reference in ((3, 2), (3, 0), (2, 0)):
+        candidate, baseline = by_method[depth], by_method[reference]
+        improvements = []
+        win = tie = loss = 0
+        for name in sorted(candidate.keys() & baseline.keys()):
+            a, b = candidate[name]['final_cmax_s'], baseline[name]['final_cmax_s']
+            if a in ('', None) or b in ('', None):
+                continue
+            a, b = float(a), float(b)
+            delta = b - a
+            improvements.append(100 * delta / b)
+            tie += abs(delta) <= 1.e-8
+            win += delta > 1.e-8
+            loss += delta < -1.e-8
+        lines.append(f'| {labels[depth]} | {labels[reference]} | {len(improvements)} | '
+                     f'{win} | {tie} | {loss} | {display(improvements)} |')
+    experiment.write_text(ASSIGNMENT_TEST_RESULTS/'summary.md', '\n'.join(lines) + '\n')
+
+
+def assignment_test_stage(workers, pilot=False):
+    items = load_inputs(TEST, expected_count=500)
+    hga_rows, _, _ = _read_hga_k2_test_results(items)
+    if len(hga_rows) != len(items):
+        raise ValueError('the saved HGA-K2 TEST results do not cover the current TEST')
+    gat2 = _read_assignment_checkpoint(_assignment_depth_model_path(2), 2)
+    gat3 = _read_assignment_checkpoint(_assignment_depth_model_path(3), 3, gat2['settings'])
+    if any(len(ck['history']) != ck['settings']['epochs'] or not matches_dispatch_metadata(ck) for ck in (gat2, gat3)):
+        raise ValueError('TEST requires completed AssignmentGAT models using the current S3a configuration')
+
+    ASSIGNMENT_TEST_RESULTS.mkdir(parents=True, exist_ok=True)
+    complete = _read_assignment_test_results(items)
+    selected = [min(items, key=lambda item: (item['atoms'], item['name']))] if pilot else items
+    pending = [item | dict(gat_layers=depth) for item in selected for depth in ASSIGNMENT_TEST_DEPTHS
+               if (depth, item['name']) not in complete]
+    print('ASSIGNMENT_TEST', len(items), 'layouts', len(complete), 'saved', len(pending), 'pending', flush=True)
+    environment = base.resource_info(workers)
+    provenance = experiment.json_text({key: environment[key] for key in ('hostname', 'cpu_model', 'threads_per_worker')})
+
+    def save(row):
+        depth, name = row['gat_layers'], row['layout_id']
+        row['runtime_environment'] = provenance
+        experiment.append_row(f'gat{depth}_vns6', row, directory=ASSIGNMENT_TEST_RESULTS,
+                              fieldnames=ASSIGNMENT_TEST_FIELDS, allow_shards=True)
+        if not row['error'] and _complete_assignment_vns6(row):
+            complete[depth, name] = {key: value for key, value in row.items() if key != 'solution'}
+        print('ASSIGNMENT_TEST_SAVED', depth, name, row['final_status'], row['final_cmax_s'], row['error'], flush=True)
+
+    try:
+        _run_assignment_jobs(pending, set(), workers, _assignment_depth_worker_init, _assignment_test_job,
+                             save, initargs=(ASSIGNMENT_TEST_DEPTHS,))
+    finally:
+        _assignment_test_summary(len(items), complete, hga_rows)
+    if any((depth, item['name']) not in complete for item in selected for depth in ASSIGNMENT_TEST_DEPTHS):
+        raise RuntimeError('GNN TEST has unfinished layouts in the saved result directory')
+    print('ASSIGNMENT_TEST_COMPLETE', len(complete), str(ASSIGNMENT_TEST_RESULTS), flush=True)
 
 
 def _hybrid_sources(items):
@@ -2374,7 +2533,8 @@ def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--stage",choices=("audit","teachers","labels","train","summary","all",
         "train-depths","validate","validation-summary","depth-audit","depth-all","s3a-pilot","prepare-hpc",
-        "assignment-train","assignment-validate","hybrid-validate","assignment-depth-sensitivity","hga-k2-test"),
+        "assignment-train","assignment-validate","hybrid-validate","assignment-depth-sensitivity","hga-k2-test",
+        "assignment-test"),
         default="audit")
     parser.add_argument("--workers",type=int,default=56)
     parser.add_argument("--train-threads",type=int,default=56)
@@ -2387,8 +2547,13 @@ def main():
     parser.add_argument("--assignment-validation-phase", choices=("all","gnn","hga","summary"), default="all",
                         help="run the GNN VNS pair, the full HGA-K2 group, or summarize saved results")
     parser.add_argument("--hybrid-cases", type=int, default=500, help="number of saved GNN starts to run with Hybrid-VNS-4")
+    parser.add_argument("--assignment-test-pilot", action="store_true",
+                        help="run both GAT depths on the smallest TEST layout and retain the full results")
     args=parser.parse_args()
     base.cpu_limit(args.workers);base.cpu_limit(args.train_threads)
+    if args.stage == "assignment-test":
+        assignment_test_stage(args.workers, pilot=args.assignment_test_pilot)
+        return 0
     if args.stage == "assignment-depth-sensitivity":
         assignment_depth_sensitivity_stage(args.workers, args.train_threads)
         return 0

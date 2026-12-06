@@ -1830,8 +1830,17 @@ def _evaluate_routed_assignment(
     evaluator.accounting.cheap_candidate_operations += factorial_calls
     native = (getattr(evaluator, 'candidate_evaluator', None) is priority_schedule
               and not evaluator.certify)
+    tcp = scientific_config.tcp_constraints
+    fixed = fixed_patterns(assignment.patterns)
+    fixed_blocks = block_map(assignment, scientific_config) if fixed and (native or tcp) else None
+    # S3a can shorten travel by reordering jobs. Only processing time is
+    # order-independent, and fixed ownership preserves the merged jobs.
+    processing_bound = 0.0
+    if tcp and fixed:
+        processing_bound = max(sum(scientific_config.process_time(fixed_blocks[b].length)
+                                   for b in route.block_ids) for route in assignment.routes)
+    native_code = np.empty(1, np.int64) if native and tcp else None
     if native:
-        fixed = fixed_patterns(assignment.patterns)
         if not hasattr(evaluator, '_wag_native_contexts'):
             evaluator._wag_native_contexts = {}
         # Fixed patterns retain the atoms while job geometry depends on owners.
@@ -1840,7 +1849,7 @@ def _evaluate_routed_assignment(
         # retaining a full numeric table per ownership would waste memory.
         context = None if fixed else evaluator._wag_native_contexts.get(assignment.patterns)
         if context is None:
-            source_blocks = (block_map(assignment, scientific_config) if fixed else
+            source_blocks = (fixed_blocks if fixed else
                 _blocks_for(assignment.parents, assignment.patterns, scientific_config))
             table_ids, index, points, travel, processing = _tables_for(source_blocks, scientific_config)
             parameters = numeric_parameters(scientific_config)
@@ -1848,11 +1857,11 @@ def _evaluate_routed_assignment(
             if not fixed:
                 evaluator._wag_native_contexts[assignment.patterns] = context
         table_ids, index, points, travel, processing, parameters, encoded, scored = context
-    for index, (lower, routes) in enumerate(combinations):
+    for index, (nominal_cost, routes) in enumerate(combinations):
         native_arrays = None
         if evaluator.expired:
             break
-        # Free-end process/travel omits only nonnegative waiting.
+        lower = processing_bound if tcp else nominal_cost
         if evaluator.best is not None and lower >= evaluator.best.metrics.cmax + 1.e-8:
             break
         if native and not isinstance(routes, CanonicalSolution):
@@ -1869,10 +1878,15 @@ def _evaluate_routed_assignment(
                                                              table_ids,assignment.patterns)
             else:
                 scheduler_started = time.perf_counter()
-                native_arrays = _priority_arrays(arrays, travel, processing, points, parameters)
+                if native_code is None:
+                    native_arrays = _priority_arrays(arrays, travel, processing, points, parameters)
+                else:
+                    native_arrays = _priority_arrays(arrays, travel, processing, points, parameters,
+                                                     native_code=native_code)
                 evaluator.accounting.scheduler_time += time.perf_counter() - scheduler_started
                 evaluator.accounting.reference_calls += 1
-                evaluator.observe_tcp_native(native_arrays,arrays,table_ids)
+                evaluator.observe_tcp_native(native_arrays, arrays, table_ids,
+                                             native_code=None if native_code is None else int(native_code[0]))
             value = native_arrays[0]
             scored.add(routes)
             if not math.isfinite(value) or (evaluator.best is not None and value >= evaluator.best.metrics.cmax - 1.e-8):
