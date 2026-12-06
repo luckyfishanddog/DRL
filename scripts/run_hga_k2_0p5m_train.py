@@ -6,6 +6,7 @@ from collections import Counter, deque
 from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, ThreadPoolExecutor, wait
 from concurrent.futures.process import BrokenProcessPool
 from contextlib import redirect_stdout, nullcontext
+import csv
 from dataclasses import asdict, replace
 import io
 from itertools import combinations
@@ -15,7 +16,7 @@ import os
 from pathlib import Path
 import random
 import signal
-from statistics import mean, median
+from statistics import mean, median, pstdev
 import sys
 import tempfile
 import time
@@ -44,6 +45,9 @@ LABELS=ROOT/"data/gnn_rule_guided/hga_k2_0p5m_s3a"
 MODEL=ROOT/"models/tcp_event_v1/gnn_vns_br_hga_k2_0p5m_s3a.pt"
 ASSIGNMENT_MODEL=ROOT/"models/tcp_event_v1/gnn_init_vns/assignment.pt"
 ASSIGNMENT_VALIDATION=ROOT/"experiments/gnn_init_vns"
+ASSIGNMENT_DEPTH_RESULTS=ROOT/"experiments/gnn_depth_sensitivity"
+ASSIGNMENT_DEPTHS=(1, 3, 4)
+TEST_BASELINES=ROOT/"experiments/test_baselines"
 HYBRID_RESULTS="hybrid_vns_4"
 HYBRID_FIELDS=(
     "layout_id", "atomic_task_count", "seed", "initial_status", "initial_cmax_s", "final_status", "final_cmax_s",
@@ -52,14 +56,23 @@ HYBRID_FIELDS=(
 )
 ASSIGNMENT_METHODS=("B", "C")
 ASSIGNMENT_FIELDS=("layout_id", "atomic_task_count", "seed", "elapsed_s", *ASSIGNMENT_METHODS, "solutions")
+ASSIGNMENT_DEPTH_FIELDS=(
+    "split", "layout_id", "geometry_seed", "atomic_task_count", "gat_layers", "seed", "evaluation_policy",
+    "method", "initial_source", "initial_status", "initial_cmax_s", "final_status", "final_cmax_s",
+    "improvement_percent", "iterations", "cmax_200_s", "cmax_500_s", "cmax_1000_s",
+    "initialization_candidates", "initialization_evaluations", "repair_evaluations", "vns_evaluations",
+    "initialization_s", "vns_s", "total_s", "solution",
+)
 ASSIGNMENT_HGA_FIELDS=(
     "layout_id", "geometry_seed", "atomic_task_count", "seed", "status", "iterations", "termination_reason",
     "initialization_feasible", "initial_cmax_s", "native_cmax_s", "initialization_runtime_s", "search_runtime_s",
     "runtime_s", "reference_calls", "initial_reference_calls", "parameters", "evaluation_policy",
     "terminal_failure_reason", "solution", "timeline", "error",
 )
+TEST_HGA_FIELDS=("split", *ASSIGNMENT_HGA_FIELDS, "batch_started_ns", "batch_elapsed_s")
 SUMMARY=RESULTS/"summary.md"
 VALIDATION=TRAIN.with_name("validation.jsonl")
+TEST=TRAIN.with_name("test.jsonl")
 VALIDATION_RESULTS=ROOT/"results/tcp_event_v1/hga_k2_0p5m_s3a_validation"
 LABEL_BATCH=40
 LIMIT=100000000
@@ -84,6 +97,10 @@ VALIDATION_FIELDS=("method","gat_layers","split","layout_id","geometry_seed","sp
 
 def load_inputs(path=TRAIN,expected_count=3000,*,wanted=None):
     rows=[json.loads(line) for line in path.open(encoding="utf-8") if line.strip()]
+    if expected_count is None:
+        expected_count = len(rows)
+        if not expected_count:
+            raise ValueError(f"{path.name}: no layouts")
     if len(rows)!=expected_count or len({row["layout_id"] for row in rows})!=expected_count:
         raise ValueError(f"{path.name}: expected {expected_count} distinct layouts")
     items=[]
@@ -613,12 +630,98 @@ def _save_assignment_checkpoint(path, checkpoint):
         temporary.unlink(missing_ok=True)
 
 
-def assignment_train_stage(args):
-    """Supervise atomic ownership directly from the saved 0.5m teachers."""
+def _assignment_depth_model_path(depth):
+    return ASSIGNMENT_MODEL if depth == 2 else ASSIGNMENT_MODEL.with_name(f'assignment_gat{depth}.pt')
+
+
+def _read_assignment_checkpoint(path, depth, settings=None):
+    import torch
+
+    checkpoint = torch.load(path, map_location='cpu', weights_only=True)
+    if checkpoint.get('gat_layers', 2) != depth or (settings is not None and checkpoint['settings'] != settings):
+        raise ValueError(f'{path}: saved assignment model settings differ')
+    return checkpoint
+
+
+def _assignment_training_examples(items, settings, workers, train_threads, started):
+    import torch
+    from mrta_search.gnn_vns_br import FeatureConfig
+
+    normalization = FeatureConfig(**settings['normalization'])
+    teachers = read_teachers(items)
+    missing = [i['name'] for i in items if teachers.get(i['name'], {}).get('status') != 'FEASIBLE'
+               or teachers[i['name']]['route_available'] != '1']
+    if missing:
+        raise ValueError(f'{len(missing)} usable S3a teachers missing (first layouts: {missing[:5]})')
+    workers = min(base.worker_count(base.resource_info(workers)), len(items))
+    train_threads = base.resource_info(train_threads)['cpu_workers']
+    read_s = time.perf_counter() - started
+    graph_started = time.perf_counter()
+    print('ASSIGNMENT_BUILD_GRAPHS', len(items), 'workers', workers, flush=True)
+    jobs = ((item, teachers[item['name']], normalization) for item in items)
+    if workers == 1:
+        raw_examples = list(map(_build_assignment_example, jobs))
+    else:
+        with ProcessPoolExecutor(max_workers=workers) as pool:
+            raw_examples = list(pool.map(_build_assignment_example, jobs, chunksize=4))
+    examples = [tuple(map(torch.from_numpy, row)) for row in raw_examples]
+    del raw_examples
+    held_count = len(settings['held_train_layouts'])
+    held, training = examples[:held_count], examples[held_count:]
+    timing = dict(read_s=read_s, graph_s=time.perf_counter() - graph_started, graph_workers=workers,
+                  train_threads=train_threads)
+    print('ASSIGNMENT_DATA', base.json_text(dict(layouts=len(examples), train=len(training), holdout=len(held),
+          atoms=sum(len(row[-1]) for row in examples), **timing)), flush=True)
+    return training, held, timing
+
+
+def _fit_assignment_model(data, settings, *, depth, path=None, checkpoint=None):
     import copy
     import torch
-    from mrta_search.gnn_vns_br import AssignmentGAT
-    from run_gnn_vns_br import _torch_threads, fit_training_normalization
+    from mrta_search.gnn_vns_br import AssignmentGAT, FeatureConfig
+    from run_gnn_vns_br import _torch_threads
+
+    training, held, timing = data
+    seed = settings['seed']
+    torch.manual_seed(seed)
+    model = AssignmentGAT(normalization=FeatureConfig(**settings['normalization']), gat_layers=depth)
+    optimizer = torch.optim.Adam(model.parameters(), lr=settings['learning_rate'])
+    history, best_epoch, best_loss, best_state = [], 0, math.inf, None
+    if checkpoint is not None:
+        model.load_state_dict(checkpoint['last_state_dict'])
+        optimizer.load_state_dict(checkpoint['optimizer_state_dict'])
+        history, best_epoch, best_state = checkpoint['history'], checkpoint['selected_epoch'], checkpoint['state_dict']
+        best_loss = history[best_epoch - 1]['held_loss']
+        print('ASSIGNMENT_RESUME', depth, len(history), flush=True)
+    with _torch_threads(timing['train_threads']):
+        for epoch in range(len(history) + 1, settings['epochs'] + 1):
+            order = list(training)
+            random.Random(seed + epoch).shuffle(order)
+            epoch_started = time.perf_counter()
+            train_loss, _ = _assignment_epoch(model, order, settings, optimizer=optimizer)
+            train_s = time.perf_counter() - epoch_started
+            held_loss, held_accuracy = _assignment_epoch(model, held, settings)
+            if not math.isfinite(held_loss) or not math.isfinite(train_loss):
+                raise RuntimeError(f'nonfinite assignment loss in epoch {epoch}')
+            if held_loss < best_loss:
+                best_epoch, best_loss, best_state = epoch, held_loss, copy.deepcopy(model.state_dict())
+            record = dict(epoch=epoch, train_loss=train_loss, held_loss=held_loss, held_accuracy=held_accuracy,
+                          train_s=train_s, epoch_s=time.perf_counter() - epoch_started)
+            history.append(record)
+            checkpoint = dict(
+                gat_layers=depth, settings=settings, history=history, selected_epoch=best_epoch, state_dict=best_state,
+                last_state_dict=model.state_dict(), optimizer_state_dict=optimizer.state_dict(),
+                timing=timing, **dispatch_metadata(),
+            )
+            if path is not None:
+                _save_assignment_checkpoint(path, checkpoint)
+            print('ASSIGNMENT_EPOCH', base.json_text(dict(gat_layers=depth, **record)), flush=True)
+    return checkpoint
+
+
+def assignment_train_stage(args):
+    """Supervise atomic ownership directly from the saved 0.5m teachers."""
+    from run_gnn_vns_br import fit_training_normalization
 
     started = time.perf_counter()
     print('ASSIGNMENT_READ_TRAIN', str(TRAIN), flush=True)
@@ -638,74 +741,42 @@ def assignment_train_stage(args):
         normalization=asdict(normalization), training_layouts=[i['name'] for i in training_items],
         held_train_layouts=[i['name'] for i in items[:held_count]],
     )
-    checkpoint = None
-    if not benchmark and ASSIGNMENT_MODEL.exists():
-        checkpoint = torch.load(ASSIGNMENT_MODEL, map_location='cpu', weights_only=True)
-        if checkpoint['settings'] != settings:
-            raise ValueError(f'{ASSIGNMENT_MODEL}: saved training settings differ')
-        if len(checkpoint['history']) == settings['epochs']:
-            print('ASSIGNMENT_MODEL_COMPLETE', str(ASSIGNMENT_MODEL), flush=True)
-            return
+    path = None if benchmark else ASSIGNMENT_MODEL
+    checkpoint = _read_assignment_checkpoint(path, 2, settings) if path is not None and path.exists() else None
+    if checkpoint is not None and len(checkpoint['history']) == settings['epochs']:
+        print('ASSIGNMENT_MODEL_COMPLETE', str(path), flush=True)
+        return
+    data = _assignment_training_examples(items, settings, args.workers, args.train_threads, started)
+    checkpoint = _fit_assignment_model(data, settings, depth=2, path=path, checkpoint=checkpoint)
+    print('ASSIGNMENT_DONE', base.json_text(dict(selected_epoch=checkpoint['selected_epoch'],
+        total_s=time.perf_counter() - started, output=None if benchmark else str(path))), flush=True)
 
-    teachers = read_teachers(items)
-    missing = [i['name'] for i in items if teachers.get(i['name'], {}).get('status') != 'FEASIBLE'
-               or teachers[i['name']]['route_available'] != '1']
-    if missing:
-        raise ValueError(f'{len(missing)} usable S3a teachers missing (first layouts: {missing[:5]})')
-    environment = base.resource_info(args.workers)
-    workers = min(base.worker_count(environment), len(items))
-    train_threads = base.resource_info(args.train_threads)['cpu_workers']
-    read_s = time.perf_counter() - started
-    graph_started = time.perf_counter()
-    print('ASSIGNMENT_BUILD_GRAPHS', len(items), 'workers', workers, flush=True)
-    jobs = ((item, teachers[item['name']], normalization) for item in items)
-    if workers == 1:
-        raw_examples = list(map(_build_assignment_example, jobs))
-    else:
-        with ProcessPoolExecutor(max_workers=workers) as pool:
-            raw_examples = list(pool.map(_build_assignment_example, jobs, chunksize=4))
-    examples = [tuple(map(torch.from_numpy, row)) for row in raw_examples]
-    del raw_examples
-    held, training = examples[:held_count], examples[held_count:]
-    timing = dict(read_s=read_s, graph_s=time.perf_counter() - graph_started, graph_workers=workers,
-                  train_threads=train_threads)
-    print('ASSIGNMENT_DATA', base.json_text(dict(layouts=len(examples), train=len(training), holdout=len(held),
-          atoms=sum(len(row[-1]) for row in examples), benchmark=benchmark, **timing)), flush=True)
 
-    torch.manual_seed(TRAINING_SEED)
-    model = AssignmentGAT(normalization=normalization)
-    optimizer = torch.optim.Adam(model.parameters(), lr=settings['learning_rate'])
-    history, best_epoch, best_loss, best_state = [], 0, math.inf, None
-    if checkpoint is not None:
-        model.load_state_dict(checkpoint['last_state_dict'])
-        optimizer.load_state_dict(checkpoint['optimizer_state_dict'])
-        history, best_epoch, best_state = checkpoint['history'], checkpoint['selected_epoch'], checkpoint['state_dict']
-        best_loss = history[best_epoch - 1]['held_loss']
-        print('ASSIGNMENT_RESUME', len(history), flush=True)
-    with _torch_threads(train_threads):
-        for epoch in range(len(history) + 1, settings['epochs'] + 1):
-            order = list(training)
-            random.Random(TRAINING_SEED + epoch).shuffle(order)
-            epoch_started = time.perf_counter()
-            train_loss, _ = _assignment_epoch(model, order, settings, optimizer=optimizer)
-            train_s = time.perf_counter() - epoch_started
-            held_loss, held_accuracy = _assignment_epoch(model, held, settings)
-            if not math.isfinite(held_loss) or not math.isfinite(train_loss):
-                raise RuntimeError(f'nonfinite assignment loss in epoch {epoch}')
-            if held_loss < best_loss:
-                best_epoch, best_loss, best_state = epoch, held_loss, copy.deepcopy(model.state_dict())
-            record = dict(epoch=epoch, train_loss=train_loss, held_loss=held_loss, held_accuracy=held_accuracy,
-                          train_s=train_s, epoch_s=time.perf_counter() - epoch_started)
-            history.append(record)
-            if not benchmark:
-                _save_assignment_checkpoint(ASSIGNMENT_MODEL, dict(
-                    settings=settings, history=history, selected_epoch=best_epoch, state_dict=best_state,
-                    last_state_dict=model.state_dict(), optimizer_state_dict=optimizer.state_dict(),
-                    timing=timing, **dispatch_metadata(),
-                ))
-            print('ASSIGNMENT_EPOCH', base.json_text(record), flush=True)
-    print('ASSIGNMENT_DONE', base.json_text(dict(selected_epoch=best_epoch, total_s=time.perf_counter() - started,
-          output=None if benchmark else str(ASSIGNMENT_MODEL))), flush=True)
+def _train_assignment_depths(reference, workers, train_threads):
+    settings = reference['settings']
+    checkpoints = {2: reference}
+    pending = {}
+    for depth in ASSIGNMENT_DEPTHS:
+        path = _assignment_depth_model_path(depth)
+        saved = _read_assignment_checkpoint(path, depth, settings) if path.exists() else None
+        if saved is not None and len(saved['history']) == settings['epochs']:
+            checkpoints[depth] = saved
+            print('ASSIGNMENT_MODEL_COMPLETE', str(path), flush=True)
+        else:
+            pending[depth] = (path, saved)
+    if pending:
+        started = time.perf_counter()
+        by_name = {item['name']: item for item in load_inputs()}
+        ordered_names = settings['held_train_layouts'] + settings['training_layouts']
+        if len(ordered_names) != len(by_name) or set(ordered_names) != by_name.keys():
+            raise ValueError('the GAT-2 training split does not match the current TRAIN')
+        data = _assignment_training_examples(
+            [by_name[name] for name in ordered_names], settings, workers, train_threads, started,
+        )
+        for depth, (path, checkpoint) in pending.items():
+            checkpoints[depth] = _fit_assignment_model(data, settings, depth=depth, path=path, checkpoint=checkpoint)
+            print('ASSIGNMENT_MODEL_COMPLETE', str(path), flush=True)
+    return checkpoints
 
 
 def write_summary(items,teachers=None,checkpoint=None):
@@ -881,56 +952,73 @@ def _assignment_validation_order(items):
     return pilot + [item for item in ordered if item['name'] not in used]
 
 
+def _load_assignment_model(depth):
+    from mrta_search.gnn_vns_br import AssignmentGAT, FeatureConfig
+
+    checkpoint = _read_assignment_checkpoint(_assignment_depth_model_path(depth), depth)
+    model = AssignmentGAT(normalization=FeatureConfig(**checkpoint['settings']['normalization']), gat_layers=depth)
+    model.load_state_dict(checkpoint['state_dict'])
+    return model.eval()
+
+
 def _assignment_worker_init():
     import torch
     from numba import set_num_threads
-    from mrta_search.gnn_vns_br import AssignmentGAT, FeatureConfig
 
     global _ASSIGNMENT_MODEL
     set_num_threads(1)
     torch.set_num_threads(1)
-    checkpoint = torch.load(ASSIGNMENT_MODEL, map_location='cpu', weights_only=True)
-    _ASSIGNMENT_MODEL = AssignmentGAT(normalization=FeatureConfig(**checkpoint['settings']['normalization']))
-    _ASSIGNMENT_MODEL.load_state_dict(checkpoint['state_dict'])
-    _ASSIGNMENT_MODEL.eval()
+    _ASSIGNMENT_MODEL = _load_assignment_model(2)
+
+
+def _assignment_start(item, model):
+    from mrta_search.gnn_vns_br import FixedWorkspace
+    from mrta_search.traditional_vns import initialize_assignment
+
+    workspace = FixedWorkspace(item['taskset'], CONFIG, normalization=model.normalization)
+    initial = initialize_assignment(workspace, SEED, model)
+    saved = dict(routes=[[workspace.numeric.ids[n] for n in route] for route in initial.state.routes],
+                 directions=[bits.tolist() for bits in initial.state.bits])
+    return workspace, initial, saved
+
+
+def _assignment_vns_result(workspace, initial, operators, method):
+    from mrta_search.traditional_vns import run_vns, CONVERGENCE_ROUNDS, VNS_ROUNDS
+
+    result = run_vns(workspace, initial.state, operators, SEED)
+    start_cmax = initial.state.value if initial.state.feasible else None
+    end_cmax = result.state.value if result.state.feasible else None
+    improvement = 100 * (start_cmax - end_cmax) / start_cmax if start_cmax and end_cmax is not None else None
+    metrics = dict(
+        method=method, initial_source='gnn', initial_status=initial.state.status.value,
+        initial_cmax_s=start_cmax, final_status=result.state.status.value, final_cmax_s=end_cmax,
+        improvement_percent=improvement, iterations=VNS_ROUNDS,
+        **{f'cmax_{n}_s': value for n, value in zip(CONVERGENCE_ROUNDS, result.convergence)},
+        initialization_candidates=initial.candidates, initialization_evaluations=initial.evaluations,
+        repair_evaluations=initial.repair_evaluations, vns_evaluations=result.evaluations,
+        initialization_s=initial.seconds, vns_s=result.seconds, total_s=initial.seconds + result.seconds,
+    )
+    schedule = workspace.schedule_result(result.state)
+    solution = experiment.solution_record(workspace.solution(result.state), result.state.bits, CONFIG)
+    solution['timeline'] = [
+        [op.robot_id, op.kind.value, op.start_time, op.end_time, op.start, op.end, op.block_id]
+        for op in schedule.operations
+    ]
+    return metrics, solution
 
 
 def _assignment_validation_job(item):
-    from mrta_search.gnn_vns_br import FixedWorkspace
-    from mrta_search.traditional_vns import (
-        initialize_assignment, run_vns, CONVERGENCE_ROUNDS, VNS_ROUNDS, VNS4, VNS6,
-    )
+    from mrta_search.traditional_vns import VNS4, VNS6
 
     started = time.perf_counter()
-    workspace = FixedWorkspace(item['taskset'], CONFIG, normalization=_ASSIGNMENT_MODEL.normalization)
-    initial = initialize_assignment(workspace, SEED, _ASSIGNMENT_MODEL)
-    saved = dict(gnn=dict(routes=[[workspace.numeric.ids[n] for n in route] for route in initial.state.routes],
-                          directions=[bits.tolist() for bits in initial.state.bits]))
+    workspace, initial, start_routes = _assignment_start(item, _ASSIGNMENT_MODEL)
+    saved = dict(gnn=start_routes)
     row = dict(layout_id=item['name'], atomic_task_count=item['atoms'], seed=SEED)
     for group, (method, operators) in zip(ASSIGNMENT_METHODS, (
             ('GNN-Init + VNS-4 + TCP', VNS4),
             ('GNN-Init + VNS-6 + TCP', VNS6))):
-        result = run_vns(workspace, initial.state, operators, SEED)
-        start_cmax = initial.state.value if initial.state.feasible else None
-        end_cmax = result.state.value if result.state.feasible else None
-        improvement = 100 * (start_cmax - end_cmax) / start_cmax if start_cmax and end_cmax is not None else None
-        row[group] = experiment.json_text(dict(
-            method=method, initial_source='gnn', initial_status=initial.state.status.value,
-            initial_cmax_s=start_cmax, final_status=result.state.status.value, final_cmax_s=end_cmax,
-            improvement_percent=improvement, iterations=VNS_ROUNDS,
-            **{f'cmax_{n}_s': value for n, value in zip(CONVERGENCE_ROUNDS, result.convergence)},
-            initialization_candidates=initial.candidates, initialization_evaluations=initial.evaluations,
-            repair_evaluations=initial.repair_evaluations, vns_evaluations=result.evaluations,
-            initialization_s=initial.seconds, vns_s=result.seconds, total_s=initial.seconds + result.seconds,
-        ))
-        # These operations are packaged from the winning native call already in memory.
-        schedule = workspace.schedule_result(result.state)
-        solution = experiment.solution_record(workspace.solution(result.state), result.state.bits, CONFIG)
-        solution['timeline'] = [
-            [op.robot_id, op.kind.value, op.start_time, op.end_time, op.start, op.end, op.block_id]
-            for op in schedule.operations
-        ]
-        saved[group] = solution
+        metrics, saved[group] = _assignment_vns_result(workspace, initial, operators, method)
+        row[group] = experiment.json_text(metrics)
     row['elapsed_s'] = time.perf_counter() - started
     row['solutions'] = experiment.json_text(saved)
     return row
@@ -1116,6 +1204,266 @@ def assignment_validation_stage(cases, workers, phase):
     print('ASSIGNMENT_VALIDATION_COMPLETE', 'GNN pairs', len(complete), 'HGA-K2 layouts', len(hga_rows),
           'wall_s', round(time.perf_counter() - started, 2),
           str(ASSIGNMENT_VALIDATION), flush=True)
+
+
+def _complete_assignment_vns6(row):
+    from mrta_search.traditional_vns import INITIAL_EVALUATIONS, VNS_EVALUATIONS, VNS_ROUNDS
+
+    return (row['method'] == 'GNN-Init + VNS-6 + TCP' and row['initial_source'] == 'gnn'
+            and int(row['iterations']) == VNS_ROUNDS
+            and 0 <= int(row['initialization_evaluations']) <= INITIAL_EVALUATIONS
+            and 0 <= int(row['vns_evaluations']) <= VNS_EVALUATIONS * VNS_ROUNDS
+            and (row['final_cmax_s'] not in (None, '')) == (row['final_status'] == 'FEASIBLE'))
+
+
+def _assignment_depth_reference(items):
+    cohort = {item['name']: item for item in items}
+    results = {}
+    for row in experiment.read_rows('gnn_vns', directory=ASSIGNMENT_VALIDATION):
+        name = row['layout_id']
+        if name not in cohort:
+            continue
+        metrics = json.loads(row['C'])
+        if (name in results or int(row['seed']) != SEED or int(row['atomic_task_count']) != cohort[name]['atoms']
+                or not _complete_assignment_vns6(metrics)):
+            raise ValueError(f'{name}: saved GAT-2 VNS-6 result differs from the depth experiment')
+        results[name] = metrics
+    if results.keys() != cohort.keys():
+        raise ValueError('the saved GAT-2 VNS-6 results do not cover VALIDATION')
+    return results
+
+
+def _assignment_depth_worker_init():
+    import torch
+    from numba import set_num_threads
+
+    global _ASSIGNMENT_DEPTH_MODELS
+    set_num_threads(1)
+    torch.set_num_threads(1)
+    _ASSIGNMENT_DEPTH_MODELS = {depth: _load_assignment_model(depth) for depth in ASSIGNMENT_DEPTHS}
+
+
+def _assignment_depth_validation_job(item):
+    from mrta_search.traditional_vns import VNS6
+
+    depth = item['gat_layers']
+    workspace, initial, start = _assignment_start(item, _ASSIGNMENT_DEPTH_MODELS[depth])
+    metrics, solution = _assignment_vns_result(workspace, initial, VNS6, 'GNN-Init + VNS-6 + TCP')
+    return dict(
+        split='validation', layout_id=item['name'], geometry_seed=item['geometry_seed'],
+        atomic_task_count=item['atoms'], gat_layers=depth, seed=SEED, evaluation_policy=SCOPE.reference_scheduler_policy_id,
+        **metrics, solution=experiment.json_text(dict(gnn=start, final=solution)),
+    )
+
+
+def _read_assignment_depth_results(items):
+    cohort = {item['name']: item for item in items}
+    complete = {}
+    for row in experiment.read_rows('results', directory=ASSIGNMENT_DEPTH_RESULTS):
+        name, depth = row['layout_id'], int(row['gat_layers'])
+        item = cohort.get(name)
+        if (item is None or depth not in ASSIGNMENT_DEPTHS or row['split'] != 'validation'
+                or int(row['seed']) != SEED or int(row['geometry_seed']) != item['geometry_seed']
+                or int(row['atomic_task_count']) != item['atoms']
+                or row['evaluation_policy'] != SCOPE.reference_scheduler_policy_id):
+            continue
+        if row['solution'] and _complete_assignment_vns6(row):
+            complete[depth, name] = {key: value for key, value in row.items() if key != 'solution'}
+    return complete
+
+
+def _write_assignment_depth_history(checkpoints):
+    fields = ('gat_layers', 'epoch', 'train_loss', 'held_loss', 'held_accuracy', 'train_s', 'epoch_s')
+    buffer = io.StringIO(newline='')
+    writer = csv.DictWriter(buffer, fieldnames=fields, lineterminator='\n')
+    writer.writeheader()
+    for depth, checkpoint in sorted(checkpoints.items()):
+        for epoch in checkpoint['history']:
+            writer.writerow(dict(gat_layers=depth, **epoch))
+    experiment.write_text(ASSIGNMENT_DEPTH_RESULTS/'training_history.csv', buffer.getvalue())
+
+
+def _assignment_depth_summary(total, complete, checkpoints):
+    def numbers(rows, field):
+        return [float(row[field]) for row in rows if row[field] not in ('', None)]
+
+    def display(values, calculation=mean):
+        return f'{calculation(values):.2f}' if values else '—'
+
+    baseline = {name: row for (depth, name), row in complete.items() if depth == 2}
+    lines = [
+        '# AssignmentGAT 层数敏感性实验',
+        '',
+        f'已读取 {len(complete)}/{4 * total} 条 VALIDATION 记录，其中 GAT-2 的 {len(baseline)} 条来自',
+        '`experiments/gnn_init_vns/gnn_vns.csv` 的 C 组。新深度的逐例结果保存在 `results*.csv`。',
+        '四组使用同一套训练设置和 VNS-6。模型按 TRAIN 内部留出损失选择最佳轮次。',
+        '',
+        '| GAT 层数 | 参数量 | 训练轮数 | 最佳轮次 | 最佳留出损失 | 训练耗时（秒） |',
+        '|---:|---:|---:|---:|---:|---:|',
+    ]
+    for depth, checkpoint in sorted(checkpoints.items()):
+        history = checkpoint['history']
+        best = checkpoint['selected_epoch']
+        parameters = sum(weights.numel() for weights in checkpoint['state_dict'].values())
+        lines.append(f'| {depth} | {parameters} | {len(history)} | {best} | '
+                     f'{history[best - 1]["held_loss"]:.6f} | {sum(row["epoch_s"] for row in history):.2f} |')
+    lines.extend([
+        '',
+        '训练耗时为训练与内部留出评估的各轮累计。三个新模型在本次训练阶段共享同一份构图结果。',
+        'GAT-2 的计时来自原实验，包含本机先行样本和 56 核 HPC 续跑记录。不同机器取各自记录的实测值。',
+        '',
+        '| GAT 层数 | 完成数 | 初始可行 | 最终可行 | 初始平均 Cmax（秒） | 最终平均 Cmax（秒） | '
+        '最终 Cmax 总体标准差 | 平均初始化（秒） | 平均搜索（秒） | 平均在线总计（秒） |',
+        '|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|',
+    ])
+    paired = []
+    for depth in (1, 2, 3, 4):
+        rows = {name: row for (layers, name), row in complete.items() if layers == depth}
+        start = numbers(rows.values(), 'initial_cmax_s')
+        end = numbers(rows.values(), 'final_cmax_s')
+        n = len(rows)
+        timing = [display(numbers(rows.values(), key)) for key in ('initialization_s', 'vns_s', 'total_s')]
+        lines.append(f'| {depth} | {n}/{total} | {len(start)}/{n} | {len(end)}/{n} | {display(start)} | '
+                     f'{display(end)} | {display(end, pstdev)} | {" | ".join(timing)} |')
+        if depth == 2:
+            continue
+        deltas = []
+        win = tie = loss = 0
+        for name in rows.keys() & baseline.keys():
+            a, b = rows[name]['final_cmax_s'], baseline[name]['final_cmax_s']
+            if a in (None, '') or b in (None, ''):
+                continue
+            a, b = float(a), float(b)
+            deltas.append(100 * (b - a) / b)
+            win += a < b - 1.e-8
+            tie += abs(a - b) <= 1.e-8
+            loss += a > b + 1.e-8
+        paired.append(f'| {depth} | {len(deltas)} | {display(deltas)} | {win} | {tie} | {loss} |')
+    lines.extend([
+        '',
+        '只在同一排样两组均可行时计算相对 GAT-2 的改善率和胜平负。平局容差为 1e-8 秒。',
+        '',
+        '| GAT 层数 | 与 GAT-2 共同可行 | 平均 Cmax 改善率（%） | 胜 | 平 | 负 |',
+        '|---:|---:|---:|---:|---:|---:|',
+        *paired, '',
+    ])
+    experiment.write_text(ASSIGNMENT_DEPTH_RESULTS/'summary.md', '\n'.join(lines))
+
+
+def assignment_depth_sensitivity_stage(workers, train_threads):
+    reference = _read_assignment_checkpoint(ASSIGNMENT_MODEL, 2)
+    if len(reference['history']) != reference['settings']['epochs'] or not matches_dispatch_metadata(reference):
+        raise ValueError('the reference AssignmentGAT checkpoint is incomplete or uses another TCP configuration')
+    items = validation_inputs()
+    baseline = _assignment_depth_reference(items)
+    complete = {(2, name): metrics for name, metrics in baseline.items()}
+    complete.update(_read_assignment_depth_results(items))
+    ASSIGNMENT_DEPTH_RESULTS.mkdir(parents=True, exist_ok=True)
+    print('ASSIGNMENT_DEPTH_REFERENCE', len(baseline), 'saved GAT-2 results', flush=True)
+    checkpoints = _train_assignment_depths(reference, workers, train_threads)
+    _write_assignment_depth_history(checkpoints)
+    pending = [item | dict(gat_layers=depth) for item in items for depth in ASSIGNMENT_DEPTHS
+               if (depth, item['name']) not in complete]
+
+    def save(row):
+        experiment.append_row('results', row, directory=ASSIGNMENT_DEPTH_RESULTS,
+                              fieldnames=ASSIGNMENT_DEPTH_FIELDS, allow_shards=True)
+        key = row['gat_layers'], row['layout_id']
+        complete[key] = {field: value for field, value in row.items() if field != 'solution'}
+        print('ASSIGNMENT_DEPTH_SAVED', *key, len(complete), row['final_status'], row['final_cmax_s'], flush=True)
+
+    try:
+        _run_assignment_jobs(pending, set(), workers, _assignment_depth_worker_init,
+                             _assignment_depth_validation_job, save)
+    finally:
+        _assignment_depth_summary(len(items), complete, checkpoints)
+    print('ASSIGNMENT_DEPTH_COMPLETE', len(complete), str(ASSIGNMENT_DEPTH_RESULTS), flush=True)
+
+
+def _hga_k2_test_job(item):
+    return dict(split='test', **_assignment_hga_job(item))
+
+
+def _hga_k2_test_summary(total, complete, latest, batches, wall_s):
+    rows = list(complete.values())
+    feasible = [row for row in rows if row['status'] == 'FEASIBLE']
+    values = [float(row['native_cmax_s']) for row in feasible]
+    initial_feasible = sum(int(row['initialization_feasible']) for row in rows)
+    failures = Counter(row['status'] for row in rows if row['status'] != 'FEASIBLE')
+    pending = Counter(row['status'] for name, row in latest.items() if name not in complete)
+
+    def describe(operation, series):
+        return f'{operation(series):.2f}' if series else '—'
+
+    def statuses(values):
+        return '、'.join(f'{status} {count}' for status, count in sorted(values.items())) or '0'
+
+    lines = [
+        '# HGA-K2 独立 TEST 实验',
+        '',
+        f'TEST 共 {total} 组。完成 200,000 个有效子代的排样 {len(rows)} 组，'
+        f'待续算 {total - len(rows)} 组。',
+        '使用 original 初始化、VND TCP 评价预算 K=2、种子 20261129 和 S3a-only TCP 调度。',
+        '',
+        f'- 初始可行 {initial_feasible}/{len(rows)}，最终可行 {len(feasible)}/{len(rows)}。',
+        f'- 预算完整的失败状态为 {statuses(failures)}。已保存的异常或未满预算状态为 {statuses(pending)}。',
+        f'- 最终可行 Cmax 的均值、中位数和总体标准差分别为 '
+        f'{describe(mean, values)}、{describe(median, values)} 和 {describe(pstdev, values)} 秒。',
+        f'- 平均初始化、搜索和总运行时间分别为 '
+        f'{describe(mean, [float(row["initialization_runtime_s"]) for row in rows])}、'
+        f'{describe(mean, [float(row["search_runtime_s"]) for row in rows])} 和 '
+        f'{describe(mean, [float(row["runtime_s"]) for row in rows])} 秒。',
+        f'- 已记录的并行批次墙钟累计 {sum(batches.values()):.2f} 秒，按各次启动至最后一次结果落盘统计。',
+    ]
+    if wall_s is not None:
+        lines.append(f'- 本次并行批次实际墙钟 {wall_s:.2f} 秒。')
+    lines.extend(['', '逐例 CSV 保留已返回的焊接路线、任务归属、显式方向及原生时间线。', ''])
+    experiment.write_text(TEST_BASELINES/'hga_k2_summary.md', '\n'.join(lines))
+
+
+def hga_k2_test_stage(workers):
+    items = load_inputs(TEST, expected_count=None)
+    cohort = {item['name']: item for item in items}
+    TEST_BASELINES.mkdir(parents=True, exist_ok=True)
+    complete, latest, batches = {}, {}, {}
+    for row in experiment.read_rows('hga_k2', directory=TEST_BASELINES):
+        name = row['layout_id']
+        item = cohort.get(name)
+        if (item is None or row['split'] != 'test' or str(row['seed']) != str(SEED)
+                or int(row['geometry_seed']) != item['geometry_seed']
+                or int(row['atomic_task_count']) != item['atoms']):
+            continue
+        latest[name] = row
+        if _complete_assignment_hga(row):
+            complete[name] = row
+        batch = row['batch_started_ns']
+        batches[batch] = max(batches.get(batch, 0.), float(row['batch_elapsed_s']))
+
+    pending = [item for item in items if item['name'] not in complete]
+    started_ns = time.time_ns()
+    started = time.perf_counter()
+    print('HGA_K2_TEST', 'layouts', len(items), 'saved', len(complete), 'pending', len(pending), flush=True)
+
+    def save(row):
+        row['batch_started_ns'] = started_ns
+        row['batch_elapsed_s'] = time.perf_counter() - started
+        experiment.append_row('hga_k2', row, directory=TEST_BASELINES,
+                              fieldnames=TEST_HGA_FIELDS, allow_shards=True)
+        name = row['layout_id']
+        latest[name] = row
+        if _complete_assignment_hga(row):
+            complete[name] = row
+        batches[started_ns] = row['batch_elapsed_s']
+        print('HGA_K2_TEST_SAVED', name, len(complete), row['iterations'], row['status'], row['error'], flush=True)
+
+    try:
+        _run_assignment_jobs(pending, set(), workers, None, _hga_k2_test_job, save)
+    finally:
+        wall_s = time.perf_counter() - started if pending else None
+        _hga_k2_test_summary(len(items), complete, latest, batches, wall_s)
+    if len(complete) != len(items):
+        raise RuntimeError('HGA-K2 TEST has unfinished layouts in the saved result directory')
+    print('HGA_K2_TEST_COMPLETE', len(complete), str(TEST_BASELINES), flush=True)
 
 
 def _hybrid_sources(items):
@@ -2026,7 +2374,8 @@ def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--stage",choices=("audit","teachers","labels","train","summary","all",
         "train-depths","validate","validation-summary","depth-audit","depth-all","s3a-pilot","prepare-hpc",
-        "assignment-train","assignment-validate","hybrid-validate"),default="audit")
+        "assignment-train","assignment-validate","hybrid-validate","assignment-depth-sensitivity","hga-k2-test"),
+        default="audit")
     parser.add_argument("--workers",type=int,default=56)
     parser.add_argument("--train-threads",type=int,default=56)
     parser.add_argument("--hpc-directory",type=Path,help="HPC root containing commands/project; used only by prepare-hpc")
@@ -2040,6 +2389,12 @@ def main():
     parser.add_argument("--hybrid-cases", type=int, default=500, help="number of saved GNN starts to run with Hybrid-VNS-4")
     args=parser.parse_args()
     base.cpu_limit(args.workers);base.cpu_limit(args.train_threads)
+    if args.stage == "assignment-depth-sensitivity":
+        assignment_depth_sensitivity_stage(args.workers, args.train_threads)
+        return 0
+    if args.stage == "hga-k2-test":
+        hga_k2_test_stage(args.workers)
+        return 0
     if args.stage == "hybrid-validate":
         if not 1 <= args.hybrid_cases <= 500:
             parser.error("Hybrid validation cases must be in 1..500")

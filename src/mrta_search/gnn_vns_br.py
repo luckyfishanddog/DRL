@@ -280,9 +280,9 @@ def _task_to_robot_edges(graph):
 class AssignmentGAT(RelationalGATEncoder):
     """Predict the four masked robot scores for each unassigned atomic task."""
 
-    def __init__(self, *, normalization=FeatureConfig()):
+    def __init__(self, *, normalization=FeatureConfig(), gat_layers=2):
         hidden = 64
-        super().__init__(hidden, heads=4, normalization=normalization, gat_layers=2)
+        super().__init__(hidden, heads=4, normalization=normalization, gat_layers=gat_layers)
         self.match = nn.Sequential(
             nn.Linear(2 * hidden + len(EDGE_FEATURES), hidden), nn.ELU(), nn.Linear(hidden, 1))
 
