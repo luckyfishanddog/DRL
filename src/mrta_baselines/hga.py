@@ -1,7 +1,8 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import math
+import os
 import random
 import time
 from typing import Mapping, Sequence
@@ -54,6 +55,8 @@ from .common import (
 METHOD_ID = "ADAPTED_HGA_V1"
 METHOD_ID_V2 = "ADAPTED_HGA_V2"
 PAPER_CORE_ID = "HGA_PAPER_CORE_V1"
+REVISED_METHOD_ID = "HGA-Revised"
+REVISED_ITERATION_CHECKPOINTS = (5000, 20000, 50000, 100000, 200000)
 _FIXED_INITIALIZATION_SHORTEST = False
 
 
@@ -1443,7 +1446,8 @@ def _merge_fixed_arrays(routes, directions, starts, stops, lookup):
 
 @njit
 def _fixed_insert_candidates(node, routes, directions, eligible, travel, processing,
-                             starts, stops, lookup, shortest, excluded=-1, limit=2):
+                             starts, stops, lookup, shortest, excluded=-1, limit=2,
+                             preferred=None):
     """Original insertion criterion on the actual merged fixed-task jobs.
 
     If a new atom joins existing jobs, remove those jobs virtually and use
@@ -1456,6 +1460,10 @@ def _fixed_insert_candidates(node, routes, directions, eligible, travel, process
     available = np.array([eligible[node,r] and r != excluded for r in range(4)])
     if not np.any(available):
         available[:] = eligible[node]
+    if preferred is not None:
+        guided = available & preferred
+        if np.any(guided):
+            available = guided
     minimum = np.inf
     for r in range(4):
         if available[r]:
@@ -1517,9 +1525,9 @@ def _fixed_insert_candidates(node, routes, directions, eligible, travel, process
 
 @njit
 def _insert_fixed_oriented(node, routes, directions, eligible, travel, processing,
-                            starts, stops, lookup, shortest, excluded=-1):
+                            starts, stops, lookup, shortest, excluded=-1, preferred=None):
     choices = _fixed_insert_candidates(node,routes,directions,eligible,travel,processing,
-                                       starts,stops,lookup,shortest,excluded,1)
+                                       starts,stops,lookup,shortest,excluded,1,preferred)
     if not len(choices):
         return -1,0,0
     return choices[0,0],choices[0,1],choices[0,2]
@@ -1685,11 +1693,23 @@ def _vnd_tcp_candidate(state,routes,bits,points,processing,parameters):
 
 
 @njit
+def _oriented_heads_legal(routes, directions, points, parameters):
+    for r in range(4):
+        if len(routes[r]):
+            a = points[routes[r][0], directions[r][0]]
+            for s in range(r + 1, 4):
+                if len(routes[s]) and initial_pair_conflict(
+                        a, points[routes[s][0], directions[s][0]], r, s, parameters):
+                    return False
+    return True
+
+
+@njit
 def _vnd_oriented_arrays(routes, directions, travel, processing, points, eligible, parent_index,
                            nearest, parameters, alpha, max_passes, candidate_cap, scratch,
                            move_cache_hits=None, use_schedule_bound=True, route_objective=False,
                            teacher_trace=None, fixed_starts=None, fixed_stops=None, fixed_lookup=None,
-                           native_state=None, tcp_candidate_cap=0):
+                           native_state=None, tcp_candidate_cap=0, route_only=False, single_pass=False):
     """Complete oriented M1--M6, using coordinated or route-cycle Cmax.
 
     TCP route-cycle mode screens costs before native feasibility/progress.
@@ -1704,7 +1724,8 @@ def _vnd_oriented_arrays(routes, directions, travel, processing, points, eligibl
     dirty, pairs = np.ones(4, np.bool_), np.zeros(2)
     failures = np.full((4, 2), np.nan)
     score, rejected = np.inf, 0
-    tcp_mode = route_objective and len(parameters)>6
+    route_objective = route_objective or route_only
+    tcp_mode = route_objective and not route_only and len(parameters)>6
     tcp_state = _vnd_tcp_state() if native_state is None else native_state
     if tcp_mode and tcp_state[0][3] != 1.:
         native_code=np.full(1,-1,np.int64)
@@ -1743,11 +1764,12 @@ def _vnd_oriented_arrays(routes, directions, travel, processing, points, eligibl
     passes, operations, accepted = 0, 0, 0
     tcp_candidates = 0  # One budget across all passes and M1--M6.
     atom_node = np.empty(0,np.int64) if fixed_lookup is None else np.empty(fixed_lookup.shape[0],np.int64)
+    active_changed = True
     while True:
         if max_passes > 0 and passes >= max_passes:
             return current, bits, score, operations, accepted, True, False, rejected
         passes += 1
-        if fixed_starts is not None:
+        if fixed_starts is not None and (active_changed or not route_only):
             # Merging after an ownership change can replace the active interval
             # IDs. Rebuild the SAME alpha-neighbor candidate domain each pass.
             active[:] = False
@@ -1765,6 +1787,7 @@ def _vnd_oriented_arrays(routes, directions, travel, processing, points, eligibl
                         count += 1
                         if count == alpha:
                             break
+        active_changed = False
         trace_slot = -1
         if teacher_trace is not None:
             trace_slot = _trace_vnd_state(teacher_trace,current,bits,passes)
@@ -1774,6 +1797,7 @@ def _vnd_oriented_arrays(routes, directions, travel, processing, points, eligibl
                 costs[r] = _oriented_route_cost(current[r], bits[r], travel, processing)
         if route_objective:
             score = max(costs)
+        protect_heads = route_only and _oriented_heads_legal(current, bits, points, parameters)
         if not route_objective and use_schedule_bound and math.isfinite(score):
             for left in (0, 2):
                 if dirty[left] or dirty[left + 1] or not len(progress[left]):
@@ -1825,6 +1849,14 @@ def _vnd_oriented_arrays(routes, directions, travel, processing, points, eligibl
                     seen[a, b], seen[b, a] = stamp, stamp
                 if move == 6 and iu + 1 == lengths[ru] and iv + 1 == lengths[rv]:
                     continue
+                if route_only:
+                    untouched_longest = False
+                    for r in range(4):
+                        if (r != ru and r != rv and costs[r] >= score - 1.e-8):
+                            untouched_longest = True
+                            break
+                    if untouched_longest:
+                        continue
                 merge_needed = False
                 if fixed_starts is not None and move != 4:
                     a_fixed,b_fixed = _move_segments(current,move,ru,iu,rv,iv)
@@ -1944,9 +1976,11 @@ def _vnd_oriented_arrays(routes, directions, travel, processing, points, eligibl
                         # route-cycle costs only. Coordination is evaluated
                         # once per fully improved individual by the runner.
                         value = max(candidate_costs)
-                        if value < score-1.e-8:
+                        if value < score-1.e-8 and (not protect_heads or _oriented_heads_legal(
+                                candidate, candidate_bits, points, parameters)):
                             current,bits,score = candidate,candidate_bits,value
                             dirty[:] = True
+                            active_changed = True
                             accepted += 1
                             improved = True
                             break
@@ -2052,7 +2086,8 @@ def _vnd_oriented_arrays(routes, directions, travel, processing, points, eligibl
                     cu = _oriented_route_cost(candidate[ru], candidate_bits[ru], travel, processing)
                     cv = 0. if move == 4 else _oriented_route_cost(candidate[rv], candidate_bits[rv], travel, processing)
                     value = max(cu, cv, untouched)
-                    if value < score - 1.e-8:
+                    if value < score - 1.e-8 and (not protect_heads or _oriented_heads_legal(
+                            candidate, candidate_bits, points, parameters)):
                         if teacher_trace is not None:
                             _trace_vnd_action(teacher_trace,trace_slot,move,u,v,ru,iu,rv,iv,operations,True)
                         current, bits, score = candidate, candidate_bits, value
@@ -2115,7 +2150,7 @@ def _vnd_oriented_arrays(routes, directions, travel, processing, points, eligibl
                     break
             if improved:
                 break
-        if not improved:
+        if single_pass or not improved:
             return current, bits, score, operations, accepted, False, False, rejected
 
 
@@ -2943,12 +2978,14 @@ class _NumericIndividual:
     directions: list | None = None
     rejected_pairs: int = 0
     native: tuple | None = None
+    deadlock_progress: tuple = (0, 0., 0.)
 
 
 def _remember_vnd(cache, identity, result_identity, individual):
     # One completed VND may introduce TWO distinct keys. Evict after both
     # insertions; evicting just once beforehand lets the cache grow unbounded.
-    for key in (identity, result_identity):
+    keys = (identity,) if result_identity is None or result_identity == identity else (identity, result_identity)
+    for key in keys:
         cache.pop(key, None)
         cache[key] = individual
     while len(cache) > 4096:
@@ -3112,6 +3149,43 @@ def _oriented_identity(routes, directions):
                  for route, bits in zip(routes, directions))
 
 
+def _revised_fixed_preferences(workspace, pending, rng):
+    """Balance rail loads, then guide each rail's robots by longitudinal position."""
+    eligible = workspace.eligible
+    groups = [[], []]
+    loads = [0., 0.]
+    flexible = []
+    for node in pending:
+        rails = [rail for rail in range(2) if eligible[node, 2 * rail:2 * rail + 2].any()]
+        if len(rails) == 2:
+            flexible.append(node)
+        else:
+            rail, = rails
+            groups[rail].append(node)
+            loads[rail] += workspace.processing[node]
+    for node in flexible:
+        y = workspace.points[node, :, 1].mean() - sum(workspace.config.workspace_y) / 2.
+        rail = min(range(2), key=lambda r: (loads[r], (2 * r - 1) * y))
+        groups[rail].append(node)
+        loads[rail] += workspace.processing[node]
+
+    preferences = np.zeros_like(eligible)
+    for rail, nodes in enumerate(groups):
+        if not nodes:
+            continue
+        xs = workspace.points[nodes, :, 0]
+        midpoints = xs.mean(axis=1)
+        order = np.argsort(midpoints, kind='stable')
+        accumulated = np.cumsum(workspace.processing[np.asarray(nodes)[order]])
+        center = midpoints[order[np.searchsorted(accumulated, accumulated[-1] / 2.)]]
+        half_gap = workspace.config.same_rail_sd / 2.
+        cut = center + rng.uniform(-half_gap, half_gap)
+        left = 2 * rail
+        preferences[nodes, left] = xs.min(axis=1) <= cut
+        preferences[nodes, left + 1] = xs.max(axis=1) >= cut
+    return preferences
+
+
 def _run_hga_oriented_native(parents, config, settings, *, seed, scope, checkpoints, method_id,
                              time_limit=math.inf, vnd_observer=None, fixed_taskset=None,
                              init_mode='original', initialization_only=False):
@@ -3126,9 +3200,35 @@ def _run_hga_oriented_native(parents, config, settings, *, seed, scope, checkpoi
     accounting = evaluator.accounting
     last_progress = time.perf_counter()
 
-    route_objective = settings.vnd_objective == 'ROUTE_CYCLE'
+    revised = init_mode == 'revised'
+    route_objective = settings.vnd_objective == 'ROUTE_CYCLE' or revised
     reuse_native=config.tcp_constraints
-    tcp_vnd=config.tcp_constraints and route_objective
+    tcp_vnd=config.tcp_constraints and route_objective and not revised
+    iteration_checkpoints = {}
+    revised_s3a_time = {'initialization': 0., 'search': 0.}
+
+    def revised_native(routes, directions):
+        started = time.perf_counter()
+        native_code = np.full(1, -1, np.int64)
+        native = _priority_arrays(routes, workspace.travel, workspace.processing,
+            workspace.points, workspace.parameters, directions, native_code=native_code)
+        duration = time.perf_counter() - started
+        revised_s3a_time[evaluator.tcp_phase] += duration
+        accounting.scheduler_time += duration
+        accounting.reference_calls += 1
+        evaluator.observe_tcp_native(native, routes, workspace.ids, native_code=int(native_code[0]))
+        return native
+
+    def objective(item):
+        if revised:
+            completed, ratio, end_time = item.deadlock_progress
+            return item.cmax, (-completed, -ratio, -end_time), item.identity
+        return item.cmax, item.rejected_pairs, item.lower, item.identity
+
+    def identity_for(routes, bits):
+        if revised:
+            return tuple((2 * r + d).tobytes() for r, d in zip(routes, bits))
+        return _oriented_identity(routes, bits)
 
     def initial_native(routes,directions):
         return evaluator.native_initial_result(routes,workspace.travel,workspace.processing,
@@ -3157,7 +3257,8 @@ def _run_hga_oriented_native(parents, config, settings, *, seed, scope, checkpoi
 
     def local(routes, directions, selected):
         started = time.perf_counter()
-        identity = _oriented_identity(routes, directions)
+        single_pass = revised and evaluator.tcp_phase == 'search'
+        identity = identity_for(routes, directions)
         previous = cache.get(identity)
         unique = previous is None
         if unique:
@@ -3175,7 +3276,8 @@ def _run_hga_oriented_native(parents, config, settings, *, seed, scope, checkpoi
                 route_objective=route_objective,teacher_trace=trace,
                 fixed_starts=workspace.fixed_starts, fixed_stops=workspace.fixed_stops,
                 fixed_lookup=workspace.fixed_lookup,native_state=native_state,
-                tcp_candidate_cap=settings.vnd_tcp_candidate_cap or 0)
+                tcp_candidate_cap=settings.vnd_tcp_candidate_cap or 0,
+                **({'route_only': True, 'single_pass': single_pass} if revised else {}))
             if tcp_vnd:
                 accounting.reference_calls += int(sum(native_state[4]))
                 evaluator.observe_tcp_vnd(native_state,workspace.ids)
@@ -3190,7 +3292,7 @@ def _run_hga_oriented_native(parents, config, settings, *, seed, scope, checkpoi
             accounting.vnd_schedule_bound_prunes += int(hits[2])
             accounting.vnd_pass_cap_hits += int(pass_hit)
             accounting.vnd_candidate_cap_hits += int(candidate_hit)
-            terminal = _oriented_identity(result, bits)
+            terminal = identity_for(result, bits)
             lower = (float(score) if route_objective else
                      max(_oriented_route_cost(r, d, workspace.travel, workspace.processing) for r, d in zip(result, bits)))
             encoded = [2 * r + d for r, d in zip(result, bits)]
@@ -3209,7 +3311,18 @@ def _run_hga_oriented_native(parents, config, settings, *, seed, scope, checkpoi
         if route_objective:
             # Exactly one complete fixed-gene native evaluation per improved
             # individual, including VND cache hits. The best recorder reuses it.
-            if tcp_vnd:
+            if revised:
+                native = revised_native(previous.routes, previous.directions)
+                value = float(native[0])
+                progress = ((0, 0., 0.) if math.isfinite(value) else
+                            tcp_operation_progress(native[2], sum(map(len, previous.routes))))
+                if unique:
+                    # One pass need not leave a local optimum. The output
+                    # genome must still get its own scan when used as input.
+                    _remember_vnd(cache, identity, None if single_pass else terminal, previous)
+                previous = replace(previous, cmax=value if math.isfinite(value) else math.inf,
+                                   deadlock_progress=progress)
+            elif tcp_vnd:
                 native=previous.native
             elif reuse_native and evaluator.tcp_phase=='initialization':
                 native=initial_native(previous.routes,previous.directions)
@@ -3220,9 +3333,10 @@ def _run_hga_oriented_native(parents, config, settings, *, seed, scope, checkpoi
                 accounting.scheduler_time += time.perf_counter() - started
                 accounting.reference_calls += 1
                 evaluator.observe_tcp_native(native,previous.routes,workspace.ids)
-            previous.cmax = float(native[0])
-            if unique:
-                _remember_vnd(cache, identity, terminal, previous)
+            if not revised:
+                previous.cmax = float(native[0])
+                if unique:
+                    _remember_vnd(cache, identity, terminal, previous)
         accounting.candidate_count += 1
         accounting.remaining_deadlock += int(not math.isfinite(previous.cmax))
         record(previous.routes, previous.directions, previous.selected, previous.cmax,
@@ -3230,7 +3344,9 @@ def _run_hga_oriented_native(parents, config, settings, *, seed, scope, checkpoi
         return previous
 
     init_started = time.perf_counter()
-    for index in range(settings.mu):
+    initial_unique = {}
+    initial_feasible = 0
+    for index in range(10 * settings.mu if revised else settings.mu):
         if evaluator.expired:
             break
         selected = workspace.initial_selected.copy()
@@ -3242,6 +3358,7 @@ def _run_hga_oriented_native(parents, config, settings, *, seed, scope, checkpoi
         else:
             pending = [int(n) for p in selected for n in workspace.pattern_nodes[p] if n >= 0]
             rng.shuffle(pending)
+            preferences = _revised_fixed_preferences(workspace, pending, rng) if revised else None
             routes = [np.empty(0, np.int64) for _ in range(4)]
             directions = [np.empty(0, np.int64) for _ in range(4)]
             for node in pending:
@@ -3254,7 +3371,8 @@ def _run_hga_oriented_native(parents, config, settings, *, seed, scope, checkpoi
                 elif workspace.fixed:
                     robot,position,bit = _insert_fixed_oriented(node,routes,directions,workspace.eligible,
                         workspace.travel,workspace.processing,workspace.fixed_starts,workspace.fixed_stops,
-                        workspace.fixed_lookup,_FIXED_INITIALIZATION_SHORTEST)
+                        workspace.fixed_lookup,revised or _FIXED_INITIALIZATION_SHORTEST,
+                        **({'preferred': preferences[node]} if revised else {}))
                 else:
                     robot, position, bit = _insert_oriented(node, routes, directions, workspace.eligible,
                         workspace.travel, workspace.processing, workspace.parent_index, True)
@@ -3265,7 +3383,7 @@ def _run_hga_oriented_native(parents, config, settings, *, seed, scope, checkpoi
                     routes,directions = _merge_fixed_arrays(routes,directions,workspace.fixed_starts,
                         workspace.fixed_stops,workspace.fixed_lookup)
         routes, directions = workspace.repair(routes, selected, directions=directions)
-        if index < settings.initialization_reference_limit:
+        if not revised and index < settings.initialization_reference_limit:
             # Keep the existing unmodified initialization proposals as native
             # incumbents as well. These precede VND and are not offspring.
             if reuse_native:
@@ -3280,15 +3398,34 @@ def _run_hga_oriented_native(parents, config, settings, *, seed, scope, checkpoi
                     evaluator.observe_tcp_native(native,routes,workspace.ids)
             record(routes, directions, selected, native[0], f'HGA_ORIENTED_INITIAL_{index}',
                    native=native if route_objective or reuse_native else None)
-        population.append(local(routes, directions, selected))
+        individual = local(routes, directions, selected)
+        if revised:
+            if individual.identity not in initial_unique:
+                initial_unique[individual.identity] = individual
+                initial_feasible += int(math.isfinite(individual.cmax))
+            if initial_feasible == settings.mu:
+                break
+        else:
+            population.append(individual)
         now = time.perf_counter()
         if now - last_progress >= 60.:
             print('HGA_ORIENTED_INITIALIZATION', len(parents), seed, index + 1, round(evaluator.elapsed, 3),
                   'vnd_unique/cache/operations', accounting.vnd_unique_calls, accounting.vnd_cache_hits,
                   accounting.vnd_candidate_operations, flush=True)
             last_progress = now
-    initialization_time = time.perf_counter() - init_started
+    if revised:
+        population = sorted(initial_unique.values(), key=objective)[:settings.mu]
+        initial_unique.clear()
+        evaluator.tcp_diagnostics['initial_feasible_population'] = initial_feasible
+        evaluator.tcp_diagnostics['iteration_checkpoints'] = iteration_checkpoints
+        evaluator.tcp_diagnostics['s3a_runtime_s'] = revised_s3a_time
+        cache.clear()  # Initial VND and offspring VND have different stopping rules.
+    initialization_time = evaluator.elapsed if revised else time.perf_counter() - init_started
     initial_candidate, initial_calls = evaluator.best, accounting.reference_calls
+    if revised:
+        print('HGA_REVISED_INITIALIZED', os.getpid(), initial_feasible, initial_calls,
+              initial_candidate.metrics.cmax if initial_candidate else None,
+              round(initialization_time, 3), flush=True)
     if initialization_only:
         return evaluator.finish(method_id=method_id,method_config_hash=canonical_config_hash(settings),
             iterations=0,initialization_time=initialization_time,termination_reason='INITIALIZATION_ONLY',
@@ -3297,10 +3434,8 @@ def _run_hga_oriented_native(parents, config, settings, *, seed, scope, checkpoi
     if hasattr(evaluator,'_initial_native_results'):
         evaluator._initial_native_results.clear()
     evaluator.start_tcp_search()
+    initial_vnd_time = accounting.local_search_time
     iterations, attempts = 0, 0
-
-    def objective(item):
-        return item.cmax, item.rejected_pairs, item.lower, item.identity
 
     while iterations < settings.max_iterations and population and not evaluator.expired:
         attempts += 1
@@ -3334,10 +3469,13 @@ def _run_hga_oriented_native(parents, config, settings, *, seed, scope, checkpoi
         try:
             routes, directions = workspace.repair(inherited, selected, ra, directions=inherited_bits)
             accounting.crossover_time += time.perf_counter() - started
-            child = local(routes, directions, selected)
+            if not revised:
+                child = local(routes, directions, selected)
         except ValueError as error:
             evaluator.reject_construction(f'HGA oriented child {attempts}: {error}')
             continue
+        if revised:
+            child = local(routes, directions, selected)
         iterations += 1  # only a successfully constructed, completely improved child
         population.append(child)
         if len(population) >= settings.mu + settings.lambda_size:
@@ -3354,7 +3492,16 @@ def _run_hga_oriented_native(parents, config, settings, *, seed, scope, checkpoi
             accounting.population_management_time += time.perf_counter() - started
             accounting.population_survival_events += 1
         now = time.perf_counter()
-        if iterations % 10000 == 0 or now - last_progress >= 60.:
+        if revised and iterations in REVISED_ITERATION_CHECKPOINTS:
+            iteration_checkpoints[iterations] = (evaluator.best.metrics.cmax if evaluator.best else None,
+                                                now - evaluator.started)
+        if revised and (iterations in REVISED_ITERATION_CHECKPOINTS or now - last_progress >= 60.):
+            print('HGA_REVISED_PROGRESS', os.getpid(), iterations, round(now - evaluator.started, 3),
+                  evaluator.best.metrics.cmax if evaluator.best else None,
+                  'search_vnd/s3a_s', round(accounting.local_search_time - initial_vnd_time, 3),
+                  round(revised_s3a_time['search'], 3), flush=True)
+            last_progress = now
+        elif not revised and (iterations % 10000 == 0 or now - last_progress >= 60.):
             print('HGA_ORIENTED_PROGRESS', len(parents), seed, iterations, round(evaluator.elapsed, 3),
                   evaluator.best.metrics.cmax if evaluator.best else None, 'vnd_unique/cache/operations',
                   accounting.vnd_unique_calls, accounting.vnd_cache_hits, accounting.vnd_candidate_operations, flush=True)
@@ -3363,7 +3510,8 @@ def _run_hga_oriented_native(parents, config, settings, *, seed, scope, checkpoi
         iterations=iterations, initialization_time=initialization_time,
         termination_reason='TIME_LIMIT' if evaluator.expired else 'ITERATION_LIMIT',
         initial_candidate=initial_candidate, initial_reference_calls=initial_calls,
-        diagnostics=((
+        diagnostics=(('spatially guided shortest-route initialization; one route-only M1-M6 scan per child; '
+                      'one S3a evaluation per complete individual',) if revised else (
             'explicit oriented genes; complete route-cycle M1-M6 VND; native coordinated population selection',
             ('qualified route-cost proposals checked by shared TCP kernel; final native arrays reused'
              if tcp_vnd else 'one fixed-gene native evaluation per complete individual; no internal NATIVE')) if route_objective else (
@@ -3394,8 +3542,16 @@ def run_adapted_hga(
     init_mode: str = 'original',
     initialization_only: bool = False,
 ) -> BaselineResult:
-    if init_mode not in ('original','tcp_gi'):
-        raise ValueError('init_mode must be original or tcp_gi')
+    if init_mode not in ('original', 'tcp_gi', 'revised'):
+        raise ValueError('init_mode must be original, tcp_gi or revised')
+    if init_mode == 'revised':
+        if (fixed_taskset is None or not scientific_config.tcp_constraints or certify
+                or common_seed is not None or vnd_observer is not None
+                or candidate_evaluator is not priority_schedule
+                or any(cap is not None for cap in (hga_config.vnd_max_passes,
+                    hga_config.vnd_candidate_cap, hga_config.vnd_tcp_candidate_cap))):
+            raise ValueError('HGA-Revised requires fixed TCP tasks, the native scheduler and unbounded VND')
+        method_id = REVISED_METHOD_ID
     if init_mode=='tcp_gi' and (fixed_taskset is None or not scientific_config.tcp_constraints
                                or hga_config.vnd_objective!='ROUTE_CYCLE'):
         raise ValueError('TCP-GI requires the fixed TCP taskset and existing ROUTE_CYCLE HGA')

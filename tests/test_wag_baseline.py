@@ -178,6 +178,44 @@ def test_iafgi_wag_original_only_matches_default_initial_candidate():
     assert full.initial_candidate.metrics.cmax==only.metrics.cmax
 
 
+@pytest.mark.parametrize('recover', (False, True))
+def test_wag_native_start_searches_from_deadlock_without_reevaluation(monkeypatch, recover):
+    import math
+    from mrta_baselines import wag_vns as w
+    from mrta_reference.fixed_taskset import generate_taskset
+    from mrta_reference.model import ScheduleStatus, TCP_SCIENTIFIC_CONFIG_V1
+    from mrta_reference.scope import TCP_SCOPE_V1
+
+    config = TCP_SCIENTIFIC_CONFIG_V1
+    taskset = generate_taskset((ParentWeld('a', (1., 10.), (2., 10.)),), config)
+    solution = canonicalize(taskset.parents, taskset.patterns, {0: (taskset.tasks[0].task_id,)}, config)
+    start = canonicalize(taskset.parents, taskset.patterns, {1: (taskset.tasks[0].task_id,)}, config)
+    native = w.priority_schedule(solution, config)
+    assert native.feasible
+    failed = replace(native, status=ScheduleStatus.DEADLOCK, cmax=None, operations=(),
+                     directions=((), (0,), (), ()))
+
+    def original_initialization(*args, **kwargs):
+        pytest.fail('native start must skip WAG initialization')
+
+    monkeypatch.setattr(w, 'generate_wag_assignments', original_initialization)
+    for operator in ('wag_move_candidates', 'wag_swap_candidates', 'wag_lns_candidates'):
+        monkeypatch.setattr(w, operator, lambda *a, **kw: (solution,) if recover else ())
+    trace = {}
+    result = w.run_adapted_wag_vns(
+        taskset.parents, config, w.AdaptedWAGConfig(imax=3), seed=7, time_limit=math.inf,
+        scope=TCP_SCOPE_V1, checkpoints=(), certify=False, candidate_evaluator=w.priority_schedule,
+        fixed_taskset=taskset, native_start=(start, failed), round_observer=trace.__setitem__,
+    )
+    assert result.initial_reference_calls == result.certifier_calls == 0
+    assert result.iterations == 3 and result.termination_reason == 'ITERATION_LIMIT'
+    assert result.solution == (solution if recover else start)
+    assert result.directions == (native.directions if recover else failed.directions)
+    assert result.schedule.feasible == recover
+    assert result.reference_calls == int(recover)
+    assert trace == dict.fromkeys((1, 2, 3), native.cmax if recover else None)
+
+
 def _fixed_original_wag_fixture():
     from mrta_reference.fixed_taskset import generate_taskset
     from mrta_reference.model import ParentWeld, ScientificConfig

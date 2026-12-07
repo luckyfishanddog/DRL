@@ -310,14 +310,15 @@ def _search(initial, operators, seed, rounds, budget, checkpoints, eligible, poi
     return best, evaluations, trace
 
 
-def run_vns(workspace, initial, operators, seed, *, rounds=VNS_ROUNDS, budget=VNS_EVALUATIONS):
+def run_vns(workspace, initial, operators, seed, *, rounds=VNS_ROUNDS, budget=VNS_EVALUATIONS,
+            checkpoints=CONVERGENCE_ROUNDS):
     """Run fixed-budget VNS and return the native timeline of the best visited state."""
     started = time.perf_counter()
     workspace.validate(initial.routes, initial.bits)
     w = workspace.numeric
     result, evaluations, trace = _search(
         (initial.routes, initial.bits, initial.value, initial.native_code, initial.operations, initial.completion),
-        operators, seed, rounds, budget, CONVERGENCE_ROUNDS, w.eligible, w.points, w.processing,
+        operators, seed, rounds, budget, checkpoints, w.eligible, w.points, w.processing,
         w.parameters, w.fixed_starts, w.fixed_stops, w.fixed_lookup)
     routes, bits, value, code, operations, completion = result
     costs, loads = workspace.costs(routes, bits)

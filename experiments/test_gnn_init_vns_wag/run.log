@@ -1,0 +1,55 @@
+TRAIN teacher run
+ASSIGNMENT_PENDING partial 3000 layouts 3 workers
+WAG_VALIDATION 500 / 500 pending 0
+ASSIGNMENT_PENDING partial 2216 layouts 24 workers
+ASSIGNMENT_PENDING partial 1 layouts 1 workers
+ASSIGNMENT_PENDING partial 1 layouts 1 workers
+WAG_TEACHERS 2999 / 3000 attempts 3002
+ASSIGNMENT_BUILD_GRAPHS 2999 workers 24
+ASSIGNMENT_DATA {"layouts":2999,"train":2700,"holdout":299,"atoms":407862,"read_s":0.04475499992258847,"graph_s":23.63370110001415,"graph_workers":24,"train_threads":8}
+ASSIGNMENT_EPOCH {"gat_layers":2,"epoch":1,"train_loss":0.7632157942983839,"held_loss":0.7578203018293732,"held_accuracy":0.7326075149360588,"train_s":5.595118199940771,"epoch_s":5.7823681000154465}
+ASSIGNMENT_EPOCH {"gat_layers":2,"epoch":2,"train_loss":0.7283092075807077,"held_loss":0.7097808272144867,"held_accuracy":0.6768379993087443,"train_s":5.513376099988818,"epoch_s":5.699198900023475}
+ASSIGNMENT_EPOCH {"gat_layers":2,"epoch":3,"train_loss":0.6822805545065138,"held_loss":0.6569667263174536,"held_accuracy":0.8986816767886239,"train_s":5.506292700069025,"epoch_s":5.696782700018957}
+ASSIGNMENT_EPOCH {"gat_layers":2,"epoch":4,"train_loss":0.6285127687454224,"held_loss":0.6004504820574885,"held_accuracy":0.8974226040586579,"train_s":5.526416199980304,"epoch_s":5.710625699954107}
+ASSIGNMENT_EPOCH {"gat_layers":2,"epoch":5,"train_loss":0.5708570034415633,"held_loss":0.5427631448742538,"held_accuracy":0.8968794746457315,"train_s":5.508161299978383,"epoch_s":5.697526499978267}
+ASSIGNMENT_EPOCH {"gat_layers":2,"epoch":6,"train_loss":0.5148648019190187,"held_loss":0.4892408016533357,"held_accuracy":0.8969782254480818,"train_s":5.461124299908988,"epoch_s":5.647750000003725}
+ASSIGNMENT_EPOCH {"gat_layers":2,"epoch":7,"train_loss":0.4646311498571325,"held_loss":0.44233700643016344,"held_accuracy":0.8977188564657088,"train_s":5.53154610004276,"epoch_s":5.7201346000656486}
+ASSIGNMENT_EPOCH {"gat_layers":2,"epoch":8,"train_loss":0.421671684494725,"held_loss":0.40316114467521974,"held_accuracy":0.8975213548610083,"train_s":5.511616399977356,"epoch_s":5.698946200078353}
+ASSIGNMENT_EPOCH {"gat_layers":2,"epoch":9,"train_loss":0.38536304460631476,"held_loss":0.3702851688383415,"held_accuracy":0.8976941687651212,"train_s":5.485371100017801,"epoch_s":5.6702669999795035}
+ASSIGNMENT_EPOCH {"gat_layers":2,"epoch":10,"train_loss":0.3555887974191595,"held_loss":0.3442057140894159,"held_accuracy":0.8962869698316299,"train_s":5.500801600050181,"epoch_s":5.690431999973953}
+ASSIGNMENT_EPOCH {"gat_layers":2,"epoch":11,"train_loss":0.3317773077664552,"held_loss":0.3222499612382423,"held_accuracy":0.8977435441662963,"train_s":5.528494999976829,"epoch_s":5.7177569000050426}
+ASSIGNMENT_EPOCH {"gat_layers":2,"epoch":12,"train_loss":0.31229109525680543,"held_loss":0.3054020541368121,"held_accuracy":0.8975707302621834,"train_s":5.44111279991921,"epoch_s":5.625612600008026}
+ASSIGNMENT_EPOCH {"gat_layers":2,"epoch":13,"train_loss":0.2968136109687664,"held_loss":0.2907430857519641,"held_accuracy":0.8980644842739347,"train_s":5.450557400006801,"epoch_s":5.641676199971698}
+ASSIGNMENT_EPOCH {"gat_layers":2,"epoch":14,"train_loss":0.2837936679301439,"held_loss":0.279279001281413,"held_accuracy":0.8986569890880364,"train_s":5.425944100017659,"epoch_s":5.610591600066982}
+ASSIGNMENT_EPOCH {"gat_layers":2,"epoch":15,"train_loss":0.27344722933239407,"held_loss":0.2697610484317792,"held_accuracy":0.8995210586086012,"train_s":5.476443400024436,"epoch_s":5.663053800002672}
+ASSIGNMENT_EPOCH {"gat_layers":2,"epoch":16,"train_loss":0.2650201125498171,"held_loss":0.26208056454674455,"held_accuracy":0.8992248062015504,"train_s":5.536237100022845,"epoch_s":5.723702999996021}
+ASSIGNMENT_EPOCH {"gat_layers":2,"epoch":17,"train_loss":0.258008986181683,"held_loss":0.25636207170311026,"held_accuracy":0.9002616896262282,"train_s":5.484417099971324,"epoch_s":5.676337199984118}
+ASSIGNMENT_EPOCH {"gat_layers":2,"epoch":18,"train_loss":0.2522548144393497,"held_loss":0.2504987939943039,"held_accuracy":0.9010023206438552,"train_s":5.498908799956553,"epoch_s":5.681767100002617}
+ASSIGNMENT_EPOCH {"gat_layers":2,"epoch":19,"train_loss":0.24745162864526113,"held_loss":0.24610246035167604,"held_accuracy":0.9021873302720584,"train_s":5.491739100078121,"epoch_s":5.677473500021733}
+ASSIGNMENT_EPOCH {"gat_layers":2,"epoch":20,"train_loss":0.24317292312781016,"held_loss":0.24160301854777894,"held_accuracy":0.9031995259961487,"train_s":5.6028856000630185,"epoch_s":5.792297799955122}
+ASSIGNMENT_EPOCH {"gat_layers":2,"epoch":21,"train_loss":0.23879291165758063,"held_loss":0.23795948050492582,"held_accuracy":0.9051992297437417,"train_s":5.569237099960446,"epoch_s":5.7554518999531865}
+ASSIGNMENT_EPOCH {"gat_layers":2,"epoch":22,"train_loss":0.23586869623925952,"held_loss":0.23578204149785248,"held_accuracy":0.9045820372290525,"train_s":5.61433309991844,"epoch_s":5.808982899994589}
+ASSIGNMENT_EPOCH {"gat_layers":2,"epoch":23,"train_loss":0.23363732660258257,"held_loss":0.2339016741334794,"held_accuracy":0.9053473559472671,"train_s":5.5084981000982225,"epoch_s":5.701301800087094}
+ASSIGNMENT_EPOCH {"gat_layers":2,"epoch":24,"train_loss":0.231900197090926,"held_loss":0.23232796568934336,"held_accuracy":0.9053967313484422,"train_s":5.565116599900648,"epoch_s":5.762678899918683}
+WAG_GAT2 2700 299 selected_epoch 24
+ASSIGNMENT_PENDING gnn_search_job 500 layouts 24 workers
+python.exe : Traceback (most recent call last):
+所在位置 行:25 字符: 5
++     & $drlPython -B -u -X utf8 $drlRunner --study all --workers 24 -- ...
++     ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (Traceback (most recent call last)::String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+  File "D:\pybullet_test\DRL\scripts\run_wag_vns_s3a_validation.py", line 702, in <module>
+    main()
+  File "D:\pybullet_test\DRL\scripts\run_wag_vns_s3a_validation.py", line 646, in main
+    gnn_validation_stage(args.workers)
+  File "D:\pybullet_test\DRL\scripts\run_wag_vns_s3a_validation.py", line 411, in gnn_validation_stage
+    pipeline._run_assignment_jobs(pending, set(), workers, pipeline._assignment_worker_init, gnn_search_job,
+  File "D:\pybullet_test\DRL\scripts\run_hga_k2_0p5m_train.py", line 1156, in _run_assignment_jobs
+    batches = ([item for item in pending if item['name'] in pilot],
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "D:\pybullet_test\DRL\scripts\run_hga_k2_0p5m_train.py", line 1156, in <listcomp>
+    batches = ([item for item in pending if item['name'] in pilot],
+                                            ~~~~^^^^^^^^
+TypeError: tuple indices must be integers or slices, not str

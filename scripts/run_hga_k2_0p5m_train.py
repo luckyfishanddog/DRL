@@ -646,14 +646,15 @@ def _read_assignment_checkpoint(path, depth, settings=None):
     return checkpoint
 
 
-def _assignment_training_examples(items, settings, workers, train_threads, started):
+def _assignment_training_examples(items, settings, workers, train_threads, started, *, teachers=None):
     import torch
     from mrta_search.gnn_vns_br import FeatureConfig
 
     normalization = FeatureConfig(**settings['normalization'])
-    teachers = read_teachers(items)
-    missing = [i['name'] for i in items if teachers.get(i['name'], {}).get('status') != 'FEASIBLE'
-               or teachers[i['name']]['route_available'] != '1']
+    if teachers is None:
+        teachers = {name: row for name, row in read_teachers(items).items()
+                    if row['status'] == 'FEASIBLE' and row['route_available'] == '1'}
+    missing = [i['name'] for i in items if i['name'] not in teachers]
     if missing:
         raise ValueError(f'{len(missing)} usable S3a teachers missing (first layouts: {missing[:5]})')
     workers = min(base.worker_count(base.resource_info(workers)), len(items))
@@ -955,23 +956,23 @@ def _assignment_validation_order(items):
     return pilot + [item for item in ordered if item['name'] not in used]
 
 
-def _load_assignment_model(depth):
+def _load_assignment_model(depth, *, path=None):
     from mrta_search.gnn_vns_br import AssignmentGAT, FeatureConfig
 
-    checkpoint = _read_assignment_checkpoint(_assignment_depth_model_path(depth), depth)
+    checkpoint = _read_assignment_checkpoint(_assignment_depth_model_path(depth) if path is None else path, depth)
     model = AssignmentGAT(normalization=FeatureConfig(**checkpoint['settings']['normalization']), gat_layers=depth)
     model.load_state_dict(checkpoint['state_dict'])
     return model.eval()
 
 
-def _assignment_worker_init():
+def _assignment_worker_init(path=None):
     import torch
     from numba import set_num_threads
 
     global _ASSIGNMENT_MODEL
     set_num_threads(1)
     torch.set_num_threads(1)
-    _ASSIGNMENT_MODEL = _load_assignment_model(2)
+    _ASSIGNMENT_MODEL = _load_assignment_model(2, path=path)
 
 
 def _assignment_start(item, model):
@@ -1144,15 +1145,18 @@ def _run_assignment_jobs(pending, pilot, workers, initializer, job, save, *, thr
         return
     environment = base.resource_info(workers)
     workers = min(environment['cpu_workers'] if threaded else base.worker_count(environment), len(pending))
-    print('ASSIGNMENT_PENDING', job.__name__, len(pending), 'layouts', workers, 'workers', flush=True)
+    print('ASSIGNMENT_PENDING', getattr(job, '__name__', type(job).__name__),
+          len(pending), 'layouts', workers, 'workers', flush=True)
     if workers == 1:
         if initializer is not None:
             initializer(*initargs)
         for item in pending:
             save(job(item))
         return
-    batches = ([item for item in pending if item['name'] in pilot],
-               [item for item in pending if item['name'] not in pilot])
+    batches = (pending,)
+    if pilot:
+        batches = ([item for item in pending if item['name'] in pilot],
+                   [item for item in pending if item['name'] not in pilot])
     executor = ThreadPoolExecutor if threaded else ProcessPoolExecutor
     with executor(max_workers=workers, initializer=initializer, initargs=initargs) as pool:
         for batch in batches:

@@ -1,12 +1,12 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import lru_cache
 import itertools
 import math
 import random
 import time
-from typing import Mapping, Sequence
+from typing import Callable, Mapping, Sequence
 
 import numpy as np
 from numba import njit
@@ -23,6 +23,9 @@ from mrta_reference.model import (
     FormalScope,
     ParentWeld,
     Route,
+    OperationKind,
+    ScheduleResult,
+    ScheduleStatus,
     ScientificConfig,
     SplitKind,
     SplitPattern,
@@ -35,11 +38,14 @@ from mrta_reference.fixed_taskset import fixed_patterns, expand_routes
 from .common import (
     BaselineAccounting,
     BaselineResult,
+    BaselineStatus,
     CandidateEvaluator,
     CommonBaselineEvaluator,
     EvaluatedCandidate,
     canonical_config_hash,
     iafgi_motion_risk,
+    tcp_failure_order,
+    tcp_operation_progress,
 )
 
 
@@ -1809,6 +1815,7 @@ def _evaluate_routed_assignment(
     evaluator: CommonBaselineEvaluator,
     *,
     source: str,
+    native_failure: _NativeWAGFailure | None = None,
 ) -> None:
     key = assignment.patterns, tuple(tuple(sorted(r.block_ids)) for r in assignment.routes)
     if not hasattr(evaluator, '_wag_routed_assignments'):
@@ -1859,6 +1866,7 @@ def _evaluate_routed_assignment(
         table_ids, index, points, travel, processing, parameters, encoded, scored = context
     for index, (nominal_cost, routes) in enumerate(combinations):
         native_arrays = None
+        failed_rank = None
         if evaluator.expired:
             break
         lower = processing_bound if tcp else nominal_cost
@@ -1889,7 +1897,16 @@ def _evaluate_routed_assignment(
                                              native_code=None if native_code is None else int(native_code[0]))
             value = native_arrays[0]
             scored.add(routes)
-            if not math.isfinite(value) or (evaluator.best is not None and value >= evaluator.best.metrics.cmax - 1.e-8):
+            if not math.isfinite(value):
+                if native_failure is None or evaluator.best is not None:
+                    continue
+                code = int(native_code[0])
+                total = sum(map(len, arrays))
+                progress = tcp_operation_progress(native_arrays[2], total) if code == 2 else (0, 0., 0.)
+                failed_rank = (2 if code == 2 else int(code == 1), *progress)
+                if failed_rank <= native_failure.rank:
+                    continue
+            elif evaluator.best is not None and value >= evaluator.best.metrics.cmax - 1.e-8:
                 continue
         candidate = routes if isinstance(routes, CanonicalSolution) else _canonicalize_cached(
             assignment.parents, assignment.patterns, dict(enumerate(routes)), scientific_config,
@@ -1900,10 +1917,36 @@ def _evaluate_routed_assignment(
             from mrta_reference.scope import TCP_EVENT_POLICY_ID, NATIVE_PRIORITY_POLICY_ID
             policy = TCP_EVENT_POLICY_ID if scientific_config.tcp_constraints else NATIVE_PRIORITY_POLICY_ID
             native_schedule = _schedule_from_arrays(*native_arrays, table_ids, policy)
+        if failed_rank is not None:
+            native_failure.solution = candidate
+            native_failure.schedule = replace(native_schedule, status=_NATIVE_FAILURE_STATUS[failed_rank[0]])
+            native_failure.rank = failed_rank
+            continue
         evaluator.evaluate(candidate, source=f"{source}_ROUTE_COMBINATION_{index}",
                            **({'native_schedule': native_schedule} if native_schedule is not None else {}))
     if not evaluator.expired:
         evaluator._wag_routed_assignments.add(key)
+
+
+_NATIVE_FAILURE_STATUS = (ScheduleStatus.NUMERIC_FAILURE, ScheduleStatus.INFEASIBLE, ScheduleStatus.DEADLOCK)
+
+
+@dataclass
+class _NativeWAGFailure:
+    solution: CanonicalSolution
+    schedule: ScheduleResult
+    rank: tuple[int, int, float, float]
+
+    @classmethod
+    def from_start(cls, solution, schedule):
+        status = _NATIVE_FAILURE_STATUS.index(schedule.status)
+        progress = (0, 0., 0.)
+        if status == 2:
+            completed = sum(op.kind is OperationKind.POST for op in schedule.operations)
+            total = sum(len(route.block_ids) for route in solution.routes)
+            end = max((op.end_time for op in schedule.operations), default=0.)
+            progress = tcp_failure_order(completed, total, end)
+        return cls(solution, schedule, (status, *progress))
 
 
 def run_adapted_wag_vns(
@@ -1924,6 +1967,8 @@ def run_adapted_wag_vns(
     init_mode: str = 'original',
     initialization_only: bool = False,
     initialization_observer=None,
+    native_start: tuple[CanonicalSolution, ScheduleResult] | None = None,
+    round_observer: Callable[[int, float | None], None] | None = None,
 ) -> BaselineResult:
     if init_mode not in ('original','iafgi'):
         raise ValueError('init_mode must be original or iafgi')
@@ -1938,6 +1983,16 @@ def run_adapted_wag_vns(
         repaired_access = False
     if repaired_access and not v2:
         raise ValueError("pattern-first access requires FORMAL_SCOPE_V2")
+    if native_start is not None:
+        solution, schedule = native_start
+        if (common_seed is not None or fixed_taskset is None or not scientific_config.tcp_constraints
+                or certify or candidate_evaluator is not priority_schedule or init_mode != 'original'):
+            raise ValueError('native WAG start requires fixed tasks and native TCP scoring')
+        if (solution.parents != fixed_taskset.parents or solution.patterns != fixed_taskset.patterns
+                or len(schedule.directions) != 4
+                or any(len(route.block_ids) != len(bits) or any(bit not in (0, 1) for bit in bits)
+                       for route, bits in zip(solution.routes, schedule.directions))):
+            raise ValueError('native WAG start must contain fixed routes and their directions')
     evaluator = CommonBaselineEvaluator(
         parents,
         scientific_config,
@@ -1959,7 +2014,12 @@ def run_adapted_wag_vns(
             for pattern in patterns
         )
     init_started = time.perf_counter()
-    if common_seed is not None:
+    native_failure = None
+    if native_start is not None:
+        evaluator.evaluate(solution, source='WAG_NATIVE_START', native_schedule=schedule)
+        if not schedule.feasible:
+            native_failure = _NativeWAGFailure.from_start(solution, schedule)
+    elif common_seed is not None:
         evaluator.inject_certified(
             common_seed, source="WAG_COMMON_CERTIFIED_SEED"
         )
@@ -2032,7 +2092,7 @@ def run_adapted_wag_vns(
 
     iterations = 0
     while (
-        evaluator.best is not None
+        (evaluator.best is not None or native_failure is not None)
         and not evaluator.expired
         and iterations < wag_config.imax
     ):
@@ -2040,7 +2100,7 @@ def run_adapted_wag_vns(
         if iterations % 50 == 0:
             print('WAG_PROGRESS', iterations, round(evaluator.elapsed, 3),
                   evaluator.best.metrics.cmax if evaluator.best else None, flush=True)
-        best_solution = evaluator.best.solution
+        best_solution = evaluator.best.solution if evaluator.best is not None else native_failure.solution
         if repaired_access:
             transition_started = evaluator.elapsed
             optional, proposed_kind = transition_legal_pattern(
@@ -2075,7 +2135,7 @@ def run_adapted_wag_vns(
             if evaluator.expired:
                 break
             best_solution = evaluator.best.solution
-        if evaluator.best.schedule is not None:
+        if evaluator.best is not None and evaluator.best.schedule is not None:
             heavy = max(
                 range(4),
                 key=lambda robot: (
@@ -2161,9 +2221,16 @@ def run_adapted_wag_vns(
                 wag_config,
                 evaluator,
                 source=f"WAG_{name}_{iterations}_{index}",
+                native_failure=native_failure,
             )
+        if round_observer is not None:
+            round_observer(iterations, evaluator.best.metrics.cmax if evaluator.best is not None else None)
 
-    if evaluator.best is None and evaluator.accounting.numeric_failure:
+    if native_failure is not None and iterations >= wag_config.imax:
+        termination_reason = "ITERATION_LIMIT"
+    elif native_failure is not None and evaluator.expired:
+        termination_reason = "TIME_LIMIT"
+    elif evaluator.best is None and evaluator.accounting.numeric_failure:
         termination_reason = "NUMERIC_FAILURE"
     elif evaluator.best is None:
         termination_reason = "INITIALIZATION_FAILED"
@@ -2174,7 +2241,7 @@ def run_adapted_wag_vns(
     else:
         termination_reason = "COMPLETED_OTHER"
 
-    return evaluator.finish(
+    result = evaluator.finish(
         method_id=method_id,
         method_config_hash=canonical_config_hash(wag_config),
         iterations=iterations,
@@ -2187,6 +2254,10 @@ def run_adapted_wag_vns(
             "ADAPTED_WAG_ASSIGNMENT_V1",
         ),
     )
+    if native_failure is not None and evaluator.best is None:
+        return replace(result, solution=native_failure.solution, directions=native_failure.schedule.directions,
+                       schedule=native_failure.schedule, status=BaselineStatus(native_failure.schedule.status.value))
+    return result
 
 
 def run_adapted_wag_vns_v2(
