@@ -1,4 +1,4 @@
-"""Run HGA-Revised, or run K5 or K10 on the 14 completed historical TEST layouts."""
+"""Run HGA-Revised, historical K5/K10, or K5 on all 500 TEST layouts."""
 from __future__ import annotations
 
 import argparse
@@ -7,8 +7,10 @@ import json
 import math
 import os
 from pathlib import Path
-from statistics import mean, median
+from shutil import disk_usage
+from statistics import mean, median, pstdev
 import tempfile
+from time import monotonic
 
 import run_hga_k2_0p5m_train as test
 
@@ -21,11 +23,20 @@ DIRECTORY = test.TEST_BASELINES
 RESULTS = DIRECTORY / "hga_revised.json"
 K5_RESULTS = DIRECTORY / "hga_revised_k5.json"
 K10_RESULTS = DIRECTORY / "hga_revised_k10.json"
+K5_ALL_STEM = "hga_revised_k5_500"
 BATCH_RUNS = {5: (REVISED_K5_METHOD_ID, K5_RESULTS), 10: (REVISED_K10_METHOD_ID, K10_RESULTS)}
 CURVE = DIRECTORY / "hga_revised_convergence.png"
 SETTINGS = test.base.SETTINGS
 CHECKPOINTS = REVISED_ITERATION_CHECKPOINTS
 TIME_CHECKPOINT = 200.0
+K5_LAYOUT_FIELDS = ("layout_id", "geometry_seed", "weld_count", "atomic_task_count")
+K5_RESULT_FIELDS = (
+    "initial_feasible", "initial_feasible_population", "initial_cmax_s", "final_feasible",
+    "final_cmax_s", "iterations", "initialization_s", "search_s", "total_s",
+    "initialization_tcp_calls", "search_tcp_calls", "vnd_tcp_calls", "initialization_s3a_s",
+    "search_s3a_s", "search_vnd_s", "population_survival_events", "checkpoints",
+    "cmax_at_200_s", "solution", "schedule", "runtime_environment", "failure_reason", "error",
+)
 
 
 def test_cohort():
@@ -39,7 +50,7 @@ def test_cohort():
     return selected
 
 
-def history_for(items):
+def history_for(items, *, require_complete=True):
     by_id = {item["name"]: item for item in items}
     k2, _, _ = test._read_hga_k2_test_results(items)
     wag = {}
@@ -50,7 +61,7 @@ def history_for(items):
         if key in wag or int(row["atomic_task_count"]) != by_id[key]["atoms"]:
             raise ValueError(f"WAG history mismatch on {key}")
         wag[key] = row
-    if k2.keys() != by_id.keys() or wag.keys() != by_id.keys():
+    if require_complete and (k2.keys() != by_id.keys() or wag.keys() != by_id.keys()):
         raise ValueError(f"Missing paired history: K2 {by_id.keys() - k2.keys()}, WAG {by_id.keys() - wag.keys()}")
 
     def metrics(row, initial, final, times):
@@ -59,7 +70,9 @@ def history_for(items):
         return dict(initial_feasible=initial_ok, final_feasible=final_ok,
                     initial_cmax_s=float(row[initial_cmax]) if initial_ok else None,
                     final_cmax_s=float(row[final_cmax]) if final_ok else None,
-                    **{key: float(row[column]) for key, column in times.items()})
+                    **{key: float(row[column]) for key, column in times.items()},
+                    **({} if require_complete else
+                       {"runtime_environment": json.loads(row.get("runtime_environment") or "{}")}))
 
     return {
         "HGA-K2": {key: metrics(row, (row["initialization_feasible"] == "1", "initial_cmax_s"),
@@ -151,7 +164,7 @@ def summarize(rows):
 
 def paired(revised, baseline, revised_key="final_cmax_s"):
     pairs = [(row[revised_key], baseline[key]["final_cmax_s"]) for key, row in revised.items()
-             if row[revised_key] is not None and baseline[key]["final_cmax_s"] is not None]
+             if key in baseline and row[revised_key] is not None and baseline[key]["final_cmax_s"] is not None]
     wins = ties = losses = 0
     for new, old in pairs:
         if math.isclose(new, old, rel_tol=0.0, abs_tol=1.e-8):
@@ -360,7 +373,148 @@ def plot_k5_comparison(summary):
         figure.savefig(DIRECTORY / filename, dpi=180)
 
 
+def k5_complete(row):
+    final_ready = row.get("final_feasible") is False or (
+        row.get("final_feasible") is True
+        and all(row.get(field) is not None for field in ("final_cmax_s", "solution", "schedule"))
+    )
+    return (not row.get("error") and row.get("iterations") == SETTINGS.max_iterations
+            and row.get("search_tcp_calls") == SETTINGS.max_iterations // 5
+            and all(row.get("checkpoints", {}).get(str(n), {}).get("search_tcp_calls") == n // 5
+                    for n in CHECKPOINTS)
+            and "cmax_at_200_s" in row and final_ready)
+
+
+def k5_test_comparison(items, completed):
+    methods, _ = history_for(items, require_complete=False)
+    methods[REVISED_K5_METHOD_ID] = completed
+    gnn = test._read_assignment_test_results(items)
+    for depth in (2, 3):
+        methods[f"GAT-{depth}+VNS-6"] = {
+            key: dict(initial_feasible=row["initial_status"] == "FEASIBLE",
+                      final_feasible=row["final_status"] == "FEASIBLE",
+                      initial_cmax_s=float(row["initial_cmax_s"]) if row["initial_cmax_s"] else None,
+                      final_cmax_s=float(row["final_cmax_s"]) if row["final_cmax_s"] else None,
+                      initialization_s=float(row["initialization_s"]), search_s=float(row["vns_s"]),
+                      total_s=float(row["total_s"]),
+                      runtime_environment=json.loads(row["runtime_environment"] or "{}"))
+            for (layers, key), row in gnn.items() if layers == depth
+        }
+    metrics = {}
+    for name, rows in methods.items():
+        values = finite_values(rows.values(), "final_cmax_s")
+        timing = {}
+        for row in rows.values():
+            host = row.get("runtime_environment") or {}
+            source = (host.get("hostname", ""), host.get("cpu_model", "").strip())
+            timing.setdefault(source, []).append(row["total_s"])
+        versus_wag = paired(rows, methods["WAG-VNS"]) if name != "WAG-VNS" else None
+        if versus_wag is not None:
+            common = versus_wag["common_feasible"]
+            versus_wag["win_rate"] = versus_wag["wins"] / common if common else None
+        metrics[name] = dict(
+            summarize(rows.values()), final_cmax_std_s=pstdev(values) if values else None,
+            initial_feasibility_rate=sum(row["initial_feasible"] for row in rows.values()) / len(items),
+            final_feasibility_rate=sum(row["final_feasible"] for row in rows.values()) / len(items),
+            timing_by_host=[dict(hostname=hostname or None, cpu_model=cpu or None,
+                                 samples=len(times), mean_total_s=mean(times))
+                            for (hostname, cpu), times in sorted(timing.items())],
+            versus_wag=versus_wag,
+        )
+    return dict(expected=len(items), metrics=metrics,
+                gnn_versus_k5={name: paired(rows, completed) for name, rows in methods.items()
+                               if name.startswith("GAT-")})
+
+
+def run_k5_all_test(workers, summary_only):
+    items = test.load_inputs(test.TEST, 500)
+    with test.TEST.open(encoding="utf-8") as stream:
+        weld_counts = {row["layout_id"]: row["weld_path_count"] for row in map(json.loads, filter(str.strip, stream))}
+    layouts = {
+        item["name"]: dict(layout_id=item["name"], geometry_seed=item["geometry_seed"],
+                           weld_count=weld_counts[item["name"]], atomic_task_count=item["atoms"])
+        for item in items
+    }
+    settings = dict(revised_settings(), method=REVISED_K5_METHOD_ID, revised_schedule_batch_size=5)
+    settings_text = test.experiment.json_text(settings)
+    completed = {}
+
+    def keep(key, row):
+        completed[key] = {field: value for field, value in row.items() if field not in ("solution", "schedule")}
+
+    for saved in test.experiment.read_rows(K5_ALL_STEM, directory=DIRECTORY):
+        key = saved["layout_id"]
+        if (key not in layouts or any(saved[field] != str(value) for field, value in layouts[key].items())
+                or json.loads(saved["settings"]) != settings):
+            raise ValueError(f"Saved K5 result differs from the current TEST input or settings: {key}")
+        row = {field: json.loads(saved[field]) for field in K5_RESULT_FIELDS if saved.get(field)}
+        if k5_complete(row):
+            keep(key, row)
+
+    if summary_only:
+        print(json.dumps(k5_test_comparison(items, completed), indent=2, ensure_ascii=False), flush=True)
+        return 0 if len(completed) == len(items) else 1
+
+    historical = json.loads(K5_RESULTS.read_text(encoding="utf-8"))
+    if historical["settings"] != settings:
+        raise ValueError("The historical K5 settings differ from the all-TEST run")
+    reused = {}
+    for layout in historical["cohort"]:
+        key = layout["layout_id"]
+        current = layouts.get(key)
+        row = historical["results"].get(key, {})
+        if (current is None or any(current[field] != layout[field]
+                                   for field in ("geometry_seed", "atomic_task_count")) or not k5_complete(row)):
+            raise ValueError(f"Historical K5 result cannot be reused: {key}")
+        reused[key] = row
+    if len(reused) != 14 or reused.keys() != historical["results"].keys():
+        raise ValueError("Expected 14 completed results in the historical K5 file")
+
+    def append_result(key, row):
+        record = dict(layouts[key], settings=settings_text)
+        record.update({field: test.experiment.json_text(value) for field, value in row.items()})
+        test.experiment.append_row(K5_ALL_STEM, record, directory=DIRECTORY,
+                                   fieldnames=(*K5_LAYOUT_FIELDS, "settings", *K5_RESULT_FIELDS), allow_shards=True)
+        if k5_complete(row):
+            keep(key, row)
+
+    for key, row in reused.items():
+        if key not in completed:
+            append_result(key, row)
+
+    pending = [dict(item, batch_size=5) for item in items if item["name"] not in completed]
+    environment = test.base.resource_info(workers)
+    workers = min(test.base.worker_count(environment), len(pending))
+    environment.update(project=str(test.ROOT), free_disk_mb=disk_usage(test.ROOT).free // 1_000_000,
+                       workers=workers)
+    print("HGA_K5_TEST", f"completed={len(completed)}", f"reused={len(reused)}", f"pending={len(pending)}",
+          f"seed={test.SEED}", f"offspring={SETTINGS.max_iterations}", f"s3a={SETTINGS.max_iterations // 5}",
+          test.experiment.json_text(environment), flush=True)
+
+    started = monotonic()
+    session_times = []
+
+    def save(result):
+        key, row = result
+        row["runtime_environment"] = environment
+        append_result(key, row)
+        if key in completed:
+            session_times.append(row["total_s"])
+        remaining = len(items) - len(completed)
+        eta = round(mean(session_times) * remaining / workers) if session_times else None
+        print("HGA_K5_TEST_SAVED", key, f"completed={len(completed)}", f"remaining={remaining}",
+              f"cmax_s={row.get('final_cmax_s')}", f"wall_s={monotonic() - started:.1f}", f"eta_s={eta}",
+              row.get("error", ""), flush=True)
+
+    if pending:
+        test._run_assignment_jobs(pending, set(), workers, test.base.worker_init, revised_job, save)
+    print("HGA_K5_TEST_COMPLETE", len(completed), len(items), str(DIRECTORY / f"{K5_ALL_STEM}.csv"), flush=True)
+    return 0 if len(completed) == len(items) else 1
+
+
 def run_batched(args, batch_size):
+    if args.all_test:
+        return run_k5_all_test(args.workers, args.summary_only)
     method, output = BATCH_RUNS[batch_size]
     original = json.loads(RESULTS.read_text(encoding="utf-8"))
     if original["settings"] != revised_settings():
@@ -445,13 +599,18 @@ def run_batched(args, batch_size):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--workers", type=int, default=4)
+    parser.add_argument("--workers", type=int)
     parser.add_argument("--summary-only", action="store_true")
     batch = parser.add_mutually_exclusive_group()
     batch.add_argument("--k5", dest="batch_size", action="store_const", const=5)
     batch.add_argument("--k10", dest="batch_size", action="store_const", const=10)
+    parser.add_argument("--all-test", action="store_true", help="run K5 on all 500 TEST layouts")
     parser.add_argument("--smoke", action="store_true")
     args = parser.parse_args()
+    if args.all_test and (args.batch_size != 5 or args.smoke):
+        parser.error("--all-test requires --k5 and the full search budget")
+    if args.workers is None:
+        args.workers = 24 if args.all_test else 4
     if args.smoke and (args.batch_size is None or args.summary_only):
         parser.error("--smoke requires --k5 or --k10 without --summary-only")
     if args.batch_size is not None:
