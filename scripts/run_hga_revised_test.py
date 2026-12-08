@@ -1,8 +1,8 @@
-"""Run HGA-Revised on 30 size-stratified TEST layouts and reuse paired history."""
+"""Run HGA-Revised, or run K5 or K10 on the 14 completed historical TEST layouts."""
 from __future__ import annotations
 
 import argparse
-from dataclasses import asdict
+from dataclasses import asdict, replace
 import json
 import math
 import os
@@ -12,10 +12,16 @@ import tempfile
 
 import run_hga_k2_0p5m_train as test
 
-from mrta_baselines.hga import REVISED_ITERATION_CHECKPOINTS, REVISED_METHOD_ID, run_adapted_hga
+from mrta_baselines.hga import (
+    REVISED_ITERATION_CHECKPOINTS, REVISED_K5_METHOD_ID, REVISED_K10_METHOD_ID, REVISED_METHOD_ID,
+    run_adapted_hga,
+)
 
 DIRECTORY = test.TEST_BASELINES
 RESULTS = DIRECTORY / "hga_revised.json"
+K5_RESULTS = DIRECTORY / "hga_revised_k5.json"
+K10_RESULTS = DIRECTORY / "hga_revised_k10.json"
+BATCH_RUNS = {5: (REVISED_K5_METHOD_ID, K5_RESULTS), 10: (REVISED_K10_METHOD_ID, K10_RESULTS)}
 CURVE = DIRECTORY / "hga_revised_convergence.png"
 SETTINGS = test.base.SETTINGS
 CHECKPOINTS = REVISED_ITERATION_CHECKPOINTS
@@ -70,21 +76,29 @@ def history_for(items):
 
 def revised_job(item):
     taskset = item["taskset"]
-    print("HGA_REVISED_START", os.getpid(), item["name"], item["atoms"], flush=True)
+    batch_size = item.get("batch_size", 1)
+    method = REVISED_METHOD_ID if batch_size == 1 else BATCH_RUNS[batch_size][0]
+    settings = replace(SETTINGS, max_iterations=item["smoke_iterations"]) if "smoke_iterations" in item else SETTINGS
+    checkpoints = tuple(n for n in CHECKPOINTS if n <= settings.max_iterations)
+    print("HGA_REVISED_START", method, os.getpid(), item["name"], item["atoms"], flush=True)
     try:
-        solved = run_adapted_hga(taskset.parents, test.CONFIG, SETTINGS, seed=test.SEED,
+        solved = run_adapted_hga(taskset.parents, test.CONFIG, settings, seed=test.SEED,
                                 time_limit=math.inf, scope=test.SCOPE, checkpoints=(TIME_CHECKPOINT,),
-                                certify=False, fixed_taskset=taskset, init_mode="revised")
+                                certify=False, fixed_taskset=taskset, init_mode="revised",
+                                revised_schedule_batch_size=batch_size)
         diagnostics = solved.tcp_diagnostics
         init_calls = solved.initial_reference_calls
         search_calls = solved.reference_calls - init_calls
-        if (solved.method_id != REVISED_METHOD_ID or solved.iterations != SETTINGS.max_iterations
+        checkpoint_calls = diagnostics["iteration_search_calls"]
+        if (solved.method_id != method or solved.iterations != settings.max_iterations
                 or solved.termination_reason != "ITERATION_LIMIT"
                 or solved.certifier_calls or solved.accounting["vnd_native_candidate_evaluations"]
                 or init_calls != diagnostics["initialization"]["native_evaluations"]
-                or not 0 < init_calls <= 10 * SETTINGS.mu
-                or search_calls != solved.iterations or search_calls != diagnostics["search"]["native_evaluations"]
-                or tuple(diagnostics["iteration_checkpoints"]) != CHECKPOINTS):
+                or not 0 < init_calls <= 10 * settings.mu
+                or search_calls != solved.iterations // batch_size
+                or search_calls != diagnostics["search"]["native_evaluations"]
+                or tuple(diagnostics["iteration_checkpoints"]) != checkpoints
+                or checkpoint_calls != {n: n // batch_size for n in checkpoints}):
             raise RuntimeError("Unexpected HGA-Revised completion or scheduler call counts")
         if diagnostics["initialization"]["numeric_failure"] or diagnostics["search"]["numeric_failure"]:
             raise RuntimeError("S3a reported a numeric failure")
@@ -109,6 +123,11 @@ def revised_job(item):
         )
         if not row["final_feasible"]:
             row["failure_reason"] = (diagnostics["terminal_failure"] or {}).get("reason", solved.status.value)
+        if batch_size > 1:
+            row.update(population_survival_events=solved.accounting["population_survival_events"],
+                       initialization_s3a_s=diagnostics["s3a_runtime_s"]["initialization"])
+            for n, calls in checkpoint_calls.items():
+                row["checkpoints"][str(n)]["search_tcp_calls"] = calls
         return item["name"], row
     except Exception as error:
         return item["name"], {"error": repr(error)}
@@ -178,17 +197,17 @@ def report(cohort, history, results):
     )
 
 
-def save_results(data):
+def save_results(data, output=RESULTS):
     payload = (test.experiment.json_text(data) + "\n").encode("utf-8")
     if len(payload) >= test.experiment.LIMIT:
         raise ValueError("HGA-Revised results exceed 100 MB")
-    with tempfile.NamedTemporaryFile(dir=DIRECTORY, prefix=".hga_revised_", suffix=".tmp", delete=False) as handle:
+    with tempfile.NamedTemporaryFile(dir=output.parent, prefix=f".{output.stem}_", suffix=".tmp", delete=False) as handle:
         temporary = Path(handle.name)
         handle.write(payload)
         handle.flush()
         os.fsync(handle.fileno())
     try:
-        temporary.replace(RESULTS)
+        temporary.replace(output)
     finally:
         temporary.unlink(missing_ok=True)
 
@@ -219,19 +238,229 @@ def plot_convergence(summary):
     figure.savefig(CURVE, dpi=180)
 
 
+def revised_settings():
+    return dict(method=REVISED_METHOD_ID, seed=test.SEED, hga=asdict(SETTINGS), certify=False,
+                initialization_vnd="COMPLETE", search_vnd="FIRST_IMPROVEMENT_ONCE",
+                scheduler=test.SCOPE.reference_scheduler_policy_id,
+                scientific_config=test.CONFIG.scientific_mapping(), checkpoint_s=TIME_CHECKPOINT)
+
+
+def check_batched_initialization(old, new):
+    for field in ("initial_feasible", "initial_feasible_population", "initialization_tcp_calls"):
+        if old[field] != new[field]:
+            raise RuntimeError(f"Batched HGA initialization differs from history in {field}")
+    original, current = old["initial_cmax_s"], new["initial_cmax_s"]
+    if original != current and (original is None or current is None
+                                or not math.isclose(original, current, rel_tol=0.0, abs_tol=1.e-8)):
+        raise RuntimeError("Batched HGA initial Cmax differs from history")
+
+
+def batch_report(original, completed, batch_size, k5=None):
+    method = BATCH_RUNS[batch_size][0]
+    label = f"k{batch_size}"
+
+    def checkpoint_rows(rows, count):
+        return {key: dict(final_cmax_s=row["checkpoints"][str(count)]["cmax_s"],
+                          total_s=row["checkpoints"][str(count)]["elapsed_s"]) for key, row in rows.items()}
+
+    def compare(current, previous, baseline="original"):
+        return {label: snapshot_metrics(current), baseline: snapshot_metrics(previous), **paired(current, previous)}
+
+    def snapshot_metrics(rows):
+        values = finite_values(rows.values(), "final_cmax_s")
+        return dict(feasible=len(values), mean_cmax_s=mean(values) if values else None,
+                    mean_elapsed_s=mean(row["total_s"] for row in rows.values()))
+
+    old = {key: original["results"][key] for key in completed}
+    history = {method: {key: rows[key] for key in completed} for method, rows in original["historical"].items()}
+    wag = history["WAG-VNS"]
+    references = {REVISED_METHOD_ID: old}
+    if k5 is not None:
+        references[REVISED_K5_METHOD_ID] = {key: k5[key] for key in completed}
+    methods = {**history, **references, method: completed}
+    metrics = {method: summarize(rows.values()) for method, rows in methods.items()}
+    for name in (*references, method):
+        for field in ("search_s3a_s", "search_vnd_s", "search_tcp_calls"):
+            metrics[name][f"mean_{field}"] = mean(row[field] for row in methods[name].values())
+
+    def change_pct(before, after):
+        return 100.0 * (after / before - 1.0)
+
+    def at_200(rows):
+        return {key: dict(final_cmax_s=row["cmax_at_200_s"], total_s=TIME_CHECKPOINT) for key, row in rows.items()}
+
+    def compare_runs(name, rows, baseline):
+        changes = {}
+        for key, current in completed.items():
+            previous = rows[key]
+            before, after = previous["final_cmax_s"], current["final_cmax_s"]
+            changes[key] = dict(cmax_change_pct=change_pct(before, after) if None not in (before, after) else None,
+                                search_speedup=previous["search_s"] / current["search_s"],
+                                total_speedup=previous["total_s"] / current["total_s"],
+                                total_reduction_pct=-change_pct(previous["total_s"], current["total_s"]))
+        before, after = metrics[name], metrics[method]
+        baseline_batch = 1 if name == REVISED_METHOD_ID else 5
+        return dict(
+            max_cmax_deterioration_pct=max([0.0, *finite_values(changes.values(), "cmax_change_pct")]),
+            mean_search_speedup=mean(row["search_speedup"] for row in changes.values()),
+            mean_total_speedup=mean(row["total_speedup"] for row in changes.values()),
+            mean_total_reduction_pct=mean(row["total_reduction_pct"] for row in changes.values()),
+            search_speedup_ratio_of_means=before["mean_search_s"] / after["mean_search_s"],
+            total_speedup_ratio_of_means=before["mean_total_s"] / after["mean_total_s"],
+            total_reduction_ratio_of_means_pct=-change_pct(before["mean_total_s"], after["mean_total_s"]),
+            paired_layouts=changes,
+            equal_offspring={str(n): compare(checkpoint_rows(completed, n), checkpoint_rows(rows, n), baseline)
+                             for n in CHECKPOINTS},
+            equal_20000_search_calls=compare(checkpoint_rows(completed, 20000 * batch_size),
+                                             checkpoint_rows(rows, 20000 * baseline_batch), baseline),
+            equal_200_s=compare(at_200(completed), at_200(rows), baseline),
+        )
+
+    return dict(
+        completed=len(completed), metrics=metrics,
+        versus_wag={name: paired(rows, wag) for name, rows in methods.items()},
+        versus_original=paired(completed, old),
+        **compare_runs(REVISED_METHOD_ID, old, "original"),
+        **({"versus_k5": {**paired(completed, references[REVISED_K5_METHOD_ID]),
+                          **compare_runs(REVISED_K5_METHOD_ID, references[REVISED_K5_METHOD_ID], "k5")}}
+           if k5 is not None else {}),
+    )
+
+
+def plot_k5_comparison(summary):
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+    from matplotlib.figure import Figure
+
+    nodes = [summary["equal_offspring"][str(n)] for n in CHECKPOINTS]
+    for by_time, filename in ((False, "hga_revised_k5_by_offspring.png"), (True, "hga_revised_k5_by_time.png")):
+        figure = Figure(figsize=(8.0, 4.8), layout="constrained")
+        FigureCanvasAgg(figure)
+        axes = figure.subplots()
+        for key, label, color, style in (
+            ("original", REVISED_METHOD_ID, "#445C76", "o-"), ("k5", REVISED_K5_METHOD_ID, "#087E78", "s-"),
+        ):
+            series = [node[key] for node in nodes]
+            if by_time:
+                x = [row["mean_elapsed_s"] for row in series]
+                axes.plot(TIME_CHECKPOINT, summary["equal_200_s"][key]["mean_cmax_s"], marker=style[0],
+                          color=color, markerfacecolor="white", markeredgewidth=1.6, markersize=8, zorder=4)
+            else:
+                x = CHECKPOINTS
+            axes.plot(x, [row["mean_cmax_s"] for row in series], style, color=color, label=label)
+        if by_time:
+            axes.axvline(TIME_CHECKPOINT, color="#A3ADB6", linestyle=":", linewidth=1, label="Exact 200 s samples")
+            axes.set_xlabel("Mean elapsed time at recorded checkpoints (s)")
+        else:
+            axes.set_xlabel("Effective offspring constructed")
+            axes.set_xscale("log")
+            axes.set_xticks(CHECKPOINTS, [f"{n // 1000}k" for n in CHECKPOINTS])
+        axes.set(title=f"Mean convergence on {summary['completed']} paired TEST layouts", ylabel="Mean best $C_{max}$ (s)")
+        axes.grid(alpha=0.24)
+        axes.legend(frameon=False)
+        figure.savefig(DIRECTORY / filename, dpi=180)
+
+
+def run_batched(args, batch_size):
+    method, output = BATCH_RUNS[batch_size]
+    original = json.loads(RESULTS.read_text(encoding="utf-8"))
+    if original["settings"] != revised_settings():
+        raise ValueError("HGA settings differ from the completed historical run")
+    old = {key: row for key, row in original["results"].items()
+           if row.get("iterations") == SETTINGS.max_iterations and "error" not in row}
+    cohort = [row for row in original["cohort"] if row["layout_id"] in old]
+    if len(old) != 14 or len(cohort) != len(old):
+        raise ValueError("Expected the original 14 completed historical TEST layouts")
+    k5 = None
+    if batch_size == 10:
+        previous = json.loads(K5_RESULTS.read_text(encoding="utf-8"))
+        k5_settings = dict(original["settings"], method=REVISED_K5_METHOD_ID, revised_schedule_batch_size=5)
+        k5 = previous["results"]
+        if previous["cohort"] != cohort or previous["settings"] != k5_settings or k5.keys() != old.keys() or any(
+                row.get("iterations") != SETTINGS.max_iterations or row.get("search_tcp_calls") != 40000
+                for row in k5.values()):
+            raise ValueError("K5 comparison needs the same 14 completed historical TEST layouts")
+    settings = dict(original["settings"], method=method, revised_schedule_batch_size=batch_size)
+    data = dict(cohort=cohort, settings=settings, results={})
+    if output.exists():
+        data = json.loads(output.read_text(encoding="utf-8"))
+        if data["cohort"] != cohort or data["settings"] != settings or data["results"].keys() - old.keys():
+            raise ValueError(f"Saved {method} results use a different cohort or settings")
+    results = data["results"]
+
+    if not args.summary_only:
+        wanted = [row for row in cohort if row["layout_id"] not in results or "error" in results[row["layout_id"]]]
+        if args.smoke:
+            wanted = [next(row for row in cohort if old[row["layout_id"]]["initial_feasible_population"] == SETTINGS.mu)]
+        loaded = {item["name"]: item for item in test.load_inputs(test.TEST, 500,
+                  wanted={row["layout_id"] for row in wanted})}
+        pending = []
+        for row in wanted:
+            key = row["layout_id"]
+            item = loaded[key]
+            if item["geometry_seed"] != row["geometry_seed"] or item["atoms"] != row["atomic_task_count"]:
+                raise ValueError(f"TEST layout changed: {key}")
+            pending.append(dict(item, batch_size=batch_size))
+        if args.smoke:
+            key, row = revised_job(dict(pending[0], smoke_iterations=100))
+            if "error" in row:
+                raise RuntimeError(row["error"])
+            check_batched_initialization(old[key], row)
+            expected_updates = row["search_tcp_calls"] // SETTINGS.lambda_size
+            if row["population_survival_events"] != expected_updates or not row["final_feasible"]:
+                raise RuntimeError(f"Unexpected population updates or feasibility in {method} smoke run")
+            print(f"HGA_K{batch_size}_SMOKE_OK", key, row["iterations"], row["search_tcp_calls"],
+                  row["population_survival_events"], row["initial_feasible_population"],
+                  row["initial_cmax_s"], row["final_cmax_s"], flush=True)
+            return 0
+
+        environment = test.base.resource_info(args.workers)
+        workers = min(test.base.worker_count(environment), len(pending))
+
+        def save(result):
+            key, row = result
+            if "error" not in row:
+                check_batched_initialization(old[key], row)
+            row["runtime_environment"] = {field: environment[field] for field in
+                                          ("cpu_model", "os", "python", "threads_per_worker")}
+            row["runtime_environment"]["workers"] = workers
+            results[key] = row
+            save_results(data, output)
+            print(f"HGA_K{batch_size}_SAVED", key, sum("error" not in r for r in results.values()),
+                  row.get("final_cmax_s"), row.get("search_tcp_calls"), row.get("total_s"), row.get("error", ""),
+                  flush=True)
+
+        print(f"HGA_K{batch_size}_COHORT", environment["cpu_model"], workers, [item["name"] for item in pending], flush=True)
+        test._run_assignment_jobs(pending, set(), args.workers, test.base.worker_init, revised_job, save)
+
+    completed = {key: row for key, row in results.items() if "error" not in row}
+    print(f"HGA_K{batch_size}_COMPLETED", len(completed), len(cohort), flush=True)
+    if len(completed) != len(cohort):
+        return 1
+    data["summary"] = batch_report(original, completed, batch_size, k5)
+    save_results(data, output)
+    if batch_size == 5:
+        plot_k5_comparison(data["summary"])
+    return 0
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--summary-only", action="store_true")
+    batch = parser.add_mutually_exclusive_group()
+    batch.add_argument("--k5", dest="batch_size", action="store_const", const=5)
+    batch.add_argument("--k10", dest="batch_size", action="store_const", const=10)
+    parser.add_argument("--smoke", action="store_true")
     args = parser.parse_args()
+    if args.smoke and (args.batch_size is None or args.summary_only):
+        parser.error("--smoke requires --k5 or --k10 without --summary-only")
+    if args.batch_size is not None:
+        return run_batched(args, args.batch_size)
     items = test_cohort()
     cohort = [dict(layout_id=item["name"], atomic_task_count=item["atoms"],
                    geometry_seed=item["geometry_seed"], size_stratum=item["size_stratum"]) for item in items]
     history, wag_cpus = history_for(items)
-    settings = dict(method=REVISED_METHOD_ID, seed=test.SEED, hga=asdict(SETTINGS), certify=False,
-                    initialization_vnd="COMPLETE", search_vnd="FIRST_IMPROVEMENT_ONCE",
-                    scheduler=test.SCOPE.reference_scheduler_policy_id,
-                    scientific_config=test.CONFIG.scientific_mapping(), checkpoint_s=TIME_CHECKPOINT)
+    settings = revised_settings()
     if RESULTS.exists():
         data = json.loads(RESULTS.read_text(encoding="utf-8"))
         if data["cohort"] != cohort:

@@ -56,6 +56,8 @@ METHOD_ID = "ADAPTED_HGA_V1"
 METHOD_ID_V2 = "ADAPTED_HGA_V2"
 PAPER_CORE_ID = "HGA_PAPER_CORE_V1"
 REVISED_METHOD_ID = "HGA-Revised"
+REVISED_K5_METHOD_ID = "HGA-Revised-K5"
+REVISED_K10_METHOD_ID = "HGA-Revised-K10"
 REVISED_ITERATION_CHECKPOINTS = (5000, 20000, 50000, 100000, 200000)
 _FIXED_INITIALIZATION_SHORTEST = False
 
@@ -3188,7 +3190,7 @@ def _revised_fixed_preferences(workspace, pending, rng):
 
 def _run_hga_oriented_native(parents, config, settings, *, seed, scope, checkpoints, method_id,
                              time_limit=math.inf, vnd_observer=None, fixed_taskset=None,
-                             init_mode='original', initialization_only=False):
+                             init_mode='original', initialization_only=False, revised_schedule_batch_size=1):
     """Explicit oriented individuals; the final experiment wrapper runs NATIVE."""
     rng = random.Random(seed)
     evaluator = CommonBaselineEvaluator(parents, config, scope, time_limit=time_limit,
@@ -3205,6 +3207,7 @@ def _run_hga_oriented_native(parents, config, settings, *, seed, scope, checkpoi
     reuse_native=config.tcp_constraints
     tcp_vnd=config.tcp_constraints and route_objective and not revised
     iteration_checkpoints = {}
+    iteration_search_calls = {}
     revised_s3a_time = {'initialization': 0., 'search': 0.}
 
     def revised_native(routes, directions):
@@ -3255,7 +3258,23 @@ def _run_hga_oriented_native(parents, config, settings, *, seed, scope, checkpoi
                                          'NATIVE_PRIORITY_FOUR_ROBOTS_EXPLICIT_DIRECTIONS')
         evaluator.evaluate(solution, source=source, native_schedule=schedule)
 
-    def local(routes, directions, selected):
+    def record_individual(individual, native):
+        accounting.candidate_count += 1
+        accounting.remaining_deadlock += int(not math.isfinite(individual.cmax))
+        record(individual.routes, individual.directions, individual.selected, individual.cmax,
+               f'HGA_ORIENTED_NATIVE_{accounting.candidate_count}', native=native)
+        return individual
+
+    def evaluate_revised(individual):
+        native = revised_native(individual.routes, individual.directions)
+        value = float(native[0])
+        feasible = math.isfinite(value)
+        progress = ((0, 0., 0.) if feasible else
+                    tcp_operation_progress(native[2], sum(map(len, individual.routes))))
+        return record_individual(replace(individual, cmax=value if feasible else math.inf,
+                                         deadlock_progress=progress), native)
+
+    def local(routes, directions, selected, *, defer_schedule=False):
         started = time.perf_counter()
         single_pass = revised and evaluator.tcp_phase == 'search'
         identity = identity_for(routes, directions)
@@ -3307,22 +3326,16 @@ def _run_hga_oriented_native(parents, config, settings, *, seed, scope, checkpoi
             cache.pop(identity)
             cache[identity] = previous
         accounting.local_search_time += time.perf_counter() - started
+        if revised:
+            if unique:
+                # One pass need not leave a local optimum. The output genome
+                # must still get its own scan when used as input.
+                _remember_vnd(cache, identity, None if single_pass else terminal, previous)
+            return previous if defer_schedule else evaluate_revised(previous)
+
         native = None
         if route_objective:
-            # Exactly one complete fixed-gene native evaluation per improved
-            # individual, including VND cache hits. The best recorder reuses it.
-            if revised:
-                native = revised_native(previous.routes, previous.directions)
-                value = float(native[0])
-                progress = ((0, 0., 0.) if math.isfinite(value) else
-                            tcp_operation_progress(native[2], sum(map(len, previous.routes))))
-                if unique:
-                    # One pass need not leave a local optimum. The output
-                    # genome must still get its own scan when used as input.
-                    _remember_vnd(cache, identity, None if single_pass else terminal, previous)
-                previous = replace(previous, cmax=value if math.isfinite(value) else math.inf,
-                                   deadlock_progress=progress)
-            elif tcp_vnd:
+            if tcp_vnd:
                 native=previous.native
             elif reuse_native and evaluator.tcp_phase=='initialization':
                 native=initial_native(previous.routes,previous.directions)
@@ -3333,15 +3346,10 @@ def _run_hga_oriented_native(parents, config, settings, *, seed, scope, checkpoi
                 accounting.scheduler_time += time.perf_counter() - started
                 accounting.reference_calls += 1
                 evaluator.observe_tcp_native(native,previous.routes,workspace.ids)
-            if not revised:
-                previous.cmax = float(native[0])
-                if unique:
-                    _remember_vnd(cache, identity, terminal, previous)
-        accounting.candidate_count += 1
-        accounting.remaining_deadlock += int(not math.isfinite(previous.cmax))
-        record(previous.routes, previous.directions, previous.selected, previous.cmax,
-               f'HGA_ORIENTED_NATIVE_{accounting.candidate_count}', native=native)
-        return previous
+            previous.cmax = float(native[0])
+            if unique:
+                _remember_vnd(cache, identity, terminal, previous)
+        return record_individual(previous, native)
 
     init_started = time.perf_counter()
     initial_unique = {}
@@ -3418,6 +3426,7 @@ def _run_hga_oriented_native(parents, config, settings, *, seed, scope, checkpoi
         initial_unique.clear()
         evaluator.tcp_diagnostics['initial_feasible_population'] = initial_feasible
         evaluator.tcp_diagnostics['iteration_checkpoints'] = iteration_checkpoints
+        evaluator.tcp_diagnostics['iteration_search_calls'] = iteration_search_calls
         evaluator.tcp_diagnostics['s3a_runtime_s'] = revised_s3a_time
         cache.clear()  # Initial VND and offspring VND have different stopping rules.
     initialization_time = evaluator.elapsed if revised else time.perf_counter() - init_started
@@ -3436,6 +3445,8 @@ def _run_hga_oriented_native(parents, config, settings, *, seed, scope, checkpoi
     evaluator.start_tcp_search()
     initial_vnd_time = accounting.local_search_time
     iterations, attempts = 0, 0
+    batch = []
+    batch_selection = revised_schedule_batch_size > 1
 
     while iterations < settings.max_iterations and population and not evaluator.expired:
         attempts += 1
@@ -3475,8 +3486,15 @@ def _run_hga_oriented_native(parents, config, settings, *, seed, scope, checkpoi
             evaluator.reject_construction(f'HGA oriented child {attempts}: {error}')
             continue
         if revised:
-            child = local(routes, directions, selected)
+            child = local(routes, directions, selected, defer_schedule=batch_selection)
         iterations += 1  # only a successfully constructed, completely improved child
+        if batch_selection:
+            batch.append(child)
+            if len(batch) < revised_schedule_batch_size:
+                continue
+            # min keeps the first generated child on a route-time tie.
+            child = evaluate_revised(min(batch, key=lambda item: item.lower))
+            batch.clear()
         population.append(child)
         if len(population) >= settings.mu + settings.lambda_size:
             started = time.perf_counter()
@@ -3495,11 +3513,13 @@ def _run_hga_oriented_native(parents, config, settings, *, seed, scope, checkpoi
         if revised and iterations in REVISED_ITERATION_CHECKPOINTS:
             iteration_checkpoints[iterations] = (evaluator.best.metrics.cmax if evaluator.best else None,
                                                 now - evaluator.started)
+            iteration_search_calls[iterations] = accounting.reference_calls - initial_calls
         if revised and (iterations in REVISED_ITERATION_CHECKPOINTS or now - last_progress >= 60.):
             print('HGA_REVISED_PROGRESS', os.getpid(), iterations, round(now - evaluator.started, 3),
                   evaluator.best.metrics.cmax if evaluator.best else None,
                   'search_vnd/s3a_s', round(accounting.local_search_time - initial_vnd_time, 3),
-                  round(revised_s3a_time['search'], 3), flush=True)
+                  round(revised_s3a_time['search'], 3), 'search_calls', accounting.reference_calls - initial_calls,
+                  flush=True)
             last_progress = now
         elif not revised and (iterations % 10000 == 0 or now - last_progress >= 60.):
             print('HGA_ORIENTED_PROGRESS', len(parents), seed, iterations, round(evaluator.elapsed, 3),
@@ -3511,7 +3531,7 @@ def _run_hga_oriented_native(parents, config, settings, *, seed, scope, checkpoi
         termination_reason='TIME_LIMIT' if evaluator.expired else 'ITERATION_LIMIT',
         initial_candidate=initial_candidate, initial_reference_calls=initial_calls,
         diagnostics=(('spatially guided shortest-route initialization; one route-only M1-M6 scan per child; '
-                      'one S3a evaluation per complete individual',) if revised else (
+                      f'one search S3a evaluation per {revised_schedule_batch_size} complete offspring',) if revised else (
             'explicit oriented genes; complete route-cycle M1-M6 VND; native coordinated population selection',
             ('qualified route-cost proposals checked by shared TCP kernel; final native arrays reused'
              if tcp_vnd else 'one fixed-gene native evaluation per complete individual; no internal NATIVE')) if route_objective else (
@@ -3541,9 +3561,13 @@ def run_adapted_hga(
     fixed_taskset=None,
     init_mode: str = 'original',
     initialization_only: bool = False,
+    revised_schedule_batch_size: int = 1,
 ) -> BaselineResult:
     if init_mode not in ('original', 'tcp_gi', 'revised'):
         raise ValueError('init_mode must be original, tcp_gi or revised')
+    if revised_schedule_batch_size != 1 and (init_mode != 'revised' or revised_schedule_batch_size not in (5, 10)
+                                             or hga_config.max_iterations % revised_schedule_batch_size):
+        raise ValueError('HGA-Revised batch sizes 5 and 10 require a whole number of batches')
     if init_mode == 'revised':
         if (fixed_taskset is None or not scientific_config.tcp_constraints or certify
                 or common_seed is not None or vnd_observer is not None
@@ -3551,7 +3575,7 @@ def run_adapted_hga(
                 or any(cap is not None for cap in (hga_config.vnd_max_passes,
                     hga_config.vnd_candidate_cap, hga_config.vnd_tcp_candidate_cap))):
             raise ValueError('HGA-Revised requires fixed TCP tasks, the native scheduler and unbounded VND')
-        method_id = REVISED_METHOD_ID
+        method_id = {5: REVISED_K5_METHOD_ID, 10: REVISED_K10_METHOD_ID}.get(revised_schedule_batch_size, REVISED_METHOD_ID)
     if init_mode=='tcp_gi' and (fixed_taskset is None or not scientific_config.tcp_constraints
                                or hga_config.vnd_objective!='ROUTE_CYCLE'):
         raise ValueError('TCP-GI requires the fixed TCP taskset and existing ROUTE_CYCLE HGA')
@@ -3564,7 +3588,8 @@ def run_adapted_hga(
             raise ValueError('fixed-task HGA requires explicit direction genes')
         return _run_hga_oriented_native(parents, scientific_config, hga_config, seed=seed,
             scope=scope, checkpoints=checkpoints, method_id=method_id, time_limit=time_limit,
-            fixed_taskset=fixed_taskset,init_mode=init_mode,initialization_only=initialization_only)
+            fixed_taskset=fixed_taskset,init_mode=init_mode,initialization_only=initialization_only,
+            revised_schedule_batch_size=revised_schedule_batch_size)
     if vnd_observer is not None and (hga_config.direction_encoding != 'EXPLICIT'
                                     or hga_config.vnd_objective != 'ROUTE_CYCLE'):
         raise ValueError('teacher observer records the existing explicit route-cycle HGA only')
