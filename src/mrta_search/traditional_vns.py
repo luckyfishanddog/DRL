@@ -92,39 +92,104 @@ def _route_from_ownership(atoms, owners, eligible, travel, processing, points, p
     return _repair_oriented_first(routes, bits, points, travel, parameters, len(processing))
 
 
-def initialize_assignment(workspace, seed, model):
-    """Evaluate unique GNN allocations with the fixed-route constructor and repair."""
-    started = time.perf_counter()
+def _legacy_ownerships(probabilities, seed):
     sampler = np.random.default_rng(seed)
-    atoms = np.asarray(workspace.atom_nodes)
-    w = workspace.numeric
-    start_calls = workspace.evaluations
-    workspace._evaluated.clear()
-    workspace.initialization = {}
-    with torch.inference_mode():
-        probabilities = model(initial_assignment_graph(workspace)).softmax(dim=1).numpy()
     cumulative = probabilities.cumsum(axis=1, dtype=np.float64)
     cumulative /= cumulative[:, -1:]
-    states, tried = [], set()
+    tried = set()
     for attempt in range(2 * INITIAL_CANDIDATES):
         if attempt == 0:
             owners = probabilities.argmax(axis=1)
         else:
-            owners = (sampler.random((len(atoms), 1)) >= cumulative).sum(axis=1)
+            owners = (sampler.random((len(probabilities), 1)) >= cumulative).sum(axis=1)
         key = tuple(owners)
-        if key in tried:
-            continue
+        if key not in tried:
+            tried.add(key)
+            yield ("argmax" if attempt == 0 else "probability"), owners
+        if len(tried) == INITIAL_CANDIDATES:
+            break
+
+
+def entropy_ownerships(logits, eligible, seed):
+    """Return the normalized entropy and distinct legal assignments with their sources."""
+    mask = torch.as_tensor(eligible, dtype=torch.bool, device=logits.device)
+    options = mask.sum(dim=1)
+    if not bool(options.gt(0).all()) or not bool(logits[mask].isfinite().all()):
+        raise ValueError("Each task needs finite logits for at least one eligible robot")
+    scores = logits.detach().to(torch.float64).masked_fill(~mask, -torch.inf)
+    probabilities = scores.softmax(dim=1)
+    entropy = torch.special.entr(probabilities).sum(dim=1) / options.clamp_min(2).to(scores.dtype).log()
+    entropy = entropy.masked_fill(options.eq(1), 0.).clamp_(0., 1.)
+    flexible = options.gt(1)
+    average = float(entropy[flexible].mean()) if bool(flexible.any()) else 0.
+    n_rand = min(8, max(2, round(2 + 6 * average)))
+
+    tempered = (scores / (1. + .5 * (1. - entropy[:, None]))).softmax(dim=1).numpy()
+    probability_cdf = tempered.cumsum(axis=1)
+    probability_cdf /= probability_cdf[:, -1:]
+    uniform_cdf = np.cumsum(eligible, axis=1, dtype=np.float64)
+    uniform_cdf /= uniform_cdf[:, -1:]
+    sampler = np.random.default_rng(seed)
+    argmax = scores.argmax(dim=1).numpy()
+    results = [("argmax", argmax)]
+    seen = {tuple(argmax)}
+    capacity = min(INITIAL_CANDIDATES, math.prod(options.tolist()))
+    probability_limit = max(1, capacity - n_rand)
+    for strategy, cdf, limit in (("probability", probability_cdf, probability_limit),
+                                 ("random", uniform_cdf, capacity)):
+        # Sampling attempts are cheap. Duplicates never reach the route builder.
+        for _ in range(8 * INITIAL_CANDIDATES):
+            if len(results) >= limit:
+                break
+            owners = (sampler.random((len(eligible), 1)) >= cdf).sum(axis=1)
+            key = tuple(owners)
+            if key not in seen:
+                seen.add(key)
+                results.append((strategy, owners))
+    return average, results
+
+
+def evaluate_assignment_candidates(workspace, seed, model, *, entropy_adaptive=False):
+    """Construct and dispatch the initial allocations without post-dispatch repair."""
+    atoms = np.asarray(workspace.atom_nodes)
+    w = workspace.numeric
+    start_calls = workspace.evaluations
+    with torch.inference_mode():
+        logits = model(initial_assignment_graph(workspace))
+        if entropy_adaptive:
+            entropy, ownerships = entropy_ownerships(logits, w.eligible[atoms], seed)
+        else:
+            ownerships = _legacy_ownerships(logits.softmax(dim=1).numpy(), seed)
+    evaluated = []
+    for strategy, owners in ownerships:
         if np.any((owners < 0) | (owners >= 4)) or not w.eligible[atoms, owners].all():
             raise ValueError('allocation must cover each atom with one reachable robot')
-        tried.add(key)
         routes, bits = _route_from_ownership(atoms, owners, w.eligible, w.travel, w.processing, w.points,
             w.parameters, w.fixed_starts, w.fixed_stops, w.fixed_lookup)
         state = workspace.evaluate(routes, bits)
         if state.native_code is None:
             raise ValueError('constructed allocation failed fixed-route validation')
-        states.append(state)
-        if len(states) == INITIAL_CANDIDATES:
-            break
+        evaluated.append((strategy, owners, state))
+    if entropy_adaptive:
+        workspace.initialization.update(
+            mean_entropy=entropy, unique_candidates=len(evaluated),
+            argmax_candidates=sum(source == "argmax" for source, _, _ in evaluated),
+            probability_candidates=sum(source == "probability" for source, _, _ in evaluated),
+            random_candidates=sum(source == "random" for source, _, _ in evaluated),
+            feasible_candidates=sum(state.feasible for _, _, state in evaluated),
+            candidate_tcp_evaluations=workspace.evaluations - start_calls,
+        )
+    return evaluated
+
+
+def initialize_assignment(workspace, seed, model, *, entropy_adaptive=False):
+    """Evaluate unique GNN allocations with the fixed-route constructor and repair."""
+    started = time.perf_counter()
+    start_calls = workspace.evaluations
+    workspace._evaluated.clear()
+    workspace.initialization = {}
+    evaluated = evaluate_assignment_candidates(workspace, seed, model, entropy_adaptive=entropy_adaptive)
+    states = [state for _, _, state in evaluated]
 
     best = max(states, key=_state_score)
     if not best.feasible:
