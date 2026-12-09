@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import math
+import random
 import time
 
 import numpy as np
@@ -17,7 +18,7 @@ from mrta_baselines.hga import (
 from mrta_baselines.wag_vns import _home
 from mrta_reference.model import ScheduleStatus
 from mrta_reference.tcp_scheduler import initial_pair_conflict, tcp_fixed_arrays
-from .gnn_vns_br import State, initial_assignment_graph
+from .gnn_vns_br import State, initial_assignment_graph, route_identity
 
 
 RELOCATE, SWAP, TWO_OPT, OR_OPT = 7, 8, 9, 10
@@ -92,6 +93,24 @@ def _route_from_ownership(atoms, owners, eligible, travel, processing, points, p
         if r < 0:
             raise ValueError('no insertion position for assigned job')
         _put_oriented(routes, bits, job, bit, r, at)
+    return _repair_oriented_first(routes, bits, points, travel, parameters, len(processing))
+
+
+@njit
+def _route_from_joint_insertion(atoms, order, penalties, eligible, travel, processing, points,
+                                parameters, starts, stops, lookup):
+    routes = [np.empty(0, np.int64) for _ in range(4)]
+    bits = [np.empty(0, np.int64) for _ in range(4)]
+    for index in order:
+        node = atoms[index]
+        robot, position, bit = _insert_fixed_oriented(
+            node, routes, bits, eligible, travel, processing, starts, stops, lookup,
+            False, robot_penalty=penalties[index],
+        )
+        if robot < 0:
+            raise ValueError('no legal oriented joint insertion')
+        _put_oriented(routes, bits, node, bit, robot, position)
+        routes, bits = _merge_fixed_arrays(routes, bits, starts, stops, lookup)
     return _repair_oriented_first(routes, bits, points, travel, parameters, len(processing))
 
 
@@ -354,7 +373,44 @@ def initialize_assignment(workspace, seed, model, *, entropy_adaptive=False, seq
     evaluated = evaluate_assignment_candidates(workspace, seed, model, entropy_adaptive=entropy_adaptive,
                                                sequence_decoder=sequence_decoder)
     states = [state for _, _, state in evaluated]
+    return _finish_initialization(workspace, states, started, start_calls)
 
+
+def initialize_hga_joint_assignment(workspace, seed, model):
+    """Use GNN probabilities as soft robot costs in HGA's oriented insertion."""
+    started = time.perf_counter()
+    start_calls = workspace.evaluations
+    workspace._evaluated.clear()
+    workspace.initialization = {}
+    atoms = np.asarray(workspace.atom_nodes, dtype=np.int64)
+    w = workspace.numeric
+    with torch.inference_mode():
+        logits = model(initial_assignment_graph(workspace))
+        mask = torch.as_tensor(w.eligible[atoms], device=logits.device)
+        if not bool(mask.any(dim=1).all()) or not bool(logits[mask].isfinite().all()):
+            raise ValueError('Each atom needs finite logits for its eligible robots')
+        probabilities = logits.to(torch.float64).masked_fill(~mask, -torch.inf).softmax(dim=1).cpu().numpy()
+    processing = w.processing[atoms]
+    penalties = -.05 * np.median(processing) * np.log(probabilities + workspace.config.numeric_epsilon)
+    ordered = np.argsort(-processing, kind='stable')
+    unique = {}
+    for index in range(INITIAL_CANDIDATES):
+        if index:
+            shuffled = list(range(len(atoms)))
+            random.Random(seed + index).shuffle(shuffled)
+            ordered = np.asarray(shuffled, dtype=np.int64)
+        routes, bits = _route_from_joint_insertion(
+            atoms, ordered, penalties, w.eligible, w.travel, w.processing, w.points,
+            w.parameters, w.fixed_starts, w.fixed_stops, w.fixed_lookup,
+        )
+        unique.setdefault(route_identity(routes, bits), (routes, bits))
+    states = [workspace.evaluate(routes, bits) for routes, bits in unique.values()]
+    if any(state.native_code is None for state in states):
+        raise ValueError('joint insertion failed fixed-route validation')
+    return _finish_initialization(workspace, states, started, start_calls)
+
+
+def _finish_initialization(workspace, states, started, start_calls):
     best = max(states, key=_state_score)
     if not best.feasible:
         failures = sorted((state for state in states if state.native_code in (1, 2)),

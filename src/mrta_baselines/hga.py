@@ -1449,7 +1449,7 @@ def _merge_fixed_arrays(routes, directions, starts, stops, lookup):
 @njit
 def _fixed_insert_candidates(node, routes, directions, eligible, travel, processing,
                              starts, stops, lookup, shortest, excluded=-1, limit=2,
-                             preferred=None):
+                             preferred=None, robot_penalty=None):
     """Original insertion criterion on the actual merged fixed-task jobs.
 
     If a new atom joins existing jobs, remove those jobs virtually and use
@@ -1506,6 +1506,8 @@ def _fixed_insert_candidates(node, routes, directions, eligible, travel, process
                 new_cost = base+delta
                 increase = new_cost-costs[r]
                 primary = increase if shortest else max(new_cost,other_peak)
+                if robot_penalty is not None:
+                    primary += robot_penalty[r]
                 # Preserve the original (inf, inf) sentinel: an undefined or
                 # wholly infinite proxy never became an insertion proposal.
                 if not (primary < np.inf or (primary == np.inf and increase < np.inf)):
@@ -1527,9 +1529,10 @@ def _fixed_insert_candidates(node, routes, directions, eligible, travel, process
 
 @njit
 def _insert_fixed_oriented(node, routes, directions, eligible, travel, processing,
-                            starts, stops, lookup, shortest, excluded=-1, preferred=None):
+                            starts, stops, lookup, shortest, excluded=-1, preferred=None,
+                            robot_penalty=None):
     choices = _fixed_insert_candidates(node,routes,directions,eligible,travel,processing,
-                                       starts,stops,lookup,shortest,excluded,1,preferred)
+                                       starts,stops,lookup,shortest,excluded,1,preferred,robot_penalty)
     if not len(choices):
         return -1,0,0
     return choices[0,0],choices[0,1],choices[0,2]
