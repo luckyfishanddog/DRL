@@ -173,7 +173,7 @@ def benchmark(count):
                 science_A=ScientificConfig().scientific_mapping(),science_B_C=CONFIG.scientific_mapping())
 
 
-def experiments(budget):
+def experiments(budget, model_path):
     import torch
     from mrta_search.gnn_vns_br import BRConfig,run_gnn_vns_br
     from mrta_baselines.wag_vns import AdaptedWAGConfig,run_adapted_wag_vns,priority_schedule
@@ -185,7 +185,7 @@ def experiments(budget):
     dataset=sorted(layouts(),key=lambda row:(len(row[1]),row[0]))
     # Small/median TRAIN layouts; no new test selection, fitting or checkpoint.
     selected=[dataset[0],dataset[len(dataset)//2]]
-    model,checkpoint=load_model('scale1000')
+    model,checkpoint=load_model('scale1000',path=model_path)
     warm_parents=tuple(ParentWeld(f'w{r}',p,(p[0]+1.,p[1])) for r,p in
                        enumerate(((1.,10.),(12.,10.),(1.,1.),(12.,1.))))
     warm_taskset=generate_taskset(warm_parents,CONFIG)
@@ -241,9 +241,12 @@ def main():
     parser.add_argument('--phase',choices=('benchmark','experiments'),required=True)
     parser.add_argument('--count',type=int,default=3000)
     parser.add_argument('--budget',type=float,default=60.)
+    parser.add_argument('--model',type=Path,help='GNN-VNS-BR checkpoint for the experiments phase')
     args=parser.parse_args();set_num_threads(1)
+    if args.phase=='experiments' and args.model is None:
+        parser.error('--phase experiments requires --model')
     started=time.perf_counter()
-    result=benchmark(args.count) if args.phase=='benchmark' else experiments(args.budget)
+    result=benchmark(args.count) if args.phase=='benchmark' else experiments(args.budget,args.model)
     print('REPORT_JSON '+json.dumps(dict(phase=args.phase,elapsed_s=time.perf_counter()-started,
           interpreter=sys.executable,configuration_id=CONFIG.configuration_id,scope_id=TCP_SCOPE_V1.scope_id,
           scheduler_policy=TCP_EVENT_POLICY_ID,result=result),allow_nan=False),flush=True)

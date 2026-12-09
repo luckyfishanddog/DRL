@@ -771,50 +771,6 @@ def test_search_trajectory_filters_native_failures_and_keeps_best_after_worse_pe
                for current, _ in events)
 
 
-def test_k2_supervision_does_not_continue_from_failed_candidates(monkeypatch):
-    import importlib
-    from pathlib import Path
-    from types import SimpleNamespace
-
-    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
-    runner = importlib.import_module("run_gnn_vns_br")
-    initial = search.State([np.array([0]), *empty_routes()[1:]], [np.array([0]), *empty_routes()[1:]],
-        10., np.array([10., 0., 0., 0.]), np.zeros(4), np.zeros(4),
-        [np.empty((0, 9)) for _ in range(4)], ScheduleStatus.FEASIBLE, native_code=0)
-    failed = replace(initial, value=math.inf, evaluation_status=ScheduleStatus.DEADLOCK, native_code=2)
-
-    class Workspace:
-        def __init__(self, *args, **kwargs):
-            self.evaluations = 0
-
-        def restore(self, payload):
-            self.evaluations += 1
-            return initial
-
-        def validate(self, routes, bits):
-            return True
-
-        def evaluate(self, routes, bits):
-            self.evaluations += 1
-            return failed
-
-    visited = []
-
-    def actions(workspace, current, settings, rng):
-        visited.append(current)
-        return [SimpleNamespace(routes=initial.routes, bits=initial.bits)]
-
-    monkeypatch.setattr(runner, "FixedWorkspace", Workspace)
-    monkeypatch.setattr(runner, "candidate_actions", actions)
-    monkeypatch.setattr(runner, "local_graph", lambda *args: object())
-    teacher = {"parameters": '{"vnd_tcp_candidate_cap":2}', "init_mode": "original", "teacher": "HGA-K2",
-               "seed": "20261129", "solution": {}, "final_feasible": "1", "native_cmax_s": "10"}
-    teacher["solution"] = {"routes": "fixture"}
-    examples, stats = runner.build_k2_supervision("fixture", object(), teacher, states_per_teacher=2)
-    assert visited == [initial]
-    assert len(examples) == stats["states"] == 1
-    assert stats["DEADLOCK"] == 1 and stats["pairs"] == 0
-    assert examples[0][4]["native_cmax_s"] == [None]
 
 
 def test_incremental_training_starts_from_supplied_weights_with_layout_holdout():

@@ -1,7 +1,7 @@
 """Fixed-atom allocation starts and non-neural VNS using the native TCP scheduler."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import math
 import time
 
@@ -44,6 +44,7 @@ class VNSResult:
     evaluations: int
     convergence: tuple[float | None, ...]
     seconds: float
+    tcp_outcomes: tuple[int, int, int, int] = field(default=(0, 0, 0, 0), kw_only=True)
 
 
 @njit
@@ -268,6 +269,7 @@ def _search(initial, operators, seed, rounds, budget, checkpoints, eligible, poi
     seen = np.empty((budget + 1, lookup.shape[0] + 4), np.int64)
     widths = np.zeros(budget + 1, np.int64)
     code = np.empty(1, np.int64)
+    outcomes = np.zeros(4, np.int64)  # feasible, initial conflict, deadlock, numeric failure
     trace = np.full(len(checkpoints), np.nan)
     best = (list(initial[0]), list(initial[1]), initial[2], initial[3], list(initial[4]), initial[5])
     best_score = _score(best[2], best[3], best[4], best[0])
@@ -281,6 +283,8 @@ def _search(initial, operators, seed, rounds, budget, checkpoints, eligible, poi
         used = 0
         if found:
             local = _dispatch(routes, bits, points, processing, parameters, code)
+            status = local[3]
+            outcomes[status if 0 <= status <= 2 else 3] += 1
             local_score = _score(local[2], local[3], local[4], local[0])
             used, neighborhood = 1, 0
             while neighborhood < len(operators) and used < budget:
@@ -291,6 +295,8 @@ def _search(initial, operators, seed, rounds, budget, checkpoints, eligible, poi
                     if not found:
                         break
                     candidate = _dispatch(routes, bits, points, processing, parameters, code)
+                    status = candidate[3]
+                    outcomes[status if 0 <= status <= 2 else 3] += 1
                     used += 1
                     rank = _score(candidate[2], candidate[3], candidate[4], candidate[0])
                     if rank > score:
@@ -307,7 +313,7 @@ def _search(initial, operators, seed, rounds, budget, checkpoints, eligible, poi
             if best[3] == 0 and math.isfinite(best[2]):
                 trace[checkpoint] = best[2]
             checkpoint += 1
-    return best, evaluations, trace
+    return best, evaluations, trace, outcomes
 
 
 def run_vns(workspace, initial, operators, seed, *, rounds=VNS_ROUNDS, budget=VNS_EVALUATIONS,
@@ -316,7 +322,7 @@ def run_vns(workspace, initial, operators, seed, *, rounds=VNS_ROUNDS, budget=VN
     started = time.perf_counter()
     workspace.validate(initial.routes, initial.bits)
     w = workspace.numeric
-    result, evaluations, trace = _search(
+    result, evaluations, trace, outcomes = _search(
         (initial.routes, initial.bits, initial.value, initial.native_code, initial.operations, initial.completion),
         operators, seed, rounds, budget, checkpoints, w.eligible, w.points, w.processing,
         w.parameters, w.fixed_starts, w.fixed_stops, w.fixed_lookup)
@@ -328,4 +334,4 @@ def run_vns(workspace, initial, operators, seed, *, rounds=VNS_ROUNDS, budget=VN
         status = ScheduleStatus.NUMERIC_FAILURE
     best = State(routes, bits, value, completion, costs, loads, operations, status, native_code=code)
     return VNSResult(best, evaluations, tuple(float(v) if math.isfinite(v) else None for v in trace),
-                     time.perf_counter() - started)
+                     time.perf_counter() - started, tcp_outcomes=tuple(map(int, outcomes)))

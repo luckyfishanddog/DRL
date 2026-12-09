@@ -453,26 +453,9 @@ def split_metrics(items):
     for method, rows in gnn_validation_records(items).items():
         validation[gnn_labels[method]] = group(rows.values())
     history = pipeline.ASSIGNMENT_VALIDATION
-    validation['HGA-K2'] = group(row for row in history_rows('hga_k2', history) if row['layout_id'] in valid_ids)
     validation['Hybrid-VNS-4'] = group(
         row for row in history_rows('hybrid_vns_4', history) if row['layout_id'] in valid_ids)
-    for depth in (1, 3, 4):
-        validation[f'HGA 教师 GAT-{depth}+VNS-6'] = {}
-    for row in history_rows('results', pipeline.ASSIGNMENT_DEPTH_RESULTS):
-        if row['split'] == 'validation' and row['layout_id'] in valid_ids and row['gat_layers'] in ('1', '3', '4'):
-            validation[f"HGA 教师 GAT-{row['gat_layers']}+VNS-6"][row['layout_id']] = metrics(row)
-    validation['HGA 教师 GAT-2+VNS-6'] = {}
-    validation['HGA 教师 GNN+VNS-4'] = {}
-    for row in history_rows('gnn_vns', history):
-        if row['layout_id'] in valid_ids:
-            validation['HGA 教师 GAT-2+VNS-6'][row['layout_id']] = metrics(json.loads(row['C']))
-            validation['HGA 教师 GNN+VNS-4'][row['layout_id']] = metrics(json.loads(row['B']))
-    test = {
-        'WAG+VNS': group(history_rows('wag_vns_s3a', pipeline.TEST_BASELINES)),
-        'HGA-K2': group(history_rows('hga_k2', pipeline.TEST_BASELINES)),
-        **{f'HGA 教师 GAT-{depth}+VNS-6': group(history_rows(f'gat{depth}_vns6', pipeline.ASSIGNMENT_TEST_RESULTS))
-           for depth in (2, 3)},
-    }
+    test = {'WAG+VNS': group(history_rows('wag_vns_s3a', pipeline.TEST_BASELINES))}
     return validation, test, tuple(gnn_labels.values())
 
 
@@ -562,8 +545,7 @@ def study_summary(*, teachers=None, checkpoint=None):
         *metric_table(validation, len(items)), '',
         'WAG 各跑 500 轮。三个新 GNN 方法共用每例的初始路线和调度，各跑 50 轮。'
         '传统 VNS-4 和 VNS-6 每轮至多调用 24 次原生调度。'
-        '共用原生初值保存在 `gnn_wag_vns.csv` 的 `initial_state` 列。'
-        '历史 HGA 教师 GNN 使用 1000 轮。配对同时包含教师和搜索预算的差异。', '',
+        '共用原生初值保存在 `gnn_wag_vns.csv` 的 `initial_state` 列。', '',
         *pair_table(validation, [
             *(('WAG+VNS', name) for name in validation if name not in ('WAG+VNS', *gnn)),
             *((method, name) for method in gnn for name in validation if name not in gnn),

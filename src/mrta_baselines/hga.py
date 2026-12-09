@@ -3190,7 +3190,8 @@ def _revised_fixed_preferences(workspace, pending, rng):
 
 def _run_hga_oriented_native(parents, config, settings, *, seed, scope, checkpoints, method_id,
                              time_limit=math.inf, vnd_observer=None, fixed_taskset=None,
-                             init_mode='original', initialization_only=False, revised_schedule_batch_size=1):
+                             init_mode='original', initialization_only=False, revised_schedule_batch_size=1,
+                             revised_observer=None):
     """Explicit oriented individuals; the final experiment wrapper runs NATIVE."""
     rng = random.Random(seed)
     evaluator = CommonBaselineEvaluator(parents, config, scope, time_limit=time_limit,
@@ -3210,7 +3211,8 @@ def _run_hga_oriented_native(parents, config, settings, *, seed, scope, checkpoi
     iteration_search_calls = {}
     revised_s3a_time = {'initialization': 0., 'search': 0.}
 
-    def revised_native(routes, directions):
+    def revised_native(individual):
+        routes, directions = individual.routes, individual.directions
         started = time.perf_counter()
         native_code = np.full(1, -1, np.int64)
         native = _priority_arrays(routes, workspace.travel, workspace.processing,
@@ -3219,7 +3221,12 @@ def _run_hga_oriented_native(parents, config, settings, *, seed, scope, checkpoi
         revised_s3a_time[evaluator.tcp_phase] += duration
         accounting.scheduler_time += duration
         accounting.reference_calls += 1
-        evaluator.observe_tcp_native(native, routes, workspace.ids, native_code=int(native_code[0]))
+        code = int(native_code[0])
+        evaluator.observe_tcp_native(native, routes, workspace.ids, native_code=code)
+        if revised_observer is not None:
+            phase = evaluator.tcp_phase
+            revised_observer(phase, iterations if phase == 'search' else 0, code, float(native[0]),
+                             routes, directions, workspace)
         return native
 
     def objective(item):
@@ -3266,7 +3273,7 @@ def _run_hga_oriented_native(parents, config, settings, *, seed, scope, checkpoi
         return individual
 
     def evaluate_revised(individual):
-        native = revised_native(individual.routes, individual.directions)
+        native = revised_native(individual)
         value = float(native[0])
         feasible = math.isfinite(value)
         progress = ((0, 0., 0.) if feasible else
@@ -3562,12 +3569,15 @@ def run_adapted_hga(
     init_mode: str = 'original',
     initialization_only: bool = False,
     revised_schedule_batch_size: int = 1,
+    revised_observer=None,
 ) -> BaselineResult:
     if init_mode not in ('original', 'tcp_gi', 'revised'):
         raise ValueError('init_mode must be original, tcp_gi or revised')
     if revised_schedule_batch_size != 1 and (init_mode != 'revised' or revised_schedule_batch_size not in (5, 10)
                                              or hga_config.max_iterations % revised_schedule_batch_size):
         raise ValueError('HGA-Revised batch sizes 5 and 10 require a whole number of batches')
+    if revised_observer is not None and (init_mode != 'revised' or revised_schedule_batch_size != 5):
+        raise ValueError('the teacher observer records the evaluated HGA-Revised-K5 candidates')
     if init_mode == 'revised':
         if (fixed_taskset is None or not scientific_config.tcp_constraints or certify
                 or common_seed is not None or vnd_observer is not None
@@ -3589,7 +3599,7 @@ def run_adapted_hga(
         return _run_hga_oriented_native(parents, scientific_config, hga_config, seed=seed,
             scope=scope, checkpoints=checkpoints, method_id=method_id, time_limit=time_limit,
             fixed_taskset=fixed_taskset,init_mode=init_mode,initialization_only=initialization_only,
-            revised_schedule_batch_size=revised_schedule_batch_size)
+            revised_schedule_batch_size=revised_schedule_batch_size, revised_observer=revised_observer)
     if vnd_observer is not None and (hga_config.direction_encoding != 'EXPLICIT'
                                     or hga_config.vnd_objective != 'ROUTE_CYCLE'):
         raise ValueError('teacher observer records the existing explicit route-cycle HGA only')

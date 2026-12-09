@@ -52,7 +52,6 @@ def test_cohort():
 
 def history_for(items, *, require_complete=True):
     by_id = {item["name"]: item for item in items}
-    k2, _, _ = test._read_hga_k2_test_results(items)
     wag = {}
     for row in test.experiment.read_rows("wag_vns_s3a", directory=DIRECTORY):
         key = row["layout_id"]
@@ -61,8 +60,8 @@ def history_for(items, *, require_complete=True):
         if key in wag or int(row["atomic_task_count"]) != by_id[key]["atoms"]:
             raise ValueError(f"WAG history mismatch on {key}")
         wag[key] = row
-    if require_complete and (k2.keys() != by_id.keys() or wag.keys() != by_id.keys()):
-        raise ValueError(f"Missing paired history: K2 {by_id.keys() - k2.keys()}, WAG {by_id.keys() - wag.keys()}")
+    if require_complete and wag.keys() != by_id.keys():
+        raise ValueError(f"Missing paired WAG history: {by_id.keys() - wag.keys()}")
 
     def metrics(row, initial, final, times):
         initial_ok, initial_cmax = initial
@@ -75,11 +74,6 @@ def history_for(items, *, require_complete=True):
                        {"runtime_environment": json.loads(row.get("runtime_environment") or "{}")}))
 
     return {
-        "HGA-K2": {key: metrics(row, (row["initialization_feasible"] == "1", "initial_cmax_s"),
-                               (row["status"] == "FEASIBLE", "native_cmax_s"),
-                               dict(initialization_s="initialization_runtime_s",
-                                    search_s="search_runtime_s", total_s="runtime_s"))
-                   for key, row in k2.items()},
         "WAG-VNS": {key: metrics(row, (row["initial_feasible"] == "1", "initial_cmax_s"),
                                 (row["final_feasible"] == "1", "final_cmax_s"),
                                 dict(initialization_s="initialization_s", search_s="search_s", total_s="total_s"))
@@ -201,9 +195,9 @@ def report(cohort, history, results):
     names = [row["layout_id"] for row in cohort]
     return dict(
         completed=len(completed), expected=len(names),
-        metrics={"HGA-K2": summarize([history["HGA-K2"][key] for key in names]),
-                 REVISED_METHOD_ID: summarize(list(completed.values())),
-                 "WAG-VNS": summarize([history["WAG-VNS"][key] for key in names])},
+        metrics={**{method: summarize([rows[key] for key in names if key in rows])
+                    for method, rows in history.items()},
+                 REVISED_METHOD_ID: summarize(list(completed.values()))},
         paired={method: paired(completed, baseline) for method, baseline in history.items()},
         at_200_s_vs_wag_final=paired(completed, history["WAG-VNS"], "cmax_at_200_s"),
         convergence=convergence,
@@ -285,7 +279,7 @@ def batch_report(original, completed, batch_size, k5=None):
                     mean_elapsed_s=mean(row["total_s"] for row in rows.values()))
 
     old = {key: original["results"][key] for key in completed}
-    history = {method: {key: rows[key] for key in completed} for method, rows in original["historical"].items()}
+    history = {"WAG-VNS": {key: original["historical"]["WAG-VNS"][key] for key in completed}}
     wag = history["WAG-VNS"]
     references = {REVISED_METHOD_ID: old}
     if k5 is not None:
@@ -388,20 +382,10 @@ def k5_complete(row):
 def k5_test_comparison(items, completed):
     methods, _ = history_for(items, require_complete=False)
     methods[REVISED_K5_METHOD_ID] = completed
-    gnn = test._read_assignment_test_results(items)
-    for depth in (2, 3):
-        methods[f"GAT-{depth}+VNS-6"] = {
-            key: dict(initial_feasible=row["initial_status"] == "FEASIBLE",
-                      final_feasible=row["final_status"] == "FEASIBLE",
-                      initial_cmax_s=float(row["initial_cmax_s"]) if row["initial_cmax_s"] else None,
-                      final_cmax_s=float(row["final_cmax_s"]) if row["final_cmax_s"] else None,
-                      initialization_s=float(row["initialization_s"]), search_s=float(row["vns_s"]),
-                      total_s=float(row["total_s"]),
-                      runtime_environment=json.loads(row["runtime_environment"] or "{}"))
-            for (layers, key), row in gnn.items() if layers == depth
-        }
     metrics = {}
     for name, rows in methods.items():
+        if not rows:
+            continue
         values = finite_values(rows.values(), "final_cmax_s")
         timing = {}
         for row in rows.values():
@@ -421,9 +405,7 @@ def k5_test_comparison(items, completed):
                             for (hostname, cpu), times in sorted(timing.items())],
             versus_wag=versus_wag,
         )
-    return dict(expected=len(items), metrics=metrics,
-                gnn_versus_k5={name: paired(rows, completed) for name, rows in methods.items()
-                               if name.startswith("GAT-")})
+    return dict(expected=len(items), metrics=metrics)
 
 
 def run_k5_all_test(workers, summary_only):
@@ -630,7 +612,7 @@ def main():
             data["settings"] = settings
     else:
         data = dict(cohort=cohort, settings=settings, historical=history, results={},
-                    timing=dict(wag_cpu_models=wag_cpus, hga_k2_cpu_model=None))
+                    timing=dict(wag_cpu_models=wag_cpus))
     results = data["results"]
     environment = test.base.resource_info(args.workers)
     workers = test.base.worker_count(environment)
