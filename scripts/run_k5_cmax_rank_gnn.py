@@ -55,10 +55,15 @@ def rank_candidates(item, teacher):
         assigned = owners(candidate["assignments"])
         scores[assigned] = min(scores.get(assigned, math.inf), cmax)
         sampled += 1
+    ranked, pairs = rank_scored_assignments(scores)
+    return ranked, pairs, sampled
+
+
+def rank_scored_assignments(scores):
     ranked = sorted(scores, key=scores.__getitem__)
     pairs = [(good, bad) for good, bad in combinations(range(len(ranked)), 2)
              if scores[ranked[bad]] - scores[ranked[good]] > EPS]
-    return ranked, pairs, sampled
+    return ranked, pairs
 
 
 def training_inputs():
@@ -158,19 +163,20 @@ def rank_epoch(model, examples, settings, optimizer=None):
                 ranking_accuracy=correct_pairs / rank_pairs if rank_pairs else None)
 
 
-def write_csv(name, fields, rows):
+def write_csv(name, fields, rows, *, directory=None):
     buffer = io.StringIO(newline="")
     writer = csv.DictWriter(buffer, fieldnames=fields, lineterminator="\n")
     writer.writeheader()
     writer.writerows(rows)
-    OUTPUT.mkdir(parents=True, exist_ok=True)
-    pipeline.experiment.write_text(OUTPUT / name, buffer.getvalue())
+    output = OUTPUT if directory is None else directory
+    output.mkdir(parents=True, exist_ok=True)
+    pipeline.experiment.write_text(output / name, buffer.getvalue())
 
 
-def write_history(checkpoint):
+def write_history(checkpoint, *, directory=None):
     write_csv("training_history.csv", HISTORY_FIELDS,
               (dict(row, selected=int(row["epoch"] == checkpoint["selected_epoch"]))
-               for row in checkpoint["history"]))
+               for row in checkpoint["history"]), directory=directory)
 
 
 def fit_model(data, settings, totals, path, checkpoint):
@@ -237,10 +243,10 @@ def train_model(workers, train_threads):
           str(MODEL), flush=True)
 
 
-def read_validation(items):
+def read_validation(items, *, directory=None):
     by_id = {item["name"]: item for item in items}
     rows = {}
-    for saved in pipeline.experiment.read_rows("validation", directory=OUTPUT):
+    for saved in pipeline.experiment.read_rows("validation", directory=OUTPUT if directory is None else directory):
         name = saved["layout_id"]
         if (saved["error"] or name not in by_id or not comparison.matching_layout(saved, by_id[name])
                 or saved["split"] != "validation" or saved["seed"] != str(pipeline.SEED)

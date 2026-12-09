@@ -17,6 +17,67 @@ from mrta_search import gnn_vns_br as search
 CONFIG = TCP_SCIENTIFIC_CONFIG_V1
 
 
+def test_hg_tsd_uses_hilbert_locality_to_break_equal_move_costs():
+    from mrta_search.traditional_vns import _HILBERT_GRID, _HILBERT_MAX, _hg_order, _hilbert_index
+
+    end = _HILBERT_GRID - 1
+    corners = [_hilbert_index(x, y) for x, y in ((0, 0), (0, end), (end, end), (end, 0))]
+    assert corners == [0, _HILBERT_MAX // 3, 2 * _HILBERT_MAX // 3, _HILBERT_MAX]
+    route = _hg_order(np.arange(3), np.full((3, 3, 2, 2), 10.),
+                      np.array([[0., 0.], [20., 20.], [20., 20.]]),
+                      np.array([0, _HILBERT_MAX, 1], np.int64), 0)
+    assert route.tolist() == [0, 2, 1]
+
+
+def test_hg_tsd_preserves_assignment_merges_and_optimal_compatible_directions():
+    from itertools import product
+    from mrta_search.traditional_vns import HilbertSequenceDecoder
+
+    taskset = generate_taskset((ParentWeld("p", (1., 9.), (7., 9.)),
+                                ParentWeld("q", (13., 9.), (15., 9.)),
+                                ParentWeld("r", (2., 2.), (3., 2.)),
+                                ParentWeld("s", (2., 10.), (4., 10.))), CONFIG)
+    workspace = search.FixedWorkspace(taskset, CONFIG)
+    owners = np.array([{"p": 0, "q": 1, "r": 2, "s": 0}[task.source_parent_id] for task in taskset.tasks])
+    decoder = HilbertSequenceDecoder(workspace)
+    routes, directions = decoder(np.asarray(workspace.atom_nodes), owners)
+    assert workspace.validate(routes, directions) and sum(map(len, routes)) == 4
+    assert all(owners[index] == robot for robot, jobs in enumerate(routes)
+               for job in jobs for index in workspace.job_atoms[job])
+    repeated = decoder(np.asarray(workspace.atom_nodes), owners)
+    assert all(np.array_equal(a, b) for old, new in zip((routes, directions), repeated) for a, b in zip(old, new))
+
+    def move_cost(bits):
+        travel = workspace.numeric.travel
+        return sum(decoder.home[r, row[0], ds[0]] +
+                   sum(travel[a, b, e, f] for a, b, e, f in zip(row[:-1], row[1:], ds[:-1], ds[1:]))
+                   for r, (row, ds) in enumerate(zip(routes, bits)) if len(row))
+
+    compatible = []
+    for sequence in product((0, 1), repeat=4):
+        bits = np.split(np.asarray(sequence), np.cumsum(list(map(len, routes)))[:-1])
+        if not workspace._initial_conflicts(routes, bits):
+            compatible.append(move_cost(bits))
+    assert compatible and workspace._initial_conflicts(routes, directions) == 0
+    assert move_cost(directions) == pytest.approx(min(compatible))
+    assert workspace.evaluations == 0
+
+
+def test_hg_tsd_does_not_treat_parent_graph_edges_as_hard_precedence():
+    from mrta_search.traditional_vns import HilbertSequenceDecoder
+
+    taskset = generate_taskset((ParentWeld("p", (1., 9.), (11., 9.)),), CONFIG)
+    workspace = search.FixedWorkspace(taskset, CONFIG)
+    atoms = np.asarray(workspace.atom_nodes)
+    owners = np.zeros(len(atoms), np.int64)
+    owners[[0, -1]] = 1
+    assert len(atoms) > 2 and workspace.parent_edges
+    routes, directions = HilbertSequenceDecoder(workspace)(atoms, owners)
+    assert workspace.validate(routes, directions)
+    assert routes[1].tolist() == [atoms[-1], atoms[0]]
+    assert workspace.evaluations == 0
+
+
 @pytest.mark.parametrize("source", ["restricted_first", "load_travel", "spatial", "randomized_insertion"])
 def test_complete_constructors_preserve_atoms_merge_directions_and_real_eligibility(source):
     parents = (ParentWeld("p", (1., 9.), (7., 9.)),

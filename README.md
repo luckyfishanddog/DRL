@@ -1,12 +1,12 @@
 # 双滑轨四机器人焊缝分配与排序
 
-## 0.5 m HGA-Revised-K5 教师与 GAT-2
+## 当前产物状态：保留S3a-only HGA-K2教师
 
-入口为 `scripts/run_hga_k2_0p5m_train.py --stage k5-all --workers 24 --train-threads 4`。按顺序生成 3000 组 TRAIN 教师、训练 24 轮 AssignmentGAT-2、运行 500 组 VALIDATION 的 1000 轮 VNS-6。相同命令可以续跑。
-
-教师和实际 S3a 候选保存在 `results/tcp_event_v1/hga_revised_k5_0p5m_teachers/teachers*.csv`。模型保存在 `models/tcp_event_v1/gnn_init_vns_k5/assignment_gat2.pt`。训练曲线和验证记录位于 `experiments/gnn_init_vns_k5/`。
-
-独立阶段为 `k5-teachers`、`k5-train`、`k5-validate`。用 `k5-summary` 读取已保存的统计。训练和留出划分只来自 TRAIN。旧 0.5 m HGA-K2 教师入口和专用产物已退役。
+已完成的3000组0.5m TRAIN教师完整保留：全部完成200000有效子代、全部FEASIBLE，四机器人分配、连续合并、路线顺序、方向、Cmax和运行记录仍在。
+教师文件为`results/tcp_event_v1/hga_k2_0p5m_s3a_teachers/teachers*.csv`，参数与教师汇总保留在同目录`summary.md`，供下一阶段直接复用。
+本轮S3a-only的75个正负标签分片、GAT-2模型和逐轮训练指标已清理；200组A/B/C选样与结果、同批六例Pilot输出已清理，原验证集来源的A组HGA结果也不保留。
+原始0.5m TRAIN（3000组）、VALIDATION（500组）、TEST以及0.3m原始排样数据均保留。算法、Python脚本及命令入口保持原样；本阶段只清理派生产物，没有重新运行教师、生成标签、训练、排样或验证。
+现有HPC迁移包的`project`中对应副本按同一范围清理，保留教师与现有原始排样。
 
 ## 文献式候选仲裁与关键阻塞选择（独立50组实测）
 
@@ -30,6 +30,28 @@ S2恢复的24例中18例改变内部顺序、6例只改变派工时序；本实�
 使用指定解释器，在DRL下执行`python -B -u -X utf8 scripts/run_spacing_deadlock_experiment.py --stage dispatch-reorder --reorder-phase all`；已保存结果自动复用，`--reorder-phase summary`只刷新汇总。
 本轮165项相关测试通过。没有训练GNN、修改WAG/HGA策略、重做旧回溯/路线恢复或生成排样；生产默认仍为原贪心入口。
 S3尚未实施：当前没有与这批几何配套、可直接复用且经真实运动学/机械臂碰撞验证的避让路径或等待位。
+
+## 本地初始化、双机器人邻域与轨迹微调 Pilot
+
+在 DRL 下使用 `D:\pybullet_test\.venv\Scripts\python.exe -B -u -X utf8 scripts/run_gnn_vns_br.py pilot-all`。
+入口复用现有0.5m数据和HGA-K2教师，固定选择30个TRAIN及20个VALIDATION；`--pilot-check-only`只读打印选择。
+分阶段支持 `pilot-data`、`pilot-train`、`pilot-validate`、`pilot-summary`，按已保存layout/方案续跑。
+同一初始化入口保留First Feasible并支持Best-of-6，均最多5秒/32次原生评价。
+扩展配置为alpha12、anchors16、每邻域共享60候选、实际完工时间最高的两个源机器人、严格Top-5、最多5次扰动；每例总上限20秒。
+每个TRAIN最多保存5个不同的完整可行教师/初始化/实际搜索状态，训练与推理共用候选生成器。原GAT-2权重增量微调12轮、lr=1e-4，按完整layout划分24/6内部留出。
+结果仅写 `results/tcp_event_v1/gnn_local_pilot/{results.csv,summary.md,trajectory_supervision.pt}` 及 `models/tcp_event_v1/gnn_vns_br_trajectory_pilot.pt`，均小于100MB。
+Baseline直接复用历史GAT-2验证，原上限180秒且没有初始Cmax，不能冒充严格20秒同预算消融；新四方案统一20秒。实验完成数量和结论以本地Pilot汇总为准。
+不重跑3000个教师、75个旧标签分片或GAT深度实验，不使用TEST，不启动HPC。
+
+## 当前阶段：统一调度器与HGA-K2 / GAT-2端到端Pilot
+
+当前共享TCP入口为S3a-only（NATIVE_TCP_S3A_ONLY_V1），直接返回S3a候选仲裁结果，不运行S2-first、S2回退或S3b。SD=3.5m、DD=3.0m以及MOVE/SETUP/WELD/POST/WAIT连续安全检查保持当前实现。旧组合策略实验仅为历史记录，不作为当前教师、标签或模型来源。
+HGA初始化、种群、编译的M1–M6 VND和子代使用同一原生内核，保持200000有效子代及VND TCP候选预算2。GAT-2初始化、候选评价和VNS共用该内核，最终结果复用已算时间线。缓存保留完整调度参数，包括节点和时间预算。
+现有入口为`scripts/run_hga_k2_0p5m_train.py --stage unified-pilot`，使用`D:\pybullet_test\.venv\Scripts\python.exe -B -u -X utf8`从DRL目录运行。当前先运行`--unified-phase profile --workers 1`，2000有效子代短跑不计入完整T2；`profile-cost`用于分项计时，`profile-dispatch`用于固定输入的限时测量。预算确定后再运行combined、rescore、hga、gat。阶段结果保存在`results/tcp_event_v1/unified_scheduler_pilot/{results.csv,summary.md}`。
+组合调度50例实测44例可行，保留原19例；50份旧教师中45份完整路线可直接重调度，其余5份无保存路线；GAT-2诊断50例全部可行。HGA完整T2重算进度和最终3000例教师决策以本轮summary为准。本阶段不训练网络、不重新生成排样、不运行WAG或其他GAT深度，也不启动3000例全量教师搜索。
+旧3000例教师、旧标签和checkpoint只用于历史对照。未来正式教师目录为`results/tcp_event_v1/hga_k2_0p5m_unified_teachers/`，标签为`data/gnn_rule_guided/hga_k2_0p5m_unified/`，模型为`models/tcp_event_v1/gnn_vns_br_hga_k2_0p5m_unified.pt`，验证结果为`results/tcp_event_v1/hga_k2_0p5m_unified_validation/`。本阶段未生成这些训练产物；默认推理不再自动回退到旧checkpoint。
+旧实现和专属训练产物须等端到端实验通过后再清理，实际清理清单见本轮summary。完整旧教师路线在替代数据生成前保留。`data/weld_layout/scale1000/`及`scale1000_0p5m/`的TRAIN/VALIDATION/TEST原始数据完整保留，TEST不参与本阶段。
+
 
 当前研究路线：**固定拆分 → 四机器人任务分配 → 连续原子任务合并 → 焊缝排序及方向 → 调度评价**。
 
@@ -218,3 +240,9 @@ HGA专属IAFGI及其回溯实现已移除；WAG-IAFGI保留。固定任务集可
 20组shortest=False/True的初始化配对已完成，两组均0/20可行，无共同可行初解，因此保留shortest=False。500条旧original原值保存为results/tcp_event_v1/hga_original_spacing_0p5_500.csv，原500个排样JSONL保留。
 
 本次100组严格配对通过scripts/run_hga_tcp_gi_k2_100.py执行，两组均vnd_tcp_candidate_cap=None；初始化GI的K=2不等于此前VND-K2。旧版一次完整子代TCP结果不能充当当前original对照，需在HPC跑当前original和TCP-GI各100次。20组初始化检查与正式实验在CSV中以phase分开，当前正式0/200。离线HPC运行和恢复命令见DRL_HPC_TRAIN_PACKAGE/README_HPC_CMD.md。
+
+## HG-TSD Rank GNN 的 0.5 m 验证结果
+
+初始化平均 Cmax 为 6062.03 秒，HGA 为 4956.42 秒。共同可行时胜／平／负为 0／0／201，未达到均值更低且胜多于负的目标。
+最终调度平均 Cmax 为 5464.17 秒，HGA 为 4666.57 秒。共同可行时胜／平／负为 0／0／500，未达到均值更低且胜多于负的目标。
+逐例数据和完整汇总位于 `experiments/gnn_init_vns_k5_hg_tsd/`。

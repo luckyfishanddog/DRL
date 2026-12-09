@@ -14,8 +14,9 @@ from mrta_baselines.hga import (
     _insert_fixed_oriented, _materialize_directions, _materialize_segments,
     _merge_fixed_arrays, _move_segments, _put_oriented, _repair_oriented_first,
 )
+from mrta_baselines.wag_vns import _home
 from mrta_reference.model import ScheduleStatus
-from mrta_reference.tcp_scheduler import tcp_fixed_arrays
+from mrta_reference.tcp_scheduler import initial_pair_conflict, tcp_fixed_arrays
 from .gnn_vns_br import State, initial_assignment_graph
 
 
@@ -27,6 +28,8 @@ VNS_EVALUATIONS = 24
 CONVERGENCE_ROUNDS = (200, 500, 1000)
 INITIAL_CANDIDATES = 16
 INITIAL_EVALUATIONS = 32
+_HILBERT_GRID = 1 << 16
+_HILBERT_MAX = _HILBERT_GRID ** 2 - 1
 
 
 @dataclass
@@ -92,6 +95,173 @@ def _route_from_ownership(atoms, owners, eligible, travel, processing, points, p
     return _repair_oriented_first(routes, bits, points, travel, parameters, len(processing))
 
 
+@njit
+def _hilbert_index(x, y):
+    index, side = 0, _HILBERT_GRID // 2
+    while side:
+        right, upper = int(bool(x & side)), int(bool(y & side))
+        index += side * side * ((3 * right) ^ upper)
+        x, y = x & (side - 1), y & (side - 1)
+        if not upper:
+            if right:
+                x, y = side - 1 - x, side - 1 - y
+            x, y = y, x
+        side //= 2
+    return index
+
+
+@njit
+def _hg_order(jobs, travel, home, hilbert, home_index):
+    count = len(jobs)
+    ordered = np.empty(count, np.int64)
+    remaining = np.ones(count, np.bool_)
+    moves = np.empty(4 * count * count, np.float64)
+    size = 0
+    for left in jobs:
+        for right in jobs:
+            if left != right:
+                for a in range(2):
+                    for b in range(2):
+                        value = travel[left, right, a, b]
+                        if value > 0.:
+                            moves[size] = value
+                            size += 1
+    spatial = .5 * np.median(moves[:size]) / _HILBERT_MAX if size else 0.
+    previous, previous_bit = -1, 0
+    previous_index = home_index
+    # The active fixed-task S3a scope has no cross-job process predecessors.
+    # All remaining jobs are ready, including siblings assigned to another robot.
+    for step in range(count):
+        best, best_value, best_move, best_bit = -1, np.inf, np.inf, 0
+        for i in range(count):
+            if not remaining[i]:
+                continue
+            job = jobs[i]
+            if step:
+                a, b = travel[previous, job, previous_bit]
+            else:
+                a, b = home[job]
+            bit = int(b < a)
+            move = min(a, b)
+            value = move + spatial * abs(hilbert[job] - previous_index)
+            if best < 0 or (value, move, job) < (best_value, best_move, jobs[best]):
+                best, best_value, best_move, best_bit = i, value, move, bit
+        previous, previous_bit = jobs[best], best_bit
+        ordered[step] = previous
+        previous_index = hilbert[previous]
+        remaining[best] = False
+    return ordered
+
+
+@njit
+def _hg_directions(routes, travel, home, points, parameters):
+    """Optimal suffix per first bit, then the cheapest compatible first-bit vector."""
+    traces = [np.empty((0, 2), np.int64) for _ in range(4)]
+    first_cost = np.zeros((4, 2))
+    for r in range(4):
+        route = routes[r]
+        if not len(route):
+            continue
+        next_bit = np.zeros((len(route) - 1, 2), np.int64)
+        suffix = np.zeros(2)
+        for k in range(len(route) - 2, -1, -1):
+            best = np.empty(2)
+            for bit in range(2):
+                a = travel[route[k], route[k + 1], bit, 0] + suffix[0]
+                b = travel[route[k], route[k + 1], bit, 1] + suffix[1]
+                next_bit[k, bit] = int(b < a)
+                best[bit] = min(a, b)
+            suffix = best
+        first_cost[r] = home[r, route[0]] + suffix
+        traces[r] = next_bit
+    first = np.zeros(4, np.int64)
+    # Keep the optimal unconstrained vector if these four head jobs cannot
+    # satisfy the existing initial TCP predicate by changing directions alone.
+    for r in range(4):
+        first[r] = int(first_cost[r, 1] < first_cost[r, 0])
+    best_cost = np.inf
+    for mask in range(16):
+        cost, valid = 0., True
+        for r in range(4):
+            if not len(routes[r]):
+                continue
+            bit = (mask >> r) & 1
+            cost += first_cost[r, bit]
+            for s in range(r + 1, 4):
+                if len(routes[s]) and initial_pair_conflict(points[routes[r][0], bit],
+                        points[routes[s][0], (mask >> s) & 1], r, s, parameters):
+                    valid = False
+                    break
+            if not valid:
+                break
+        if valid and cost < best_cost:
+            best_cost = cost
+            for r in range(4):
+                first[r] = (mask >> r) & 1
+    directions = [np.empty(len(route), np.int64) for route in routes]
+    for r in range(4):
+        if len(routes[r]):
+            directions[r][0] = first[r]
+            for k in range(1, len(routes[r])):
+                directions[r][k] = traces[r][k - 1, directions[r][k - 1]]
+    return directions
+
+
+@njit
+def _hg_tsd_route(atoms, owners, eligible, travel, points, parameters, starts, stops, lookup,
+                  home, hilbert, home_index):
+    jobs = [atoms[owners == r] for r in range(4)]
+    bits = [np.zeros(len(route), np.int64) for route in jobs]
+    merged, _ = _merge_fixed_arrays(jobs, bits, starts, stops, lookup)
+    routes = [np.empty(0, np.int64) for _ in range(4)]
+    for r in range(4):
+        for job in merged[r]:
+            if not eligible[job, r]:
+                raise ValueError("merged job is not reachable by its assigned robot")
+        routes[r] = _hg_order(merged[r], travel, home[r], hilbert, home_index[r])
+    return routes, _hg_directions(routes, travel, home, points, parameters)
+
+
+class HilbertSequenceDecoder:
+    """Cache geometry shared by all HG-TSD allocations of one layout."""
+
+    def __init__(self, workspace):
+        self.w = w = workspace.numeric
+        config = workspace.config
+        bounds = np.asarray((config.workspace_x, config.workspace_y))
+        homes = np.asarray([_home(r, config) for r in range(4)])
+        coordinates = np.concatenate((w.points.mean(axis=1), homes))
+        normalized = (coordinates - bounds[:, 0]) / (bounds[:, 1] - bounds[:, 0])
+        grid = np.rint(normalized.clip(0., 1.) * (_HILBERT_GRID - 1)).astype(np.int64)
+        indices = np.asarray([_hilbert_index(x, y) for x, y in grid], dtype=np.int64)
+        self.hilbert, self.home_index = indices[:-4], indices[-4:]
+        atomic = np.asarray([workspace.atom_index[int(node)] for node in w.atomic_nodes])
+        # Merged jobs inherit their two endpoints from the bounding atoms.
+        self.home = np.stack((workspace.home_travel[:, atomic[w.fixed_starts], 0],
+                              workspace.home_travel[:, atomic[w.fixed_stops - 1], 1]), axis=2)
+
+    def __call__(self, atoms, owners):
+        w = self.w
+        return _hg_tsd_route(atoms, owners, w.eligible, w.travel, w.points, w.parameters,
+                             w.fixed_starts, w.fixed_stops, w.fixed_lookup, self.home, self.hilbert, self.home_index)
+
+
+def evaluate_ownership(workspace, owners, *, decoder=None):
+    atoms = np.asarray(workspace.atom_nodes)
+    w = workspace.numeric
+    if owners.shape != atoms.shape or np.any((owners < 0) | (owners >= 4)) or not w.eligible[atoms, owners].all():
+        raise ValueError("allocation must cover each atom with one reachable robot")
+    if decoder is None:
+        routes, bits = _route_from_ownership(atoms, owners, w.eligible, w.travel, w.processing, w.points,
+                                            w.parameters, w.fixed_starts, w.fixed_stops, w.fixed_lookup)
+    else:
+        routes, bits = decoder(atoms, owners)
+    state = workspace.evaluate(routes, bits)
+    if state.native_code is None:
+        raise ValueError("constructed allocation failed fixed-route validation")
+    return state
+
+
 def _legacy_ownerships(probabilities, seed):
     sampler = np.random.default_rng(seed)
     cumulative = probabilities.cumsum(axis=1, dtype=np.float64)
@@ -149,7 +319,7 @@ def entropy_ownerships(logits, eligible, seed):
     return average, results
 
 
-def evaluate_assignment_candidates(workspace, seed, model, *, entropy_adaptive=False):
+def evaluate_assignment_candidates(workspace, seed, model, *, entropy_adaptive=False, sequence_decoder=None):
     """Construct and dispatch the initial allocations without post-dispatch repair."""
     atoms = np.asarray(workspace.atom_nodes)
     w = workspace.numeric
@@ -160,16 +330,9 @@ def evaluate_assignment_candidates(workspace, seed, model, *, entropy_adaptive=F
             entropy, ownerships = entropy_ownerships(logits, w.eligible[atoms], seed)
         else:
             ownerships = _legacy_ownerships(logits.softmax(dim=1).numpy(), seed)
-    evaluated = []
-    for strategy, owners in ownerships:
-        if np.any((owners < 0) | (owners >= 4)) or not w.eligible[atoms, owners].all():
-            raise ValueError('allocation must cover each atom with one reachable robot')
-        routes, bits = _route_from_ownership(atoms, owners, w.eligible, w.travel, w.processing, w.points,
-            w.parameters, w.fixed_starts, w.fixed_stops, w.fixed_lookup)
-        state = workspace.evaluate(routes, bits)
-        if state.native_code is None:
-            raise ValueError('constructed allocation failed fixed-route validation')
-        evaluated.append((strategy, owners, state))
+    decoder = sequence_decoder(workspace) if sequence_decoder is not None else None
+    evaluated = [(strategy, owners, evaluate_ownership(workspace, owners, decoder=decoder))
+                 for strategy, owners in ownerships]
     if entropy_adaptive:
         workspace.initialization.update(
             mean_entropy=entropy, unique_candidates=len(evaluated),
@@ -182,13 +345,14 @@ def evaluate_assignment_candidates(workspace, seed, model, *, entropy_adaptive=F
     return evaluated
 
 
-def initialize_assignment(workspace, seed, model, *, entropy_adaptive=False):
+def initialize_assignment(workspace, seed, model, *, entropy_adaptive=False, sequence_decoder=None):
     """Evaluate unique GNN allocations with the fixed-route constructor and repair."""
     started = time.perf_counter()
     start_calls = workspace.evaluations
     workspace._evaluated.clear()
     workspace.initialization = {}
-    evaluated = evaluate_assignment_candidates(workspace, seed, model, entropy_adaptive=entropy_adaptive)
+    evaluated = evaluate_assignment_candidates(workspace, seed, model, entropy_adaptive=entropy_adaptive,
+                                               sequence_decoder=sequence_decoder)
     states = [state for _, _, state in evaluated]
 
     best = max(states, key=_state_score)
