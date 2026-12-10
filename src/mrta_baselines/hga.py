@@ -1540,10 +1540,10 @@ def _insert_fixed_oriented(node, routes, directions, eligible, travel, processin
 
 @njit
 def _tcp_gi_fixed_insertion(node,routes,directions,eligible,travel,processing,points,parameters,
-                             starts,stops,lookup,shortest):
-    """At most two real TCP calls, in the unchanged greedy priority order."""
+                             starts,stops,lookup,shortest,robot_penalty=None):
+    """At most two real TCP calls, preserving optional GNN probability penalties."""
     choices = _fixed_insert_candidates(node,routes,directions,eligible,travel,processing,
-                                       starts,stops,lookup,shortest,-1,2)
+                                       starts,stops,lookup,shortest,-1,2,None,robot_penalty)
     if not len(choices):
         return -1,0,0,0
     chosen,calls = 0,0
@@ -3194,7 +3194,8 @@ def _revised_fixed_preferences(workspace, pending, rng):
 def _run_hga_oriented_native(parents, config, settings, *, seed, scope, checkpoints, method_id,
                              time_limit=math.inf, vnd_observer=None, fixed_taskset=None,
                              init_mode='original', initialization_only=False, revised_schedule_batch_size=1,
-                             revised_observer=None):
+                             revised_observer=None, revised_tcp_feedback=True,
+                             revised_initial_tcp_evaluation_budget=None):
     """Explicit oriented individuals; the final experiment wrapper runs NATIVE."""
     rng = random.Random(seed)
     evaluator = CommonBaselineEvaluator(parents, config, scope, time_limit=time_limit,
@@ -3207,6 +3208,9 @@ def _run_hga_oriented_native(parents, config, settings, *, seed, scope, checkpoi
     last_progress = time.perf_counter()
 
     revised = init_mode == 'revised'
+    tcp_feedback = revised and revised_tcp_feedback
+    if not revised and not revised_tcp_feedback:
+        raise ValueError('revised_tcp_feedback=False is only an HGA-Revised experiment option')
     route_objective = settings.vnd_objective == 'ROUTE_CYCLE' or revised
     reuse_native=config.tcp_constraints
     tcp_vnd=config.tcp_constraints and route_objective and not revised
@@ -3233,6 +3237,10 @@ def _run_hga_oriented_native(parents, config, settings, *, seed, scope, checkpoi
         return native
 
     def objective(item):
+        if revised and not tcp_feedback:
+            # Native results remain observational only: Cmax, feasibility and
+            # deadlock progress must not order parents or survivors.
+            return item.lower, item.identity
         if revised:
             completed, ratio, end_time = item.deadlock_progress
             return item.cmax, (-completed, -ratio, -end_time), item.identity
@@ -3364,7 +3372,11 @@ def _run_hga_oriented_native(parents, config, settings, *, seed, scope, checkpoi
     init_started = time.perf_counter()
     initial_unique = {}
     initial_feasible = 0
-    for index in range(10 * settings.mu if revised else settings.mu):
+    initialization_attempts = (revised_initial_tcp_evaluation_budget if tcp_feedback is False and revised else
+                               10 * settings.mu if revised else settings.mu)
+    if initialization_attempts is None:
+        raise ValueError('feedback-off requires the paired historical initialization TCP budget')
+    for index in range(initialization_attempts):
         if evaluator.expired:
             break
         selected = workspace.initial_selected.copy()
@@ -3421,7 +3433,7 @@ def _run_hga_oriented_native(parents, config, settings, *, seed, scope, checkpoi
             if individual.identity not in initial_unique:
                 initial_unique[individual.identity] = individual
                 initial_feasible += int(math.isfinite(individual.cmax))
-            if initial_feasible == settings.mu:
+            if tcp_feedback and initial_feasible == settings.mu:
                 break
         else:
             population.append(individual)
@@ -3514,8 +3526,8 @@ def _run_hga_oriented_native(parents, config, settings, *, seed, scope, checkpoi
             order = sorted(range(len(population)), key=lambda i: (-diversity[i], population[i].identity, i))
             diversity_rank = {i: rank for rank, i in enumerate(order)}
             survivors = sorted(range(len(population)), key=lambda i: (
-                not math.isfinite(population[i].cmax), objective_rank[i] + diversity_rank[i],
-                objective_rank[i], diversity_rank[i], i))[:settings.mu]
+                not math.isfinite(population[i].cmax) if tcp_feedback or not revised else False,
+                objective_rank[i] + diversity_rank[i], objective_rank[i], diversity_rank[i], i))[:settings.mu]
             population = [population[i] for i in survivors]
             accounting.population_management_time += time.perf_counter() - started
             accounting.population_survival_events += 1
@@ -3573,9 +3585,15 @@ def run_adapted_hga(
     initialization_only: bool = False,
     revised_schedule_batch_size: int = 1,
     revised_observer=None,
+    revised_tcp_feedback: bool = True,
+    revised_initial_tcp_evaluation_budget: int | None = None,
 ) -> BaselineResult:
     if init_mode not in ('original', 'tcp_gi', 'revised'):
         raise ValueError('init_mode must be original, tcp_gi or revised')
+    if not revised_tcp_feedback and (init_mode != 'revised'
+                                     or type(revised_initial_tcp_evaluation_budget) is not int
+                                     or revised_initial_tcp_evaluation_budget < 1):
+        raise ValueError('the paired HGA feedback-off experiment requires a fixed positive initialization budget')
     if revised_schedule_batch_size != 1 and (init_mode != 'revised' or revised_schedule_batch_size not in (5, 10)
                                              or hga_config.max_iterations % revised_schedule_batch_size):
         raise ValueError('HGA-Revised batch sizes 5 and 10 require a whole number of batches')
@@ -3602,7 +3620,9 @@ def run_adapted_hga(
         return _run_hga_oriented_native(parents, scientific_config, hga_config, seed=seed,
             scope=scope, checkpoints=checkpoints, method_id=method_id, time_limit=time_limit,
             fixed_taskset=fixed_taskset,init_mode=init_mode,initialization_only=initialization_only,
-            revised_schedule_batch_size=revised_schedule_batch_size, revised_observer=revised_observer)
+            revised_schedule_batch_size=revised_schedule_batch_size, revised_observer=revised_observer,
+            revised_tcp_feedback=revised_tcp_feedback,
+            revised_initial_tcp_evaluation_budget=revised_initial_tcp_evaluation_budget)
     if vnd_observer is not None and (hga_config.direction_encoding != 'EXPLICIT'
                                     or hga_config.vnd_objective != 'ROUTE_CYCLE'):
         raise ValueError('teacher observer records the existing explicit route-cycle HGA only')
