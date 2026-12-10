@@ -231,7 +231,7 @@ def full_validation_stage(workers):
 
 
 def train_assignment_stage(workers, train_threads, *, items=None, teachers=None):
-    from run_gnn_vns_br import fit_training_normalization
+    from mrta_search.traditional_vns import fit_training_normalization
 
     started = time.perf_counter()
     if items is None:
@@ -443,8 +443,6 @@ def metrics(row):
 
 
 def split_metrics(items):
-    valid_ids = {item['name'] for item in items}
-
     def group(rows):
         return {row['layout_id']: metrics(row) for row in rows}
 
@@ -452,9 +450,6 @@ def split_metrics(items):
     gnn_labels = dict(zip(GNN_METHODS, ('GNN+VNS（WAG）', 'GNN+VNS-4', 'GNN+VNS-6')))
     for method, rows in gnn_validation_records(items).items():
         validation[gnn_labels[method]] = group(rows.values())
-    history = pipeline.ASSIGNMENT_VALIDATION
-    validation['Hybrid-VNS-4'] = group(
-        row for row in history_rows('hybrid_vns_4', history) if row['layout_id'] in valid_ids)
     test = {'WAG+VNS': group(history_rows('wag_vns_s3a', pipeline.TEST_BASELINES))}
     return validation, test, tuple(gnn_labels.values())
 
@@ -566,8 +561,7 @@ def study_summary(*, teachers=None, checkpoint=None):
     lines.extend([
         '', '### VALIDATION 耗时来源', '',
         'WAG 从原 50 例和本次续跑逐例读取，原 50 例未逐例标注 CPU。'
-        '历史 HGA、GNN 和 Hybrid-VNS-4 使用各自 CSV 的原始计时。'
-        'Hybrid-VNS-4 的初始化列是其可行性恢复阶段。'
+        '历史 HGA 和 GNN 使用各自 CSV 的原始计时。'
         '本阶段计时保留各进程首次 JIT 的实际开销。跨硬件耗时仅供参考。', '',
         *timing_sources(validation), '',
         '## TEST 历史对照', '',

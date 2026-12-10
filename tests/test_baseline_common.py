@@ -12,65 +12,19 @@ def k2_training_modules():
     path=Path(__file__).resolve().parents[1]/"scripts/run_hga_k2_0p5m_train.py"
     spec=importlib.util.spec_from_file_location("k2_training_pipeline_test",path)
     pipeline=importlib.util.module_from_spec(spec);spec.loader.exec_module(pipeline)
-    import run_gnn_vns_br as training
-    import mrta_search.gnn_vns_br as search
-    return pipeline,training,search
+    return pipeline
 
 
-def _k2_small_graph(search):
-    import torch
-    nodes=torch.zeros((5,12));nodes[0,0]=1.;nodes[1:,1]=1.
-    for r in range(4):nodes[r+1,r+2]=1.
-    edges=[(i,i) for i in range(5)]+[(0,r) for r in range(1,5)]+[(r,0) for r in range(1,5)]
-    groups=torch.tensor([[0,1,1,2],[0,2,1,2],[0,3,2,3]],dtype=torch.long)
-    return search.LocalGraph(nodes,torch.tensor(edges,dtype=torch.long).T,
-        torch.tensor([0]*5+[1]*8),torch.tensor([[0.,0.,0.,0.]]*5+[[1.,1.,.1,.2]]*8),
-        groups,torch.zeros((3,16)),torch.stack((groups.flatten(),torch.arange(12))),
-        ("a",),("p",),(0,),torch.ones(4,dtype=torch.bool),search.FeatureConfig())
 
 
-def test_k2_training_feasible_only_pairs_keep_legacy_behavior(k2_training_modules):
-    import math,random
-    _,_,search=k2_training_modules
-    values=[10.,math.inf,12.,math.nan,math.inf]
-    pairs=search.ranking_pairs(values,random.Random(1),feasible_only=True)
-    assert pairs.tolist()==[[0,2]]
-    assert len(search.ranking_pairs(values,random.Random(1)))>len(pairs)
 
 
-def test_k2_training_dimensions_and_legacy_checkpoint_load(k2_training_modules):
-    from pathlib import Path
-    pipeline,training,search=k2_training_modules
-    assert (len(search.NODE_FEATURES),len(search.ROBOT_FEATURES),len(search.EDGE_FEATURES),
-            len(search.ACTION_FEATURES),len(search.EDGE_RELATIONS))==(12,12,4,16,7)
-    old=search.make_ranker();new=search.make_ranker(with_feasibility=True)
-    assert set(new.state_dict())-set(old.state_dict())=={"feasibility.weight","feasibility.bias"}
-    assert sum(p.numel() for p in new.parameters())-sum(p.numel() for p in old.parameters())==273
-    from dataclasses import asdict
-    checkpoint=dict(gat_layers=2,training=dict(epochs=1),learning={"full_gnn":dict(selected_epoch=1)},
-        models={"full_gnn":old.state_dict()},normalization=asdict(search.FeatureConfig()),
-        settings=asdict(search.BRConfig()),node_features=search.NODE_FEATURES,robot_features=search.ROBOT_FEATURES,
-        edge_features=search.EDGE_FEATURES,edge_relations=search.EDGE_RELATIONS,action_features=search.ACTION_FEATURES)
-    restored,_=training.load_model("scale1000",checkpoint=checkpoint)
-    assert restored.feasibility is None and restored.gat_layers==2
 
 
-def test_k2_training_numeric_mask_and_no_deadlock_quality_ranking(k2_training_modules):
-    import torch
-    _,_,search=k2_training_modules
-    graph=_k2_small_graph(search);model=search.make_ranker(with_feasibility=True)
-    labels=torch.tensor([1.,0.,-1.]);pairs=torch.empty((0,2),dtype=torch.long)
-    loss,feasibility,rank,scores,logits=search.joint_supervision_loss(model,graph,pairs,labels,2.)
-    expected=torch.nn.functional.binary_cross_entropy_with_logits(logits[:2],labels[:2],pos_weight=torch.tensor(2.))
-    assert torch.allclose(feasibility,expected) and rank.item()==0
-    logits.retain_grad();loss.backward()
-    assert logits.grad[2]==0
-    with pytest.raises(ValueError,match="two FEASIBLE"):
-        search.joint_supervision_loss(model,graph,torch.tensor([[0,1]]),labels)
 
 
 def test_k2_training_csv_shards_and_torn_tail(monkeypatch,tmp_path,k2_training_modules):
-    pipeline,_,_=k2_training_modules
+    pipeline=k2_training_modules
     monkeypatch.setattr(pipeline.experiment,"LIMIT",500)
     for i in range(3):
         pipeline.experiment.append_row("teachers",dict(name=str(i),payload="a"*190),

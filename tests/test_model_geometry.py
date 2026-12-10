@@ -698,7 +698,7 @@ def test_new_outer_x_does_not_replace_existing_midpoint_identity():
     assert next(p for p in new if p.t==.5).point_id=='MIDPOINT'
 
 
-def _br_fixed_fixture():
+def _assignment_fixed_fixture():
     import numpy as np
     from mrta_reference.fixed_taskset import generate_taskset
     from mrta_reference.model import ParentWeld, ScientificConfig
@@ -721,186 +721,25 @@ def _br_fixed_fixture():
     return w, w.evaluate(routes, bits)
 
 
-def test_br_six_actions_match_independent_fixed_canonical_rebuild_and_native_score():
-    import numpy as np
-    import pytest
-    from mrta_baselines.wag_vns import priority_schedule
-    from mrta_reference.solution import canonicalize
-    w, state = _br_fixed_fixture()
-    original_patterns = w.taskset.patterns
-    for move in range(1, 7):
-        ru, iu, rv, iv = (0, 0, 0, 2) if move == 4 else (0, 0, 1, 1)
-        action = w.apply(state, move, ru, iu, rv, iv)
-        assert action is not None
-        raw = [list(map(int, r)) for r in state.routes]
-        u, v = raw[ru][iu], raw[rv][iv]
-        if move == 1:
-            raw[ru].pop(iu); raw[rv].insert(iv + 1, u)
-        elif move == 2:
-            raw[ru][iu], raw[rv][iv] = v, u
-        elif move == 3:
-            a, b = raw[ru][iu:iu + 2], raw[rv][iv:iv + 2]
-            raw[ru][iu:iu + 2], raw[rv][iv:iv + 2] = b, a
-        elif move == 4:
-            raw[ru][iu + 1:iv + 1] = reversed(raw[ru][iu + 1:iv + 1])
-            assert action.bits[ru][1:].tolist() == (1 - state.bits[ru][1:][::-1]).tolist()
-        elif move == 5:
-            a, b = raw[ru][:], raw[rv][:]
-            raw[ru] = a[:iu + 1] + b[:iv + 1][::-1]
-            raw[rv] = a[iu + 1:][::-1] + b[iv + 1:]
-        else:
-            a, b = raw[ru][iu + 1:], raw[rv][iv + 1:]
-            raw[ru][iu + 1:], raw[rv][iv + 1:] = b, a
-        expected = canonicalize(w.taskset.parents, original_patterns,
-            {r: tuple(w.numeric.ids[n] for n in row) for r, row in enumerate(raw)}, w.config)
-        numeric = w.evaluate(action.routes, action.bits)
-        w.validate(action.routes, action.bits)
-        actual = w.solution(numeric)
-        assert actual == expected
-        assert actual.patterns == original_patterns
-        public = priority_schedule(actual, w.config, directions=action.bits)
-        assert public.feasible == numeric.feasible
-        if public.feasible:
-            assert numeric.value == pytest.approx(public.cmax)
-            assert np.allclose(numeric.completion, public.robot_completion)
-    # An action can create a job on an empty route, while a cross-rail illegal
-    # transfer is rejected before scheduling rather than relaxed for speed.
-    assert w.apply(state, 1, 0, 0, 2, 0) is None
 
 
-def test_br_shared_gat_pairwise_gradients_and_infeasible_label_order():
-    import random
-    import torch
-    from mrta_search.gnn_vns_br import (
-        BRConfig, BottleneckGAT, candidate_actions, local_graph, ranking_pairs,
-    )
-    torch.set_num_threads(1)
-    w, state = _br_fixed_fixture()
-    rng = random.Random(17)
-    actions = candidate_actions(w, state, BRConfig(candidates=6), rng)
-    graph = local_graph(w, state, actions)
-    assert graph.nodes.shape == (len(w.taskset.tasks) + 4, 12)
-    assert graph.edge_attr.shape[1] == 4
-    assert graph.action_features.shape[1] == 16
-    pairs = ranking_pairs([3., float('inf'), 2., 3.], rng)
-    assert len(pairs) == 5
-    assert all(b != 2 for a, b in pairs.tolist())
-    assert not len(ranking_pairs([float('inf'),float('inf')],rng))
-    numeric = ranking_pairs([3.,float('nan'),2.,float('inf')],rng)
-    assert len(numeric)==3 and all(1 not in pair for pair in numeric.tolist())
-    model = BottleneckGAT()
-    scores = model(graph)
-    loss = torch.nn.functional.softplus(scores[1:] - scores[0]).mean()
-    loss.backward()
-    for layer in (model.layer1, model.layer2):
-        assert layer.linear.weight.grad.abs().sum() > 0
-        assert layer.edge_bias.weight.grad.abs().sum() > 0
-    for projection in (model.task_projection, model.robot_projection):
-        assert projection.weight.grad.abs().sum() > 0
-    assert torch.isfinite(scores).all()
-    assert all(p.grad is not None and torch.isfinite(p.grad).all() for p in model.parameters())
-    assert model.scorer[-1].out_features == 1
-    assert {a.move for a in actions} == set(range(1, 7))
 
 
-def test_br_search_is_independent_of_baseline_solvers_and_full_vnd(monkeypatch):
-    import mrta_baselines.hga as hga
-    import mrta_baselines.wag_vns as wag
-    from mrta_search.gnn_vns_br import BRConfig, BottleneckGAT, run_gnn_vns_br
-    def forbidden(*args, **kwargs):
-        raise AssertionError('new method must not call a baseline solver or full VND')
-    monkeypatch.setattr(hga, 'run_adapted_hga', forbidden)
-    monkeypatch.setattr(hga, '_vnd_oriented_arrays', forbidden)
-    monkeypatch.setattr(wag, 'run_adapted_wag_vns', forbidden)
-    w, state = _br_fixed_fixture()
-    workspace, result, record = run_gnn_vns_br(w.taskset, BottleneckGAT(), seed=18,
-        settings=BRConfig(candidates=4, top_k=2, max_rounds=2, perturbations=0,
-                          initial_attempts=2, time_limit=30.))
-    assert workspace.validate(result.routes, result.bits)
-    assert record['native_evaluations'] >= 2
-    assert record['graph_encodings'] <= 2
-    assert workspace.solution(result).patterns == w.taskset.patterns
 
 
-@pytest.mark.parametrize('dataset,variant', [('original','full_gnn'),
-    ('scale1000','full_gnn'),('scale1000','no_edge_gnn'),('scale1000','action_mlp')])
-def test_br_final_result_reuses_native_arrays_without_another_scheduler(monkeypatch,dataset,variant):
-    import importlib
-    import sys
-    from pathlib import Path
-    scripts = Path(__file__).resolve().parents[1] / 'scripts'
-    monkeypatch.syspath_prepend(str(scripts))
-    runner = importlib.import_module('run_gnn_vns_br')
-    w, state = _br_fixed_fixture()
-    from mrta_search import gnn_vns_br as br
-    from mrta_baselines import wag_vns
-    from mrta_reference import scheduler
-    def forbidden(*a, **k):
-        raise AssertionError('final result must package its saved native arrays')
-    monkeypatch.setattr(br, '_priority_arrays', forbidden)
-    monkeypatch.setattr(wag_vns, '_priority_arrays', forbidden)
-    monkeypatch.setattr(scheduler, 'reference_schedule_optimized', forbidden)
-    evaluations = w.evaluations
-    monkeypatch.setattr(runner, 'run_gnn_vns_br', lambda *a, **k:
-        (w, state, dict(rounds=0, termination_reason='SMOKE')))
-    checkpoint = dict(settings=runner.asdict(runner.BRConfig()),
-                      node_features=runner.NODE_FEATURES,edge_features=runner.EDGE_FEATURES,
-                      action_features=runner.ACTION_FEATURES,
-                      robot_features=runner.ROBOT_FEATURES,edge_relations=runner.EDGE_RELATIONS,
-                      normalization=runner.asdict(runner.FeatureConfig()),
-                      training=dict(learning=dict(selected_epoch=1), total_offline_s=1.))
-    checkpoint['learning'] = {variant:dict(selected_epoch=1)}
-    row = runner.run_one('train', 'toy', w.taskset, 17, model=object(), checkpoint=checkpoint,
-                         dataset=dataset,variant=variant)
-    import json
-    detail = json.loads(row['diagnostic'])
-    assert row['coordination_calls'] == w.evaluations == evaluations
-    assert detail['final_scheduler_extra_calls'] == 0 and detail['final_schedule_reused']
-    assert row['status'] == state.status.value
-    assert row['cmax_s'] == (state.value if state.feasible else None)
-    saved = json.loads(row['solution'])
-    assert all(type(bit) is int for bits in saved['directions'] for bit in bits)
 
 
-def test_br_m1_can_reassign_existing_end_atoms_inside_merged_jobs():
-    from mrta_reference.fixed_taskset import expand_routes
-    w, state = _br_fixed_fixture()
-    old = w.solution(state)
-    before = {a: r for r, atoms in enumerate(expand_routes(old.routes)) for a in atoms}
-    for portion, moved_atom in ((1, 'p::seg_000'), (-1, 'p::seg_002')):
-        action = w.apply(state, 1, 0, 0, 1, 1, portion=portion)
-        assert action is not None
-        w.validate(action.routes, action.bits)
-        candidate = w.solution(w.evaluate(action.routes, action.bits))
-        after = {a: r for r, atoms in enumerate(expand_routes(candidate.routes)) for a in atoms}
-        assert set(after) == set(before)
-        assert [a for a in before if before[a] != after[a]] == [moved_atom]
-        assert after[moved_atom] == 1
-        assert candidate.patterns == old.patterns == w.taskset.patterns
 
 
-def test_br_train_smoke_entry_leaves_validation_and_test_untouched(monkeypatch):
-    import importlib
-    from pathlib import Path
-    import pytest
-    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / 'scripts'))
-    runner = importlib.import_module('run_gnn_vns_br')
-    def forbidden():
-        raise AssertionError('no model or non-TRAIN instance should be loaded')
-    monkeypatch.setattr(runner, 'load_model', forbidden)
-    for split in ('validation','test'):
-        with pytest.raises(ValueError, match='TRAIN smoke only'):
-            runner.run_one(split,'unused',None,17)
 
 
-def test_br_edge_graph_has_separate_job_robot_features_and_directed_costs():
+def test_assignment_graph_has_separate_task_robot_features_and_directed_costs():
     import random
     import numpy as np
     import pytest
-    from mrta_search.gnn_vns_br import BRConfig, NODE_FEATURES, EDGE_FEATURES, candidate_actions, local_graph
-    w, state = _br_fixed_fixture()
-    actions = candidate_actions(w,state,BRConfig(),random.Random(13))
-    graph = local_graph(w,state,actions)
+    from mrta_search.gnn_vns_br import NODE_FEATURES, EDGE_FEATURES, local_graph
+    w, state = _assignment_fixed_fixture()
+    graph = local_graph(w,state,())
     assert len(NODE_FEATURES)==12 and len(EDGE_FEATURES)==4
     robot_base = len(graph.nodes)-4
     assert robot_base==len(w.taskset.tasks)
@@ -944,12 +783,12 @@ def test_br_edge_graph_has_separate_job_robot_features_and_directed_costs():
     assert asymmetric
 
 
-def test_br_job_robot_edges_use_inherited_eligibility_inside_shared_band():
+def test_assignment_job_robot_edges_use_inherited_eligibility_inside_shared_band():
     import random
     import numpy as np
     from mrta_reference.fixed_taskset import generate_taskset
     from mrta_reference.model import ParentWeld,ScientificConfig
-    from mrta_search.gnn_vns_br import FixedWorkspace,BRConfig,candidate_actions,local_graph
+    from mrta_search.gnn_vns_br import FixedWorkspace,local_graph
     c=ScientificConfig()
     ts=generate_taskset((ParentWeld('upper',(0.,5.5),(12.,7.5)),))
     w=FixedWorkspace(ts,c);n=w.index['upper::seg_000']
@@ -960,15 +799,14 @@ def test_br_job_robot_edges_use_inherited_eligibility_inside_shared_band():
     from mrta_baselines.hga import _merge_fixed_arrays
     raw,ds=_merge_fixed_arrays(raw,ds,w.numeric.fixed_starts,w.numeric.fixed_stops,w.numeric.fixed_lookup)
     state=w.evaluate(raw,ds)
-    actions=candidate_actions(w,state,BRConfig(),random.Random(4))
-    graph=local_graph(w,state,actions);base=len(graph.nodes)-4
+    graph=local_graph(w,state,());base=len(graph.nodes)-4
     job_node=graph.atom_nodes.index(n)
     for robot in range(4):
         edge=next(k for k,(a,b) in enumerate(graph.edges.t().tolist()) if a==job_node and b==base+robot)
         assert graph.edge_attr[edge,0].item()==float(robot<2)
 
 
-def test_br_edge_attributes_change_attention_and_receive_gradients():
+def test_assignment_edge_attributes_change_attention_and_receive_gradients():
     import torch
     from mrta_search.gnn_vns_br import SparseGATLayer
     layer=SparseGATLayer(1,hidden=4,heads=1)
@@ -992,41 +830,14 @@ def test_br_edge_attributes_change_attention_and_receive_gradients():
     assert torch.all(layer(x,edges,relation,changed)[2]>a)
 
 
-def test_br_joint_portions_map_only_the_transferred_atoms_and_refresh_state():
-    import numpy as np
-    from mrta_search.gnn_vns_br import local_graph
-    w,state=_br_fixed_fixture()
-    for portion,task_id in ((1,'p::seg_000'),(-1,'p::seg_002')):
-        action=w.apply(state,1,0,0,1,1,flip=True,portion=portion)
-        assert action.joint==(1,0,0,1,1,True,portion)
-        assert action.features[12]==1 and action.features[13:16].sum()==1
-        assert action.features[14 if portion==1 else 15]==1
-        graph=local_graph(w,state,[action])
-        source=graph.action_members[0,graph.action_members[1]==0].tolist()
-        assert source==[graph.task_ids.index(task_id)]
-        assert action.u!=action.moved
-        candidate=w.evaluate(action.routes,action.bits)
-        after=local_graph(w,candidate,[])
-        j=source[0]
-        old_owner=next(k for k,(a,b) in enumerate(graph.edges.t().tolist())
-                       if a==j and b==len(w.taskset.tasks))
-        new_owner=next(k for k,(a,b) in enumerate(after.edges.t().tolist())
-                       if a==j and b==len(w.taskset.tasks)+1)
-        assert graph.edge_attr[old_owner,1]==after.edge_attr[new_owner,1]==1
-        target_index=next(i for i,n in enumerate(candidate.routes[1]) if j in w.job_atoms[n])
-        # If it joins a neighboring owned interval, mandatory merging gives
-        # every atom the resulting job's actual execution direction.
-        assert after.nodes[j,11]==candidate.bits[1][target_index]
-        assert np.array_equal(graph.nodes[:len(w.taskset.tasks),2:9],after.nodes[:len(w.taskset.tasks),2:9])
-        assert not np.array_equal(graph.nodes[:,9:12],after.nodes[:,9:12])
 
 
-def test_br_complete_graph_retains_unassigned_tasks_without_rescheduling(monkeypatch):
+def test_assignment_complete_graph_retains_unassigned_tasks_without_rescheduling(monkeypatch):
     from dataclasses import replace
     import numpy as np
     import mrta_search.gnn_vns_br as br
     from mrta_reference.model import ScheduleStatus
-    w,state=_br_fixed_fixture()
+    w,state=_assignment_fixed_fixture()
     assert w.evaluate(state.routes,state.bits) is state
     calls=w.evaluations
     def forbidden(*a,**k):raise AssertionError('graph construction must not schedule')
@@ -1047,7 +858,7 @@ def test_br_complete_graph_retains_unassigned_tasks_without_rescheduling(monkeyp
     assert w.evaluate(bad,state.bits).status is ScheduleStatus.INFEASIBLE
 
 
-def test_br_robot_features_use_recorded_move_wait_and_actual_processing():
+def test_assignment_robot_features_use_recorded_move_wait_and_actual_processing():
     import numpy as np
     from mrta_baselines.hga import _merge_fixed_arrays
     from mrta_reference.fixed_taskset import generate_taskset
@@ -1071,122 +882,41 @@ def test_br_robot_features_use_recorded_move_wait_and_actual_processing():
     assert graph.feedback_valid.all()
 
 
-def test_br_small_mixed_initialization_and_uncertainty_are_bounded(monkeypatch):
-    import random,time
-    import numpy as np
-    from mrta_search.gnn_vns_br import BRConfig,BottleneckGAT,action_distribution,route_diversity
-    w,_=_br_fixed_fixture()
-    model=BottleneckGAT()
-    def forbidden(*a,**k):raise AssertionError('untrained weights cannot guide initialization')
-    monkeypatch.setattr(model,'forward',forbidden)
-    state=w.initialize(random.Random(27),BRConfig(candidates=4),time.perf_counter()+60.,model)
-    assert state is w.initial_candidates[0] and 1<=len(w.initial_candidates)<=6
-    assert w.initialization['uncertainty'] is None and not w.initialization['gnn_guidance']
-    assert w.initialization['diversity']==route_diversity(w.initial_candidates)
-    assert len({tuple((tuple(r),tuple(b)) for r,b in zip(s.routes,s.bits)) for s in w.initial_candidates})==len(w.initial_candidates)
-    assert w.evaluations<=7  # Includes the fixture's initial state.
-    feasible=[s for s in w.initial_candidates if s.feasible]
-    if feasible:assert state.value==min(s.value for s in feasible)
-    probability,u=action_distribution([0.,0.,0.]);assert np.allclose(probability,1/3) and u==pytest.approx(1.)
-    assert action_distribution([100.,0.,0.])[1]<.01
-    assert action_distribution([1.])[1]==0.
 
 
-def test_br_new_checkpoint_requires_both_node_types_relations_and_normalization(monkeypatch):
-    import importlib
-    from dataclasses import asdict
-    from pathlib import Path
-    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1]/'scripts'))
-    runner=importlib.import_module('run_gnn_vns_br')
-    checkpoint=dict(node_features=runner.NODE_FEATURES,robot_features=runner.ROBOT_FEATURES,
-        edge_relations=runner.EDGE_RELATIONS,edge_features=runner.EDGE_FEATURES,
-        action_features=runner.ACTION_FEATURES,normalization=asdict(runner.FeatureConfig()))
-    runner.check_model_features(checkpoint)
-    old22=dict(checkpoint,action_features=('M1','M2','M3','M4','M5','M6',
-        'source_load','target_load','source_completion','target_completion','source_processing_delta',
-        'target_processing_delta','source_empty_delta','target_empty_delta','route_peak_delta',
-        'source_route_delta','target_route_delta','source_job_fraction','flip','portion_none','portion_start','portion_end'))
-    with pytest.raises(ValueError,match='incompatible checkpoint'):runner.check_model_features(old22)
-    for key in ('node_features','robot_features','edge_relations','edge_features','action_features','normalization'):
-        old=dict(checkpoint);old.pop(key)
-        with pytest.raises(ValueError,match='incompatible checkpoint'):runner.check_model_features(old)
-    norm=runner.FeatureConfig(time_ref=1234.)
-    checkpoint['normalization']=asdict(norm)
-    checkpoint['model']=runner.make_ranker(normalization=norm).state_dict()
-    with pytest.raises(ValueError,match='completed training record'):runner.load_model(checkpoint=checkpoint)
-    checkpoint['training']=dict(epochs=1,learning=dict(selected_epoch=1))
-    model,_=runner.load_model(checkpoint=checkpoint)
-    assert model.normalization==norm and model.trained
-    assert model.feedback_embedding.weight.shape==(2,64)
 
 
-def test_br_deadlock_features_and_four_status_pairs_use_no_fabricated_cmax():
-    from dataclasses import replace
-    import random
-    import numpy as np
-    from mrta_reference.model import ScheduleStatus
-    from mrta_search.gnn_vns_br import local_graph,ranking_pairs
-    w,state=_br_fixed_fixture()
-    deadlock=replace(state,value=float('inf'),completion=np.zeros(4),evaluation_status=ScheduleStatus.DEADLOCK)
-    action=w.apply(deadlock,1,0,0,1,1)
-    assert action is not None
-    expected=((action.costs-action.loads)-(state.costs-state.loads))[[0,1]]/w.normalization.time_ref
-    assert np.allclose(action.features[8:10],expected)
-    graph=local_graph(w,deadlock,[action])
-    assert not graph.feedback_valid.any() and not graph.nodes[-4:,10].any()
-    labels=[replace(state,value=3.,evaluation_status=ScheduleStatus.FEASIBLE),deadlock,
-            replace(deadlock,evaluation_status=ScheduleStatus.INFEASIBLE),
-            replace(deadlock,value=float('nan'),evaluation_status=ScheduleStatus.NUMERIC_FAILURE)]
-    assert ranking_pairs(labels,random.Random(3)).tolist()==[[0,1],[0,2]]
 
 
-def test_br_action16_order_values_and_shared_gnn_mlp_description():
-    import numpy as np
-    from mrta_search.gnn_vns_br import ACTION_FEATURES,BottleneckGAT,ActionMLP,local_graph
-    assert ACTION_FEATURES==('M1','M2','M3','M4','M5','M6','source_processing_delta',
-        'target_processing_delta','source_empty_delta','target_empty_delta','route_peak_delta',
-        'source_job_fraction','flip','portion_none','portion_start','portion_end')
-    w,state=_br_fixed_fixture()
-    action=w.apply(state,1,0,0,1,1,flip=True,portion=1)
-    assert action is not None and action.features.shape==(16,)
-    expected=[action.loads[0]-state.loads[0],action.loads[1]-state.loads[1],
-        (action.costs[0]-action.loads[0])-(state.costs[0]-state.loads[0]),
-        (action.costs[1]-action.loads[1])-(state.costs[1]-state.loads[1]),
-        max(action.costs)-max(state.costs)]
-    assert np.allclose(action.features[6:11],np.array(expected)/w.normalization.time_ref)
-    assert action.features[11]==pytest.approx(w.numeric.processing[action.moved]/max(1.,state.loads[0]))
-    graph=local_graph(w,state,[action])
-    gnn,mlp=BottleneckGAT(),ActionMLP()
-    assert gnn.scorer[0].in_features==4*64+16 and mlp.scorer[0].in_features==16
-    assert gnn(graph).shape==mlp(graph).shape==(1,)
 
 
-def test_br_feedback_valid_masks_partial_times_and_changes_robot_embeddings():
+def test_assignment_feedback_valid_masks_partial_times_and_changes_robot_embeddings():
     from dataclasses import replace
     import numpy as np
     import torch
     from mrta_reference.model import ScheduleStatus
-    from mrta_search.gnn_vns_br import BottleneckGAT,local_graph
+    from mrta_search.gnn_vns_br import AssignmentGAT,local_graph
     torch.set_num_threads(1);torch.manual_seed(31)
-    w,state=_br_fixed_fixture()
-    action=w.apply(state,1,0,0,1,1)
+    w,state=_assignment_fixed_fixture()
     partial_ops=[np.array([[2.,0.,0.,1.,0.,0.,2.,0.,0.],
                           [3.,1.,0.,1.,0.,2.,5.,0.,4.]]) for _ in range(4)]
     partial=replace(state,operations=partial_ops,completion=np.full(4,5.))
     for status in (ScheduleStatus.DEADLOCK,ScheduleStatus.INFEASIBLE,ScheduleStatus.NUMERIC_FAILURE):
-        graph=local_graph(w,replace(partial,evaluation_status=status),[action])
+        graph=local_graph(w,replace(partial,evaluation_status=status),())
         assert graph.nodes.shape[1]==12 and graph.edge_attr.shape[1]==4
         assert graph.feedback_valid.shape==(4,) and not graph.feedback_valid.any()
         assert not graph.nodes[-4:,9:12].any()
         assert np.allclose(graph.nodes[-4:,8],state.loads/w.normalization.time_ref)
-    feasible=local_graph(w,replace(partial,evaluation_status=ScheduleStatus.FEASIBLE),[action])
+    feasible=local_graph(w,replace(partial,evaluation_status=ScheduleStatus.FEASIBLE),())
     assert feasible.feedback_valid.all()
     assert np.allclose(feasible.nodes[-4:,9:12],np.array([2.,5.,3.])/w.normalization.time_ref)
-    model=BottleneckGAT()
+    model=AssignmentGAT()
     changed=replace(graph,feedback_valid=torch.ones(4,dtype=torch.bool))
     assert not torch.allclose(model.encode(graph)[-4:],model.encode(changed)[-4:])
-    scores=model(graph);scores.square().mean().backward()
-    assert torch.isfinite(scores).all()
+    scores=model(graph)
+    eligible=torch.from_numpy(w.numeric.eligible[list(w.atom_nodes)])
+    scores[eligible].square().mean().backward()
+    assert torch.isfinite(scores[eligible]).all()
     assert all(p.grad is not None and torch.isfinite(p.grad).all() for p in model.parameters())
     assert model.feedback_embedding.weight.grad.abs().sum()>0
 
@@ -1201,235 +931,6 @@ def test_br_feedback_valid_masks_partial_times_and_changes_robot_embeddings():
 
 
 
-def test_br_cpu_56_threads_supports_finite_optimizer_step(monkeypatch):
-    import importlib,random
-    from pathlib import Path
-    import torch
-    from mrta_search.gnn_vns_br import BRConfig,candidate_actions,local_graph,ranking_pairs,train_ranker
-    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1]/'scripts'))
-    runner=importlib.import_module('run_gnn_vns_br')
-    w,state=_br_fixed_fixture();rng=random.Random(4)
-    actions=candidate_actions(w,state,BRConfig(candidates=3),rng)
-    graph=local_graph(w,state,actions)
-    pairs=ranking_pairs([w.evaluate(a.routes,a.bits) for a in actions],rng)
-    assert len(pairs)>0
-    previous=torch.get_num_threads()
-    with runner._torch_threads(56):
-        assert torch.get_num_threads()==56
-        model,record=train_ranker([('train_A',graph,pairs)],epochs=1,progress=lambda *a:None)
-        assert record['selected_epoch']==1 and torch.isfinite(model(graph)).all()
-        assert all(p.grad is not None and torch.isfinite(p.grad).all() for p in model.parameters())
-    assert torch.get_num_threads()==previous
-
-
-def _br_shared_robot_fixture():
-    import numpy as np
-    from mrta_reference.fixed_taskset import generate_taskset
-    from mrta_reference.model import ParentWeld,ScientificConfig
-    from mrta_search.gnn_vns_br import FixedWorkspace
-    positions=(1.,3.,5.,8.,10.,12.,14.,16.,18.)
-    ts=generate_taskset(tuple(ParentWeld(f'p{i}',(x,6.),(x+.8,6.)) for i,x in enumerate(positions)))
-    w=FixedWorkspace(ts,ScientificConfig())
-    ids=w.numeric.atomic_nodes
-    routes=[ids[:3],ids[3:5],ids[5:7],ids[7:]]
-    return w,w.evaluate(routes,[np.zeros(len(r),np.int64) for r in routes])
-
-
-def test_br_candidates_cover_each_target_robot_and_empty_routes():
-    import random
-    import numpy as np
-    from mrta_search.gnn_vns_br import BRConfig,candidate_actions
-    w,state=_br_shared_robot_fixture();settings=BRConfig()
-    actions=candidate_actions(w,state,settings,random.Random(8))
-    assert {a.move for a in actions}==set(range(1,7))
-    assert len(actions)<=6*settings.candidates
-    heavy=state.bottleneck
-    counts={r:sum(a.move==1 and a.rv==r for a in actions) for r in range(4) if r!=heavy}
-    assert min(counts.values())>0 and max(counts.values())-min(counts.values())<=2
-    for action in actions:w.validate(action.routes,action.bits)
-    routes=[r.copy() for r in state.routes];bits=[d.copy() for d in state.bits]
-    routes[heavy]=np.concatenate((routes[heavy],routes[3]));routes[3]=np.empty(0,np.int64)
-    bits[heavy]=np.concatenate((bits[heavy],bits[3]));bits[3]=np.empty(0,np.int64)
-    empty_state=w.evaluate(routes,bits)
-    actions=candidate_actions(w,empty_state,settings,random.Random(8))
-    assert any(a.move==1 and a.rv==3 and a.v==-1 for a in actions)
-    for action in actions:w.validate(action.routes,action.bits)
-
-
-@pytest.mark.parametrize('initial_value,values,rounds,shakes,expected',[
-    (10.,[9.,8.,7.,6.,5.,4.],1,0,4.),
-    (float('inf'),[9.,8.,7.,6.,5.,4.],1,0,4.),
-    (10.,[11.,12.,13.,14.,15.,16.],2,1,10.),
-])
-def test_br_global_best_improvement_and_shaking_preserve_best(monkeypatch,initial_value,values,rounds,shakes,expected):
-    import numpy as np
-    import torch
-    from types import SimpleNamespace
-    import mrta_search.gnn_vns_br as br
-    def state(value):
-        return br.State([],[],value,np.full(4,value),np.ones(4),np.ones(4),[])
-    class Workspace:
-        def __init__(self,*args,**kwargs):self.evaluations=0;self.visited=[];self.initialization={}
-        def initialize(self,*args):self.evaluations+=1;return state(initial_value)
-        def evaluate(self,route,bits):
-            self.evaluations+=1;self.visited.append(route)
-            return state(values[route-1])
-        def validate(self,*args):return True
-    class Model:
-        def eval(self):return self
-        def __call__(self,graph):return torch.tensor([6.,5.,4.,3.,2.,1.])
-    actions=[SimpleNamespace(move=m,routes=m,bits=[]) for m in range(1,7)]
-    monkeypatch.setattr(br,'FixedWorkspace',Workspace)
-    monkeypatch.setattr(br,'candidate_actions',lambda *args:actions)
-    monkeypatch.setattr(br,'local_graph',lambda *args:None)
-    w,best,record=br.run_gnn_vns_br(None,Model(),seed=4,
-        settings=br.BRConfig(max_rounds=rounds,perturbations=shakes,initial_attempts=1))
-    assert best.value==expected
-    assert w.visited[:6]==list(range(1,7))
-    assert record['native_evaluations']<=1+18*rounds
-    if shakes:assert record['perturbations']==1
-
-
-
-
-def test_br_three_rankers_mask_edges_and_mlp_ignores_the_graph():
-    import random
-    from dataclasses import replace
-    import torch
-    from mrta_search.gnn_vns_br import BRConfig,candidate_actions,local_graph,make_ranker
-    torch.set_num_threads(1);torch.manual_seed(4)
-    w,state=_br_fixed_fixture()
-    actions=candidate_actions(w,state,BRConfig(candidates=4),random.Random(7))
-    graph=local_graph(w,state,actions)
-    changed=replace(graph,edge_attr=torch.randn_like(graph.edge_attr)*10)
-    full,no_edge,mlp=(make_ranker(v) for v in ('full_gnn','no_edge_gnn','action_mlp'))
-    no_edge.load_state_dict(full.state_dict())
-    assert torch.equal(no_edge(graph),no_edge(changed))
-    assert not torch.allclose(full(graph),full(changed))
-    changed=replace(changed,nodes=torch.randn_like(graph.nodes)*10)
-    assert torch.equal(mlp(graph),mlp(changed))
-    assert mlp(graph).shape==(len(actions),)
-    mlp(graph).sum().backward()
-    assert mlp.scorer[0].weight.grad.abs().sum()>0
-
-
-def test_br_three_trainers_share_samples_and_layout_holdout():
-    import random
-    import torch
-    from mrta_search.gnn_vns_br import BRConfig,MODEL_VARIANTS,candidate_actions,local_graph,ranking_pairs,train_ranker
-    torch.set_num_threads(1)
-    w,state=_br_fixed_fixture();rng=random.Random(4)
-    actions=candidate_actions(w,state,BRConfig(candidates=4),rng)
-    graph=local_graph(w,state,actions)
-    pairs=ranking_pairs([w.evaluate(a.routes,a.bits).value for a in actions],rng)
-    assert len(pairs)
-    examples=[(f'train_{i}',graph,pairs) for i in range(5)]
-    saved_nodes,saved_edges,saved_pairs=graph.nodes.clone(),graph.edge_attr.clone(),pairs.clone()
-    records=[]
-    for variant in MODEL_VARIANTS:
-        model,record=train_ranker(examples,seed=20261126,epochs=2,variant=variant,progress=lambda *a:None)
-        assert len(record['history'])==2 and torch.isfinite(model(graph)).all()
-        records.append(record)
-    assert all(r['train_layouts']==records[0]['train_layouts']
-               and r['held_train_layouts']==records[0]['held_train_layouts'] for r in records)
-    assert all(set(r['train_layouts']).isdisjoint(r['held_train_layouts']) for r in records)
-    assert torch.equal(graph.nodes,saved_nodes) and torch.equal(graph.edge_attr,saved_edges)
-    assert torch.equal(pairs,saved_pairs) and len(examples)==5
-
-
-def test_br_scale_training_reuses_existing_primary_keys_without_repeating_layouts(monkeypatch):
-    import importlib
-    from pathlib import Path
-    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1]/'scripts'))
-    runner=importlib.import_module('run_gnn_vns_br')
-    original,new=object(),object()
-    def entries(split,dataset='original'):
-        assert split=='train'
-        return iter([('train_01',original)] if dataset=='original'
-                    else [('train_01',original),('scale_train_0002',new)])
-    monkeypatch.setattr(runner,'iter_tasksets',entries)
-    assert list(runner.training_tasksets('scale1000'))==[('train_01',original),('scale_train_0002',new)]
-
-
-
-
-
-
-def test_br_result_resume_discards_only_the_interrupted_csv_tail(monkeypatch):
-    import importlib,io
-    from contextlib import contextmanager
-    from pathlib import Path
-    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1]/'scripts'))
-    runner=importlib.import_module('run_gnn_vns_br')
-    class MemoryFile:
-        data=b''
-        @property
-        def parent(self):return self
-        def mkdir(self,**kwargs):pass
-        def exists(self):return bool(self.data)
-        def read_bytes(self):return self.data
-        def read_text(self,**kwargs):return self.data.decode('utf-8')
-        @contextmanager
-        def open(self,mode,**kwargs):
-            stream=io.BytesIO(self.data) if mode=='r+b' else io.StringIO(newline='')
-            yield stream
-            self.data=stream.getvalue() if mode=='r+b' else self.data+stream.getvalue().encode('utf-8')
-    path=MemoryFile();monkeypatch.setattr(runner,'SCALE_CSV',path)
-    row={k:'1' for k in runner.SCALE_FIELDS};row['layout_id']='validation_01'
-    runner.append_result(row,'scale1000')
-    path.data+=b'original,validation,unfinished'
-    assert len(runner.read_results('scale1000'))==1
-    second=dict(row,layout_id='validation_02')
-    runner.append_result(second,'scale1000')
-    assert [r['layout_id'] for r in runner.read_results('scale1000')]==['validation_01','validation_02']
-
-
-def _depth_runner(monkeypatch, *, historical=False):
-    import importlib
-    from pathlib import Path
-    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1]/'scripts'))
-    runner=importlib.import_module('run_gnn_vns_br')
-    if historical:
-        from mrta_reference.model import ScientificConfig
-        from mrta_reference.scope import FORMAL_SCOPE_V2
-        monkeypatch.setenv('MRTA_SCIENCE_VERSION','native_priority')
-        monkeypatch.setattr(runner,'SCIENCE_VERSION','native_priority')
-        monkeypatch.setattr(runner,'CONFIG',ScientificConfig())
-        monkeypatch.setattr(runner,'EXPERIMENT_SCOPE',FORMAL_SCOPE_V2)
-    return runner
-
-
-
-
-@pytest.mark.parametrize('depth,parameters',[(1,23661),(3,32325),(4,36657)])
-def test_br_depth_forward_backward_checkpoint_roundtrip(monkeypatch,tmp_path,depth,parameters):
-    import random
-    import torch
-    from mrta_search.gnn_vns_br import BRConfig,candidate_actions,local_graph,ranking_pairs,train_ranker
-    runner=_depth_runner(monkeypatch);torch.set_num_threads(1)
-    w,state=_br_fixed_fixture();rng=random.Random(4)
-    actions=candidate_actions(w,state,BRConfig(candidates=3),rng)
-    graph=local_graph(w,state,actions)
-    pairs=ranking_pairs([w.evaluate(a.routes,a.bits) for a in actions],rng)
-    model,learning=train_ranker([('train_A',graph,pairs)],epochs=1,gat_layers=depth,progress=lambda *a:None)
-    assert sum(p.numel() for p in model.parameters())==parameters
-    assert all(p.grad is not None and torch.isfinite(p.grad).all() for p in model.parameters())
-    checkpoint=dict(gat_layers=depth,training=dict(epochs=1),settings=runner.asdict(BRConfig()),
-        normalization=runner.asdict(w.normalization),node_features=runner.NODE_FEATURES,
-        robot_features=runner.ROBOT_FEATURES,edge_relations=runner.EDGE_RELATIONS,
-        edge_features=runner.EDGE_FEATURES,action_features=runner.ACTION_FEATURES,
-        models={'full_gnn':model.state_dict()},learning={'full_gnn':learning})
-    monkeypatch.setattr(runner,'ROOT',tmp_path)
-    path=tmp_path/f'gat{depth}.pt'
-    runner._save_training_checkpoint(path,checkpoint,model.state_dict(),('train_A',graph,pairs),gat_layers=depth)
-    saved=path.read_bytes()
-    restored,_=runner.load_model('scale1000','full_gnn',path=path,gat_layers=depth)
-    assert torch.equal(restored(graph),model(graph))
-    with pytest.raises(FileExistsError):
-        runner._save_training_checkpoint(path,checkpoint,model.state_dict(),('train_A',graph,pairs),gat_layers=depth)
-    assert path.read_bytes()==saved
-    with pytest.raises(ValueError,match='differs from requested'):
-        runner.load_model('scale1000','full_gnn',path=path,gat_layers=2)
 
 
 
@@ -1448,19 +949,37 @@ def test_br_depth_forward_backward_checkpoint_roundtrip(monkeypatch,tmp_path,dep
 
 
 
-def test_br_depth_rejects_other_depths_and_non_full_rankers():
-    from mrta_search.gnn_vns_br import BottleneckGAT,make_ranker
-    for depth in (0,5,6,True):
-        with pytest.raises(ValueError):BottleneckGAT(gat_layers=depth)
-    for variant in ('no_edge_gnn','action_mlp'):
-        with pytest.raises(ValueError,match='only support full_gnn'):make_ranker(variant,gat_layers=1)
 
 
-def test_deadlock_diagnostic_cached_trace_and_run_one_do_not_reschedule(monkeypatch):
-    import json
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+def test_deadlock_diagnostic_cached_trace_does_not_reschedule(monkeypatch):
     from mrta_search import gnn_vns_br as br
-    runner=_depth_runner(monkeypatch)
-    old,state=_br_fixed_fixture()
+    old,state=_assignment_fixed_fixture()
     w=br.FixedWorkspace(old.taskset,diagnose=True)
     calls=[];kernel=br._priority_arrays
     def observed(*a,**kw):
@@ -1470,31 +989,8 @@ def test_deadlock_diagnostic_cached_trace_and_run_one_do_not_reschedule(monkeypa
     monkeypatch.setattr(br,'_priority_arrays',observed)
     traced=w.evaluate(state.routes,state.bits)
     assert w.evaluate(state.routes,state.bits) is traced and calls==[1]
-    def forbidden(*a,**kw):raise AssertionError('diagnosis scheduled an already evaluated final state')
-    monkeypatch.setattr(br,'_priority_arrays',forbidden)
+    monkeypatch.setattr(br,'_priority_arrays',lambda *a,**kw: (_ for _ in ()).throw(
+        AssertionError('diagnosis scheduled an already evaluated final state')))
     detail=w.diagnostic_record(traced)
     assert detail['available'] and detail['evaluation_status']==traced.status.value
-    _,checkpoint=runner.load_model('scale1000','full_gnn')
-    def run(*a,**kw):
-        assert kw['diagnose'] is True
-        return w,traced,dict(rounds=0,termination_reason='SMOKE')
-    monkeypatch.setattr(runner,'run_gnn_vns_br',run)
-    row=runner.run_one('validation','toy',w.taskset,20261110,model=object(),checkpoint=checkpoint,
-                       dataset='scale1000',source='scale1000',diagnose=True)
-    saved=json.loads(row['diagnostic'])
-    assert saved['native_failure']==detail and saved['final_scheduler_extra_calls']==0
     assert w.evaluations==1 and calls==[1]
-
-
-
-
-
-
-
-
-
-
-
-
-
-

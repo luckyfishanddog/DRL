@@ -182,7 +182,7 @@ def write_history(checkpoint, *, directory=None):
 def fit_model(data, settings, totals, path, checkpoint):
     import torch
     from mrta_search.gnn_vns_br import AssignmentGAT, FeatureConfig
-    from run_gnn_vns_br import _torch_threads
+    from mrta_search.traditional_vns import _torch_threads
 
     training, held, timing = data
     seed = settings["seed"]
@@ -223,7 +223,7 @@ def fit_model(data, settings, totals, path, checkpoint):
 
 
 def train_model(workers, train_threads):
-    from run_gnn_vns_br import fit_training_normalization
+    from mrta_search.traditional_vns import fit_training_normalization
 
     started = time.perf_counter()
     training, held, labels, ranks, totals = training_inputs()

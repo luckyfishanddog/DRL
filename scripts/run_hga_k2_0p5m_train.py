@@ -7,7 +7,6 @@ from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, ThreadPoolE
 import csv
 from dataclasses import asdict
 import io
-from itertools import combinations
 import json
 import math
 import os
@@ -38,13 +37,6 @@ TRAINING_SEED=20261126
 TRAIN=ROOT/"data/weld_layout/scale1000_0p5m/train.jsonl"
 ASSIGNMENT_VALIDATION=ROOT/"experiments/gnn_init_vns"
 TEST_BASELINES=ROOT/"experiments/test_baselines"
-HYBRID_RESULTS="hybrid_vns_4"
-HYBRID_FIELDS=(
-    "layout_id", "atomic_task_count", "seed", "initial_status", "initial_cmax_s", "final_status", "final_cmax_s",
-    "iterations", "restoration_evaluations", "vns_evaluations", "restoration_s", "vns_s", "runtime_s",
-    "cmax_200_s", "cmax_500_s", "cmax_1000_s", "operator_stats", "solution",
-)
-ASSIGNMENT_METHODS=("B", "C")
 VALIDATION=TRAIN.with_name("validation.jsonl")
 TEST=TRAIN.with_name("test.jsonl")
 LIMIT=100000000
@@ -269,7 +261,7 @@ def _fit_assignment_model(data, settings, *, depth, path=None, checkpoint=None):
     import copy
     import torch
     from mrta_search.gnn_vns_br import AssignmentGAT, FeatureConfig
-    from run_gnn_vns_br import _torch_threads
+    from mrta_search.traditional_vns import _torch_threads
 
     training, held, timing = data
     seed = settings['seed']
@@ -443,197 +435,12 @@ def _matches_assignment_vns6_result(row, item, depth, split):
             and bool(row['solution']) and _complete_assignment_vns6(row))
 
 
-def _hybrid_sources(items):
-    saved = {}
-    for row in experiment.read_rows('gnn_vns', directory=ASSIGNMENT_VALIDATION):
-        history = {key: json.loads(row[key]) for key in ASSIGNMENT_METHODS}
-        saved[row['layout_id']] = dict(
-            initial=json.loads(row['solutions'])['gnn'], seed=int(row['seed']), history=history,
-        )
-    if saved.keys() != {item['name'] for item in items}:
-        raise ValueError('Hybrid validation requires the saved GNN start for every VALIDATION layout')
-    return saved
 
 
-def _hybrid_validation_job(item):
-    from mrta_search.gnn_vns_br import FixedWorkspace
-    from mrta_search.hybrid_vns import CONVERGENCE_ROUNDS, VNS_ROUNDS, run_hybrid_vns
-
-    tick = time.perf_counter()
-    workspace = FixedWorkspace(item['taskset'], CONFIG)
-    initial = workspace.restore(item['initial'])
-    restoration_s = time.perf_counter() - tick
-    previous = item['history']['B']
-    if initial.status.value != previous['initial_status'] or (
-        initial.feasible and not math.isclose(initial.value, previous['initial_cmax_s'], rel_tol=1.e-10)
-    ):
-        raise ValueError(f"{item['name']}: restored start differs from the recorded S3a result")
-    result = run_hybrid_vns(workspace, initial, item['seed'])
-    final = result.state
-    schedule = workspace.schedule_result(final)
-    solution = experiment.solution_record(workspace.solution(final), final.bits, CONFIG)
-    solution['timeline'] = [
-        [op.robot_id, op.kind.value, op.start_time, op.end_time, op.start, op.end, op.block_id]
-        for op in schedule.operations
-    ]
-    return dict(
-        layout_id=item['name'], atomic_task_count=item['atoms'], seed=item['seed'], iterations=VNS_ROUNDS,
-        initial_status=initial.status.value, initial_cmax_s=initial.value if initial.feasible else '',
-        final_status=final.status.value, final_cmax_s=final.value if final.feasible else '',
-        restoration_evaluations=workspace.evaluations, vns_evaluations=result.evaluations,
-        restoration_s=restoration_s, vns_s=result.seconds, runtime_s=restoration_s + result.seconds,
-        **{f'cmax_{n}_s': value if value is not None else '' for n, value in zip(CONVERGENCE_ROUNDS, result.convergence)},
-        operator_stats=experiment.json_text(result.operator_stats), solution=experiment.json_text(solution),
-    )
 
 
-def _hybrid_validation_summary(complete, sources):
-    from mrta_search.hybrid_vns import CONVERGENCE_ROUNDS, OPERATOR_NAMES, PHASE_NAMES
-
-    if not complete:
-        return
-    names = sorted(complete)
-    methods = ('GNN+VNS-4', 'GNN+VNS-6', 'Hybrid-VNS-4')
-    records = {method: {} for method in methods}
-
-    def blank_number(value):
-        return float(value) if value not in ('', None) else None
-
-    def display_mean(values):
-        finite = [value for value in values if value is not None]
-        return f'{mean(finite):.2f}' if finite else '—'
-
-    for name in names:
-        history, hybrid = sources[name]['history'], complete[name]
-        for method, key in zip(methods[:2], ASSIGNMENT_METHODS):
-            records[method][name] = history[key]
-        records['Hybrid-VNS-4'][name] = dict(
-            final_cmax_s=blank_number(hybrid['final_cmax_s']),
-            vns_s=float(hybrid['vns_s']), total_s=float(hybrid['runtime_s']),
-            **{f'cmax_{n}_s': blank_number(hybrid[f'cmax_{n}_s']) for n in CONVERGENCE_ROUNDS},
-        )
-    deadlocked = {name for name in names if complete[name]['initial_status'] == 'DEADLOCK'}
-    cmax = {method: {name: row['final_cmax_s'] for name, row in rows.items()}
-            for method, rows in records.items()}
-    tolerance = 1.e-8
-    wins, shared = Counter(), Counter()
-    for name in names:
-        best = min((cmax[method][name] for method in methods if cmax[method][name] is not None), default=math.inf)
-        first = [method for method in methods if cmax[method][name] is not None
-                 and abs(cmax[method][name] - best) <= tolerance]
-        (wins if len(first) == 1 else shared).update(first)
-
-    lines = [
-        '# Hybrid-VNS-4 配对验证',
-        '',
-        f'已完成 {len(names)}/500 组。{len(methods)} 种方法的统计使用这批相同的排样。',
-        'Hybrid 每例复用已保存的 GNN 路线和方向，恢复一次 S3a 初始状态，再运行 1,000 轮。'
-        '每轮至多 24 次完整 TCP 评价。',
-        '可行方案优于失败方案。双方可行时，比较 Cmax，差值不超过 1e-8 秒计为并列。',
-        '',
-        '| 方法 | 最终可行 | 最终平均 Cmax（秒） | 独占最优 | 并列最优 | 平均搜索（秒） | 平均总计（秒） |',
-        '|---|---:|---:|---:|---:|---:|---:|',
-    ]
-    for method in methods:
-        count = sum(value is not None for value in cmax[method].values())
-        rows = records[method].values()
-        lines.append(f'| {method} | {count}/{len(names)} | {display_mean(cmax[method].values())} | '
-                     f'{wins[method]} | {shared[method]} | {display_mean(r["vns_s"] for r in rows)} | '
-                     f'{display_mean(r["total_s"] for r in rows)} |')
-    lines.extend([
-        '',
-        '历史方法使用原实验保存的运行时间。Hybrid 总计包含工作区构建、初始状态恢复和搜索，'
-        '计入首次编译等待。先行样本与续跑样本的耗时按各自运行环境记录并汇总。',
-        '',
-        '| 方法 1 | 方法 2 | 方法 1 胜 | 方法 2 胜 | 并列可行 | 均失败 | 共同可行 | Cmax 平均差（1 − 2，秒） |',
-        '|---|---|---:|---:|---:|---:|---:|---:|',
-    ])
-    for left, right in combinations(methods, 2):
-        left_wins = right_wins = ties = both_failed = 0
-        differences = []
-        for name in names:
-            a, b = cmax[left][name], cmax[right][name]
-            if a is None and b is None:
-                both_failed += 1
-            elif a is None:
-                right_wins += 1
-            elif b is None:
-                left_wins += 1
-            else:
-                differences.append(a - b)
-                if abs(a - b) <= tolerance:
-                    ties += 1
-                elif a < b:
-                    left_wins += 1
-                else:
-                    right_wins += 1
-        lines.append(f'| {left} | {right} | {left_wins} | {right_wins} | {ties} | {both_failed} | '
-                     f'{len(differences)} | {display_mean(differences)} |')
-    lines.extend([
-        '',
-        f'各单元格依次为平均 Cmax（秒）、可行数、恢复的初始死锁数。初始死锁共 {len(deadlocked)} 组。',
-        '',
-        f"| 轮次 | {' | '.join(methods)} |",
-        '|---|---:|---:|---:|',
-    ])
-    for n in CONVERGENCE_ROUNDS:
-        columns = []
-        for method in methods:
-            field = f'cmax_{n}_s'
-            rows = records[method]
-            viable = {name for name, row in rows.items() if row[field] is not None}
-            columns.append(f'{display_mean(rows[name][field] for name in names)} / '
-                           f'{len(viable)} / {len(viable & deadlocked)}')
-        lines.append(f"| {n} | {' | '.join(columns)} |")
-
-    stats = [json.loads(complete[name]['operator_stats']) for name in names]
-    lines.extend([
-        '',
-        '扰动改善按扰动前后的直接得分比较。局部下降按实际接受的单步计数。Cmax 改善量只累加可行阶段的'
-        '可行到可行单步，包括最终未被全局接受的下降链。首次恢复归给直接产生第一个可行候选的算子。',
-        '',
-        '| 阶段 | 算子 | TCP 评价 | 改善接受 | 累计局部 Cmax 改善（秒） | 首次死锁恢复 |',
-        '|---|---|---:|---:|---:|---:|',
-    ])
-    for phase, label in zip(PHASE_NAMES, ('扰动', '局部下降')):
-        for operator in OPERATOR_NAMES:
-            rows = [row[phase][operator] for row in stats]
-            evaluations = sum(r['tcp_evaluations'] for r in rows)
-            accepts = sum(r['accepted_improvements'] for r in rows)
-            gain = sum(r['cmax_gain_s'] for r in rows)
-            recoveries = sum(r['first_deadlock_recoveries'] for r in rows)
-            lines.append(f'| {label} | {operator} | {evaluations} | {accepts} | {gain:.2f} | {recoveries} |')
-    experiment.write_text(ASSIGNMENT_VALIDATION / f'{HYBRID_RESULTS}_summary.md', '\n'.join(lines) + '\n')
 
 
-def hybrid_validation_stage(cases, workers):
-    started = time.perf_counter()
-    items = _assignment_validation_order(validation_inputs())
-    sources = _hybrid_sources(items)
-    # Select the smallest layout in each initial status for the functional runs.
-    by_size = sorted(items, key=lambda item: (item['atoms'], item['name']))
-    smoke = [next(i for i in by_size if sources[i['name']]['history']['B']['initial_status'] == status)
-             for status in ('FEASIBLE', 'DEADLOCK')]
-    pilot = {item['name'] for item in smoke}
-    ordered = smoke + [item for item in items if item['name'] not in pilot]
-    complete = {
-        row['layout_id']: {key: value for key, value in row.items() if key != 'solution'}
-        for row in experiment.read_rows(HYBRID_RESULTS, directory=ASSIGNMENT_VALIDATION)
-    }
-    pending = [item | sources[item['name']] for item in ordered[:cases] if item['name'] not in complete]
-
-    def save(row):
-        experiment.append_row(HYBRID_RESULTS, row, directory=ASSIGNMENT_VALIDATION,
-                              fieldnames=HYBRID_FIELDS, allow_shards=True)
-        complete[row['layout_id']] = {key: value for key, value in row.items() if key != 'solution'}
-        print('HYBRID_SAVED', len(complete), row['layout_id'], row['initial_status'], row['final_status'],
-              row['final_cmax_s'], row['vns_evaluations'], round(row['vns_s'], 2), flush=True)
-
-    try:
-        _run_assignment_jobs(pending, pilot, workers, None, _hybrid_validation_job, save, threaded=True)
-    finally:
-        _hybrid_validation_summary(complete, sources)
-    print('HYBRID_COMPLETE', len(complete), 'wall_s', round(time.perf_counter() - started, 2), flush=True)
 
 
 
@@ -851,7 +658,7 @@ def _k5_teachers_stage(items, workers):
 
 
 def _k5_training_stage(items, workers, train_threads):
-    from run_gnn_vns_br import fit_training_normalization
+    from mrta_search.traditional_vns import fit_training_normalization
 
     started = time.perf_counter()
     complete, errors = _k5_teacher_records(items)
@@ -1017,19 +824,13 @@ def _k5_stage(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--stage", required=True, choices=(
-        "k5-teachers", "k5-train", "k5-validate", "k5-all", "k5-summary", "hybrid-validate",
+        "k5-teachers", "k5-train", "k5-validate", "k5-all", "k5-summary",
     ))
     parser.add_argument("--workers", type=int, default=24)
     parser.add_argument("--train-threads", type=int, default=4)
-    parser.add_argument("--hybrid-cases", type=int, default=500)
     args = parser.parse_args()
     base.cpu_limit(args.workers)
     base.cpu_limit(args.train_threads)
-    if args.stage == "hybrid-validate":
-        if not 1 <= args.hybrid_cases <= 500:
-            parser.error("Hybrid validation cases must be in 1..500")
-        hybrid_validation_stage(args.hybrid_cases, args.workers)
-        return 0
     return _k5_stage(args)
 
 

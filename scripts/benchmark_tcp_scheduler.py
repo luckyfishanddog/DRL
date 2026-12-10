@@ -6,7 +6,6 @@ REPORT_JSON line so the caller can save only the approved report artifact.
 from __future__ import annotations
 
 import argparse
-from dataclasses import replace
 import json
 import math
 import os
@@ -173,80 +172,15 @@ def benchmark(count):
                 science_A=ScientificConfig().scientific_mapping(),science_B_C=CONFIG.scientific_mapping())
 
 
-def experiments(budget, model_path):
-    import torch
-    from mrta_search.gnn_vns_br import BRConfig,run_gnn_vns_br
-    from mrta_baselines.wag_vns import AdaptedWAGConfig,run_adapted_wag_vns,priority_schedule
-    from mrta_baselines.hga import AdaptedHGAConfig,run_adapted_hga
-    from run_gnn_vns_br import load_model
-    from mrta_reference.scheduler import native_schedule
-    from mrta_reference.certifier import certify_schedule
-    torch.set_num_threads(1)
-    dataset=sorted(layouts(),key=lambda row:(len(row[1]),row[0]))
-    # Small/median TRAIN layouts; no new test selection, fitting or checkpoint.
-    selected=[dataset[0],dataset[len(dataset)//2]]
-    model,checkpoint=load_model('scale1000',path=model_path)
-    warm_parents=tuple(ParentWeld(f'w{r}',p,(p[0]+1.,p[1])) for r,p in
-                       enumerate(((1.,10.),(12.,10.),(1.,1.),(12.,1.))))
-    warm_taskset=generate_taskset(warm_parents,CONFIG)
-    warm_started=time.perf_counter()
-    run_gnn_vns_br(warm_taskset,model,seed=0,settings=replace(BRConfig(),time_limit=3600.,max_rounds=1),config=CONFIG)
-    for runner,settings in ((run_adapted_wag_vns,replace(AdaptedWAGConfig(),imax=1)),
-                           (run_adapted_hga,replace(AdaptedHGAConfig(),max_iterations=1,mu=2,lambda_size=1,vnd_objective='ROUTE_CYCLE'))):
-        runner(warm_parents,CONFIG,settings,seed=0,time_limit=math.inf,scope=TCP_SCOPE_V1,
-               checkpoints=(),certify=False,candidate_evaluator=priority_schedule,fixed_taskset=warm_taskset)
-    warm_s=time.perf_counter()-warm_started
-    print('ALGORITHM_WARMUP',warm_s,flush=True)
-    results=[]
-    for name,parents in selected:
-        taskset=generate_taskset(parents,CONFIG)
-        for method in ('GNN','WAG+VNS','HGA'):
-            started=time.perf_counter()
-            if method=='GNN':
-                workspace,state,detail=run_gnn_vns_br(taskset,model,seed=20261129,
-                    settings=replace(BRConfig(),time_limit=budget,max_rounds=1_000_000),config=CONFIG)
-                schedule=workspace.schedule_result(state);solution=workspace.solution(state)
-                calls=workspace.evaluations;termination=detail['termination_reason']
-                directions=dict(enumerate(tuple(tuple(map(int,d)) for d in state.bits)))
-            else:
-                settings=(replace(AdaptedWAGConfig(),imax=1_000_000) if method=='WAG+VNS' else
-                          replace(AdaptedHGAConfig(),max_iterations=1_000_000,vnd_objective='ROUTE_CYCLE'))
-                runner=run_adapted_wag_vns if method=='WAG+VNS' else run_adapted_hga
-                result=runner(parents,CONFIG,settings,seed=20261129,time_limit=budget,scope=TCP_SCOPE_V1,
-                    checkpoints=(budget,),certify=False,candidate_evaluator=priority_schedule,fixed_taskset=taskset)
-                best=result.timely_best
-                if best is None:
-                    results.append(dict(layout_id=name,method=method,budget_s=budget,
-                        elapsed_s=time.perf_counter()-started,status='NO_TIMELY_FEASIBLE_SOLUTION',
-                        calls=result.reference_calls,termination=result.termination_reason));continue
-                solution,schedule=best.solution,best.schedule
-                calls=result.reference_calls;termination=result.termination_reason
-                directions=dict(enumerate(best.directions))
-            elapsed=time.perf_counter()-started
-            verified=native_schedule(solution,CONFIG,scope=TCP_SCOPE_V1,orientations=directions)
-            certificate=certify_schedule(solution,schedule,CONFIG,scope=TCP_SCOPE_V1)
-            row=dict(layout_id=name,weld_count=len(parents),method=method,budget_s=budget,elapsed_s=elapsed,
-                     status=schedule.status.value,cmax_s=schedule.cmax,coordination_calls=calls,
-                     termination=termination,policy=schedule.reference_policy_id,
-                     common_evaluator_equal=verified.status is schedule.status and verified.cmax==schedule.cmax
-                         and verified.robot_completion==schedule.robot_completion,
-                     independently_certified=certificate.certified,certificate_errors=list(certificate.errors))
-            results.append(row);print('EXPERIMENT',json.dumps(row),flush=True)
-    return dict(budget_s=budget,scope_id=TCP_SCOPE_V1.scope_id,configuration_id=CONFIG.configuration_id,
-                warmup_excluded_s=warm_s,checkpoint='models/gnn_vns_br_atomic_16d_scale3000.pt (read only; no retraining)',results=results)
 
 
 def main():
     parser=argparse.ArgumentParser()
-    parser.add_argument('--phase',choices=('benchmark','experiments'),required=True)
+    parser.add_argument('--phase',choices=('benchmark',),required=True)
     parser.add_argument('--count',type=int,default=3000)
-    parser.add_argument('--budget',type=float,default=60.)
-    parser.add_argument('--model',type=Path,help='GNN-VNS-BR checkpoint for the experiments phase')
     args=parser.parse_args();set_num_threads(1)
-    if args.phase=='experiments' and args.model is None:
-        parser.error('--phase experiments requires --model')
     started=time.perf_counter()
-    result=benchmark(args.count) if args.phase=='benchmark' else experiments(args.budget,args.model)
+    result=benchmark(args.count)
     print('REPORT_JSON '+json.dumps(dict(phase=args.phase,elapsed_s=time.perf_counter()-started,
           interpreter=sys.executable,configuration_id=CONFIG.configuration_id,scope_id=TCP_SCOPE_V1.scope_id,
           scheduler_policy=TCP_EVENT_POLICY_ID,result=result),allow_nan=False),flush=True)

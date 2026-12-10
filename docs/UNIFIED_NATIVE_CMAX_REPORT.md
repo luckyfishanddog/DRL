@@ -2,7 +2,7 @@
 
 ## 2026-11-29：TCP 理论约束与操作级事件调度升级
 
-当前正式入口 `scripts/run_fixed_taskset_experiment.py`（WAG/HGA）和 `scripts/run_gnn_vns_br.py`（GNN）在本次正确性、oracle 和性能验收通过后，默认选择 `tcp_event_v1`。公共入口与各算法数组快速路径使用同一 Numba 内核；Python reference 仅作为 oracle。完整原始测量、逐例阻塞和文件清单见 [upgrade_report.json](../results/tcp_event_v1/upgrade_report.json)。
+当前 WAG/HGA 正式入口 `scripts/run_fixed_taskset_experiment.py` 与现役 GNN 初始化、传统 VNS 的数组评价路径均默认选择 `tcp_event_v1`。公共入口与各算法数组快速路径使用同一 Numba 内核；Python reference 仅作为 oracle。完整原始测量与文件清单见 [upgrade_report.json](../results/tcp_event_v1/upgrade_report.json)；早期逐例阻塞记录随退役路线移除。
 
 ### 审查结论与版本
 
@@ -39,35 +39,15 @@ Y 切点先把共享带投影为父焊缝参数区间，再取 `t*=clamp(0.5,lo,
 
 Numba 循环使用九列数值操作数组与时间状态。连续干涉由局部操作时间矩形的半平面裁剪及起始时刻投影解析求解；逐机时间数组通过完工时间二分索引定位有关操作。候选缓存只有在新提交操作与候选及其 WAIT 都不冲突时复用；持续缓存包含完整科学配置、scope、几何、路线和方向。显式方向原样保留；没有显式方向时，共用最小空走 DP、全四机初始合法性和字典序规则。
 
-WAG 的路线组合快速评分、HGA 的整条个体评分/协调 VND、GNN 的 FixedWorkspace 和其他公共正式评价路径均已接通。HGA 的旧同轨 pair/prefix 剪枝只在旧 policy 生效：对轨会互相改变 WAIT 后，该独立性假设不再成立。GNN 网络结构、M1–M6、原搜索算子与权重未改。
+WAG 的路线组合快速评分、HGA 的整条个体评分/协调 VND、共享 GNN FixedWorkspace 和其他公共正式评价路径均已接通。HGA 的旧同轨 pair/prefix 剪枝只在旧 policy 生效：对轨会互相改变 WAIT 后，该独立性假设不再成立。现役 AssignmentGAT、传统 VNS 邻域与检查点兼容性不因本次清理改变。
 
 ### 正确性结果
 
 共 **79 项不同的针对性测试通过**：默认切换后整个 `tests/test_scheduler_equivalence.py` **71 passed，50.19秒**，另有 8 项旧 WAG/HGA 数值快速路径回归。覆盖要求中的同轨顺序/越位、对轨闭 X/开 Y 边界、epsilon、擦边、原地 WAIT、MOVE/WELD 连续交叉、同时操作、零时长、初始冲突、240 组四机随机轨迹，以及三算法数值入口与公共入口一致、固定任务独立认证、新 Y 规则和版本化加载。
 
-3000 个候选逐一比较了 Python/Numba 的状态、操作种类、完整 TCP 时间线与四机完工时间，**0 项不一致**。正常搜索没有调用 Python oracle。新旧正式 profile、结果/模型路径及新任务加载也完成了实际只读 smoke；读取旧 checkpoint 前后的大小与修改时间不变。
+3000 个候选逐一比较了 Python/Numba 的状态、操作种类、完整 TCP 时间线与四机完工时间，**0 项不一致**。正常搜索没有调用 Python oracle。新旧正式 profile、结果路径及新任务加载也完成了实际只读 smoke。
 
 未声称全仓历史测试全绿。早期扩展回归在旧 `test_interference_scheduler.py::test_formal_task_horizon_empty_initial_post_and_same_rail_release` 的“旧固定优先级 canonical JSON 等于 Python 操作级 ID”断言处失败；该历史断言仍保留。这里报告的是上述明确范围的通过结果。
-
-### 十一个历史 DEADLOCK 重建复放
-
-来源是 `results/gnn_weld_layout_comparison.csv` 中全部 11 条失败。按原模型/规则重建后，**11/11 的逐机加工量和 MOVE 总量吻合**；没有用这些案例调整正式测试集。旧 CSV 未保存路线与方向，且原 B32 在升级前已被删除，因此不能证明逐条原始路线身份。以下是保留历史任务分段、只替换调度物理约束的重建结果；新 Y 任务域兼容性在 JSON 另列。
-
-| 排样 | 原方法 | 新调度结果 | 剩余原因 |
-|---|---|---|---|
-| test_05 | RULE/BEAM | INFEASIBLE | initial TCP constraints R0/R1 |
-| test_06 | GNN_VNEXT_WORKLOAD | DEADLOCK | 已提交轨迹阻塞下一操作或其原地 WAIT；逐机操作 ID 见 JSON |
-| test_11 | GNN_VNEXT_WORKLOAD | INFEASIBLE | initial TCP constraints R1/R3 |
-| test_13 | GNN_VNEXT | DEADLOCK | 已提交轨迹阻塞下一操作或其原地 WAIT；逐机操作 ID 见 JSON |
-| test_16 | RULE/BEAM | INFEASIBLE | initial TCP constraints R2/R3 |
-| test_17 | GNN_VNEXT | DEADLOCK | 已提交轨迹阻塞下一操作或其原地 WAIT；逐机操作 ID 见 JSON |
-| test_17 | GNN_VNEXT_WORKLOAD | INFEASIBLE | initial TCP constraints R1/R3 |
-| test_19 | RULE/BEAM | DEADLOCK | 已提交轨迹阻塞下一操作或其原地 WAIT；逐机操作 ID 见 JSON |
-| test_19 | GNN_VNEXT | DEADLOCK | 已提交轨迹阻塞下一操作或其原地 WAIT；逐机操作 ID 见 JSON |
-| test_19 | GNN_VNEXT_WORKLOAD | DEADLOCK | 已提交轨迹阻塞下一操作或其原地 WAIT；逐机操作 ID 见 JSON |
-| test_20 | RULE/BEAM | DEADLOCK | 已提交轨迹阻塞下一操作或其原地 WAIT；逐机操作 ID 见 JSON |
-
-重建恢复 **0/11**：4 条初始位置违反 SD/DD，7 条在该确定性派工下无法继续。DEADLOCK 不证明物理上不存在其他顺序的解。本次没有引入回溯或等待姿态搜索来改写这一结果。
 
 ### 三内核实际测速
 
@@ -94,18 +74,16 @@ B/C 均为 1440 FEASIBLE、1185 DEADLOCK、375 初始 INFEASIBLE。此批 1500 �
 
 ### 同60秒上限的算法对照
 
-独立选择原 TRAIN 中最小/中位父焊缝数的 train_15（56）/train_34（90），seed=20261129；三算法传入同一个 TCP 配置和 scope。额外预热 40.826s 不计入在线上限。GNN 只读旧 `gnn_vns_br_atomic_16d_scale3000.pt`，没有重训，也没有把旧训练标签混为新配置标签。
+独立选择原 TRAIN 中最小/中位父焊缝数的 train_15（56）/train_34（90），seed=20261129；WAG/HGA 传入同一个 TCP 配置和 scope。额外预热 40.826s 不计入在线上限。
 
 | 排样 | 算法 | 状态 | Cmax s | 实际在线 s | 协调调用 |
 |---|---|---|---:|---:|---:|
-| train_15 | GNN | DEADLOCK | — | 1.478 | 61 |
 | train_15 | WAG+VNS | FEASIBLE | 4549.923 | 60.016 | 2174 |
 | train_15 | HGA | NO_TIMELY_FEASIBLE_SOLUTION | — | 60.019 | 16984 |
-| train_34 | GNN | DEADLOCK | — | 1.863 | 92 |
 | train_34 | WAG+VNS | NO_TIMELY_FEASIBLE_SOLUTION | — | 0.448 | 399 |
 | train_34 | HGA | NO_TIMELY_FEASIBLE_SOLUTION | — | 60.022 | 11020 |
 
-60秒是上限：GNN 按原逻辑在局部最优提前结束，train_34 的 WAG 初始化失败后结束；没有补时或隐瞒早停。最长不可抢占工作超限约 0.022s。三个返回候选（两个 GNN DEADLOCK 与一个 WAG FEASIBLE）均与公共评价器复算一致；WAG 可行解另通过独立连续认证。HGA 无及时可行解，其固定/方向优化数值分支的公共内核等价性由单测验证。没有把无解填为有限 Cmax，也不声称算法质量通过。
+60秒是上限：train_34 的 WAG 初始化失败后结束；没有补时或隐瞒早停。最长不可抢占工作超限约 0.022s。WAG FEASIBLE 候选与公共评价器复算一致，并另通过独立连续认证。HGA 无及时可行解，其固定/方向优化数值分支的公共内核等价性由单测验证。没有把无解填为有限 Cmax，也不声称算法质量通过。
 
 ### 复现与历史保护
 
@@ -113,8 +91,6 @@ B/C 均为 1440 FEASIBLE、1185 DEADLOCK、375 初始 INFEASIBLE。此批 1500 �
 
 ```powershell
 & 'D:\pybullet_test\.venv\Scripts\python.exe' -B -u -X utf8 scripts/benchmark_tcp_scheduler.py --phase benchmark --count 3000
-& 'D:\pybullet_test\.venv\Scripts\python.exe' -B -u -X utf8 scripts/benchmark_tcp_scheduler.py --phase history
-& 'D:\pybullet_test\.venv\Scripts\python.exe' -B -u -X utf8 scripts/benchmark_tcp_scheduler.py --phase experiments --budget 60
 ```
 
 上述验证脚本只向 stdout 输出，当前结果由已批准的单个 JSON 报告集中保存。没有训练、3000排样教师生成、完整 SCI、参数大优化、Git 提交/推送，或新增 hash/manifest/冻结 contract/gate。
@@ -132,12 +108,11 @@ B/C 均为 1440 FEASIBLE、1185 DEADLOCK、375 初始 INFEASIBLE。此批 1500 �
 - `src/mrta_baselines/common.py`
 - `src/mrta_baselines/wag_vns.py`
 - `src/mrta_baselines/hga.py`
-- `src/mrta_search/gnn_vns_br.py`
+- `src/mrta_search/gnn_vns_br.py`（现役共享图、AssignmentGAT 与工作区）
 - `src/mrta_search/direction.py`
 - `src/mrta_search/pipeline.py`
 - `src/mrta_search/initialization.py`
 - `scripts/run_fixed_taskset_experiment.py`
-- `scripts/run_gnn_vns_br.py`
 - `scripts/benchmark_tcp_scheduler.py`（已确认必要后新增）
 - `tests/test_scheduler_equivalence.py`
 - `README.md`
@@ -157,7 +132,7 @@ B/C 均为 1440 FEASIBLE、1185 DEADLOCK、375 初始 INFEASIBLE。此批 1500 �
 - `scheduler.py`：删除 `FormalReferenceEvaluator`、`reference_schedule_formal()`、`reference_schedule_from_templates_formal()`、`_bounded_dispatch_recovery()`、slow/optimized limited-discrepancy 恢复及其别名。
 - `dispatch_recovery.py`：删除 `_FrontierItem`、`RecoverySummary`、`limited_discrepancy_recovery()` 和恢复前沿/去重搜索；保留通用 Python 参考工具仍依赖的派工状态、单次追踪及 `run_dispatch_rollout()`。文件名保留，不再包含 bounded 或 limited-discrepancy 恢复引擎。
 - `scope.py`、`model.py`、`SchedulerProfile`、公共 accounting/stats：删除恢复政策常量、状态/rollout 预算、恢复计次、expanded/frontier/exhaustion/discrepancy 等专属字段。现有 Scope 几何校验与认证检查保留；现有政策标记改为 `NATIVE_PRIORITY_FOUR_ROBOTS`，不回写历史记录的 Scope 或政策字段。
-- WAG、HGA、GNN-VNS-BR、SAEAX、EAX-NSGA2、BC-ECS、RC-IG、CRF-DP、CEM、Joint-MIP、Route-Columns，以及公共构造、排序器、实验脚本的 B32 引用均已迁移。候选评价次数限制仍是候选预算，未将其误删为派工恢复预算；相关计数改名为原生协调评价计数。
+- WAG、HGA 以及公共构造、排序器、实验脚本的 B32 引用均已迁移。候选评价次数限制仍是候选预算，未将其误删为派工恢复预算；相关计数改名为原生协调评价计数。
 - 删除 multi-initial 的 sparse-recovery-budget、recovery-stratified、recovery-summary CLI 分支及其恢复试验函数、未使用的恢复预算和辅助认证函数；保留与构造、路线下界等其他功能共用的代码。
 - 删除旧恢复预算选择/采样测试；原混合测试文件中的几何、合并、内核、缓存与认证检查继续保留，部分恢复专属测试改为原生政策和通用 Python 工具回归。
 - 平台读取和几何校验继续由现有测试覆盖；删除只包含旧B32二次筛选补丁的 `joint4_native_gnn_diversity.patch`。未整包删除共用模块。
@@ -184,7 +159,7 @@ GNN FixedWorkspace.evaluate -> _priority_arrays -> State 缓存数组
 | INFEASIBLE | 完整方案结构、合并规范或方向等输入不合法；Cmax 为空 |
 | NUMERIC_FAILURE | 数值异常或 NaN；Cmax 为空，单独记录，不当作 DEADLOCK |
 
-GNN 监督入口仍走 `FixedWorkspace.evaluate()`。教师路线仅按已保存的有限原生值选择，恢复后使用同一内核产生候选标签；不再按历史 B32 可行状态、调用次数或终评 Cmax 筛选教师。有限 Cmax 优于 DEADLOCK；两个 DEADLOCK 不构造 Cmax 优劣；NaN 不参与 Pairwise 对。本轮仅在构造的小型测试实例中验证标签逻辑，没有对真实 TRAIN/VALIDATION/TEST 构建新标签。
+现役 GNN 分配初始化和传统 VNS 共用 `FixedWorkspace.evaluate()`，初始解和搜索结果均由同一原生内核评价。有限 Cmax 只来自 FEASIBLE 时间线；失败状态不生成代替 Cmax。本文保留的是共享评价接口，不再描述已退役的候选排序训练。
 
 通用 `reference_schedule()`、`reference_schedule_optimized()` 和其单次派工追踪仍供独立几何、exact/oracle 工具和测试使用。活动算法及实验脚本中没有对这两个 Python 调度入口的直接调用；它们不参与当前正式结果的第二次评价。现有独立认证检查仍保留，它检查给定时间线，不生成另一条时间线或另一套 Cmax。
 
@@ -194,16 +169,15 @@ GNN 监督入口仍走 `FixedWorkspace.evaluate()`。教师路线仅按已保存
 |---|---|---|
 | 固定任务集 WAG/HGA `baseline_job()` | 搜索后再调用一次 B32 | 复用 `result.schedule`，末端新增调度调用为 0 |
 | 旧焊缝排样 WAG/HGA 实验入口 | 对 timely best 再调用一次 B32 | 复用 `best.schedule`，末端新增调度调用为 0 |
-| GNN-VNS-BR `run_one()` | 对最终方案调用一次 B32 | 封装 State 中已有数组，末端新增调度调用为 0 |
 | `native_schedule()` | 原正式入口可能执行基准派工和最多 32 次替代派工 | 每个待评价完整方案只调用一次原生内核，无替代派工 |
 | HGA ROUTE_CYCLE VND | 邻域内不调用完整协调调度 | 保持 0；完整个体仍按原分工原生评价一次 |
 | WAG 原生候选评价 | 原有快速数组评价及获胜时间线复用 | 保持，没有增加候选重复调度 |
 
-结果中的 `coordination_calls` 表示实际累计原生协调评价次数，不再固定为 1；`final_scheduler_extra_calls` 为 0。GNN 断点续跑据完整记录和实际正调用数识别完成项，完整 DEADLOCK 记录同样跳过，不因调用数大于 1 而重跑。
+结果中的 `coordination_calls` 表示实际累计原生协调评价次数，不再固定为 1；最终方案复用已保存的原生数组，输出阶段不追加调度。
 
 与本轮开始时的源码快照比较，以下 7 个关键函数的计算代码未改变：`_numeric_templates`、`_numeric_follow`、`_priority_arrays`、`_priority_pair_directions`、`priority_schedule`、`_merge_fixed_arrays`、`_vnd_oriented_arrays`。仅更新了 `_priority_arrays` 的说明文字。WAG Move/Swap/LNS、2-opt、factorial combination 以及 HGA VND/M1–M6、交叉和种群逻辑没有重写。
 
-GNN 的 `candidate_actions()`、`local_graph()`、`BottleneckGAT`、`ActionMLP`、`make_ranker()` 保留既有实现。输入仍为 16 维节点、3 维边、18 维动作；仍是合并作业局部图、两层 64 维四头 GAT，没有改成固定原子异构图或增加预测头。候选、Top-3 和搜索预算未改。
+现役共享图由 `local_graph()` 构造，AssignmentGAT 在初始化图上输出各原子任务的四个机器人分配分数；传统 VNS-6 负责后续路线搜索。固定原子输入、特征归一化和模型参数结构保持现有定义。
 
 准备/处理公式仍是 `20 + L / 0.0108 + 30` 秒，空走速度仍为 `0.20 m/s`。同父焊缝、同机器人连续原子先合并，再对实际作业计算一次 SETUP/WELD/POST。`fixed_taskset.py` 未修改。
 
@@ -221,9 +195,7 @@ GNN 的 `candidate_actions()`、`local_graph()`、`BottleneckGAT`、`ActionMLP`�
 | DEADLOCK、结构 INFEASIBLE、NUMERIC_FAILURE 分离，无恢复调度 | 通过 |
 | HGA ROUTE_CYCLE VND 零完整协调调用、完整个体一次原生评价 | 通过 |
 | WAG 原生获胜方案只评价一次、Numba WAIT 与现有几何 ESS 一致 | 通过 |
-| GNN 六邻域、全局最优保留、16/3/18 图、前向和单次反向梯度 | 通过；未进行优化器训练 |
-| TRAIN-only 小型监督测试、NaN/DEADLOCK Pairwise 语义 | 通过 |
-| 原生完成记录跳过、完整失败记录跳过、CSV 中断尾部处理 | 通过；使用内存文件，无新实验 CSV |
+| CSV 中断尾部处理 | 通过；使用内存文件，无新实验 CSV |
 | 原生观察器、政策标记、原有认证身份检查及通用 Python 工具回归 | 通过 |
 
 另对 94 个活动 Python 文件进行了语法编译检查：0 错误；已删除调度入口调用为 0；当前算法/脚本调用通用 Python 正式调度路径为 0。旧 ALNS 的额外进程冷启动诊断不计入这 55 项，也不据此修改现用算法预算。
@@ -232,7 +204,7 @@ GNN 的 `candidate_actions()`、`local_graph()`、`BottleneckGAT`、`ActionMLP`�
 
 ## 历史产物和输出管理
 
-对本轮开始时记录的 **75 个历史模型、结果和实验文档**复核文件大小、修改时间，均未改变。包括旧 23 维/40 TRAIN/scale1000 checkpoint，WAG/HGA CSV、旧 60 条验证、3 条 Smoke、190 条 scale1000 验证，以及 `docs/FIXED_EUCLIDEAN_SPLIT_EXPERIMENT.md`。
+WAG/HGA CSV、固定任务结果和现行实验文档继续保留。退役算法专属权重、CSV 与文档不再作为现行依赖，也不与当前原生结果混合配对。
 
 旧数据保留原 B32 终评口径，不更新字段，不与新原生结果混合配对。原始固定任务集仍从历史 `tasksets.json` 读取，没有生成重复文件。后续原生结果路径改为 `results/native_priority/` 下的分类目录；本轮该目录和其中 CSV 未创建。现用两个主实验入口的 summary 只打印汇总，不重写历史报告或本报告。
 
@@ -243,29 +215,16 @@ GNN 的 `candidate_actions()`、`local_graph()`、`BottleneckGAT`、`ActionMLP`�
 核心：
 
 ```text
-src/mrta_reference/{scheduler,dispatch_recovery,scope,model,__init__}.py
+src/mrta_reference/{scheduler,dispatch_recovery,scope,model,fixed_taskset,geometry,tcp_scheduler}.py
 src/mrta_baselines/{common,wag_vns,hga}.py
-src/mrta_search/{gnn_vns_br,stats,pipeline,initialization,lns,vns}.py
-src/mrta_search/{bc_ecs,crf_dp,eax_nsga2,gnn_cem,gnn_constructor,gnn_joint_mip,
-                gnn_route_columns,rc_ig,saeax}.py
-src/mrta_ranker/{dataset,ranking}.py
-```
-
-实验入口、历史诊断与字段迁移：
-
-```text
+src/mrta_search/{gnn_vns_br,traditional_vns,direction}.py
 scripts/run_fixed_taskset_experiment.py
-scripts/run_gnn_vns_br.py
-scripts/run_gnn_weld_layout.py
-scripts/run_joint_oriented_repair_pilot.py
-scripts/run_gnn_multi_initial.py
-scripts/run_gnn_{cem,cmax_finetune,construct_vns_pilot,initial_mode_new,joint_mip,
-                 joint_repair_pilot,route_columns,shared_construction}.py
-scripts/run_{crf_dp,eax_nsga2,eg_gnn_pvnd,rc_ig,rule_guided_gnn,saeax}.py
-scripts/train_mlp_ranker.py
+scripts/benchmark_tcp_scheduler.py
+scripts/run_hga_k2_0p5m_train.py
+scripts/run_wag_vns_s3a_validation.py
 ```
 
-现有测试文件：`test_baseline_common`、`test_gnn_construct_vns`、`test_gnn_schedule_blocker_pilot`、`test_hga_baseline`、`test_interference_scheduler`、`test_model_geometry`、`test_phase3_validation`、`test_scheduler_equivalence`、`test_search_direction_refinement`、`test_search_initialization`、`test_search_lns`、`test_wag_baseline`。另修改 `README.md`，新增本报告；上述删除文件单独列于删除范围。没有新建测试文件。
+保留测试文件：`test_baseline_common`、`test_gnn_initialization`、`test_hga_baseline`、`test_interference_scheduler`、`test_model_geometry`、`test_scheduler_equivalence`、`test_search_direction`、`test_wag_baseline`。另修改 `README.md` 和本报告；退役测试随各自旧实现清理，没有新建测试文件。
 
 ## 适用范围与尚存问题
 

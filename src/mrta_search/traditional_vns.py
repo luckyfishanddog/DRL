@@ -1,10 +1,14 @@
 """Fixed-atom allocation starts and non-neural VNS using the native TCP scheduler."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass, field
+import json
 import math
 import random
 import time
+from pathlib import Path
+from statistics import median
 
 import numpy as np
 from numba import njit
@@ -16,9 +20,9 @@ from mrta_baselines.hga import (
     _merge_fixed_arrays, _move_segments, _put_oriented, _repair_oriented_first,
 )
 from mrta_baselines.wag_vns import _home
-from mrta_reference.model import ScheduleStatus
+from mrta_reference.model import ScheduleStatus, TCP_SCIENTIFIC_CONFIG_V1
 from mrta_reference.tcp_scheduler import initial_pair_conflict, tcp_fixed_arrays
-from .gnn_vns_br import State, initial_assignment_graph, route_identity
+from .gnn_vns_br import FeatureConfig, State, initial_assignment_graph, route_identity
 
 
 RELOCATE, SWAP, TWO_OPT, OR_OPT = 7, 8, 9, 10
@@ -31,6 +35,67 @@ INITIAL_CANDIDATES = 16
 INITIAL_EVALUATIONS = 32
 _HILBERT_GRID = 1 << 16
 _HILBERT_MAX = _HILBERT_GRID ** 2 - 1
+
+
+@contextmanager
+def _torch_threads(count):
+    """Temporarily select the existing training-thread count."""
+    if count < 1:
+        raise ValueError('training threads must be positive')
+    previous = torch.get_num_threads()
+    torch.set_num_threads(count)
+    try:
+        yield
+    finally:
+        torch.set_num_threads(previous)
+
+
+def fit_training_normalization(dataset='scale1000', *, tasksets=None):
+    """Fit the unchanged global reference from TRAIN geometry only."""
+    if tasksets is None:
+        from mrta_reference.fixed_taskset import generate_taskset
+        from mrta_reference.model import ParentWeld
+
+        root = Path(__file__).resolve().parents[2]
+        config = TCP_SCIENTIFIC_CONFIG_V1
+
+        def iter_tasksets(split, selected_dataset):
+            if split not in ('train', 'validation', 'test'):
+                raise ValueError(f'unknown split: {split}')
+            if selected_dataset not in ('original', 'scale1000'):
+                raise ValueError(f'unknown dataset: {selected_dataset}')
+            base = root / 'data/weld_layout/scale1000' if selected_dataset == 'scale1000' else root / 'data/weld_layout'
+            with (base / f'{split}.jsonl').open(encoding='utf-8') as stream:
+                for line in stream:
+                    record = json.loads(line)
+                    parents = tuple(ParentWeld(p['parent_id'], tuple(p['start']), tuple(p['end']))
+                                    for p in record['parents'])
+                    yield record['layout_id'], generate_taskset(parents, config)
+
+        original = {}
+        for name, taskset in iter_tasksets('train', 'original'):
+            if name in original:
+                raise ValueError(f'duplicate original TRAIN layout: {name}')
+            original[name] = taskset
+        selected = list(original.items())
+        if dataset != 'original':
+            seen = set()
+            for name, taskset in iter_tasksets('train', dataset):
+                if name in seen:
+                    raise ValueError(f'duplicate scale TRAIN layout: {name}')
+                seen.add(name)
+                if name in original:
+                    if taskset != original[name]:
+                        raise ValueError(f'scale TRAIN differs from the original layout with the same key: {name}')
+                    continue
+                selected.append((name, taskset))
+        tasksets = selected
+
+    loads = [sum(TCP_SCIENTIFIC_CONFIG_V1.process_time(t.length) for t in ts.tasks) / 4.
+             for _, ts in tasksets]
+    if not loads:
+        raise ValueError('TRAIN is empty')
+    return FeatureConfig(time_ref=max(1., median(loads)))
 
 
 @dataclass

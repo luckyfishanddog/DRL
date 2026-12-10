@@ -115,8 +115,6 @@ def test_first_complete_feasible_start_returns_before_other_constructors_or_gnn(
 
     monkeypatch.setattr(workspace, "_construct_initial", construct)
     monkeypatch.setattr(workspace, "evaluate_partial", forbidden)
-    monkeypatch.setattr(workspace, "initialize", forbidden)
-    monkeypatch.setattr(search, "candidate_actions", forbidden)
     monkeypatch.setattr(search, "local_graph", forbidden)
     result = workspace.initialize_feasible(random.Random(7), max_evaluations=32)
     assert result is not None and result.feasible and result.native_code == 0
@@ -268,47 +266,8 @@ def test_real_fast_complete_initialization_uses_native_arrays_once(monkeypatch):
     assert workspace.evaluations == 1
 
 
-def test_new_fast_results_exclude_legacy_beam_successes(monkeypatch):
-    import importlib
-    from pathlib import Path
-
-    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
-    runner = importlib.import_module("run_gnn_vns_br")
-    old = {"time_limit_s": "60", "evaluation_budget": "5000", "status": "FEASIBLE"}
-    current = {"time_limit_s": "5", "evaluation_budget": "32", "status": "DEADLOCK"}
-    assert runner._fast_initialization_rows([old, current]) == [current]
 
 
-def test_init_rerun_all_appends_a_new_attempt_for_an_already_successful_case(monkeypatch):
-    import importlib
-    from pathlib import Path
-    from types import SimpleNamespace
-
-    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
-    runner = importlib.import_module("run_gnn_vns_br")
-    previous = dict(split="train", layout_id="existing", seed="7", attempt="2",
-                    status="FEASIBLE", time_limit_s="5", evaluation_budget="32")
-    dispatched, saved = [], []
-    monkeypatch.setattr(runner, "read_results", lambda **kwargs: [previous.copy()])
-    monkeypatch.setattr(runner, "_initialization_selection", lambda split: [("existing", object(), 7)])
-    monkeypatch.setattr(runner, "_initialization_warmup", lambda: None)
-    monkeypatch.setattr(runner, "_update_initialization_summary", lambda rows: None)
-    monkeypatch.setattr(runner, "append_result", lambda row, **kwargs: saved.append(row.copy()))
-
-    def run(job):
-        dispatched.append(job)
-        return {**previous, "attempt": job[4]}
-
-    monkeypatch.setattr(runner, "_run_initialization_case", run)
-    args = SimpleNamespace(dataset="scale1000", init_split="train", init_time_limit=5.,
-        init_evaluations=32, init_workers=1, init_limit=None, layouts=None,
-        init_retry_failed=False, init_rerun_all=False)
-    runner.initialization_experiment(args)
-    assert not dispatched and not saved
-    args.init_rerun_all = True
-    runner.initialization_experiment(args)
-    assert len(dispatched) == len(saved) == 1
-    assert saved[0]["attempt"] == 3 and previous["attempt"] == "2"
 
 
 
@@ -631,32 +590,6 @@ def test_real_native_deadlock_is_recovered_by_whole_job_move_without_reschedulin
 
 
 
-@pytest.mark.parametrize("failed_initialization", ["none", "deadlock", "bad_code", "nonfinite"])
-def test_main_entry_stops_before_gnn_or_neighborhood_search_after_initialization_failure(
-        monkeypatch, failed_initialization):
-    taskset = generate_taskset((ParentWeld("p", (1., 10.), (3., 10.)),), CONFIG)
-
-    def initialize(workspace, rng, deadline):
-        workspace.initialization = {"status": "DEADLOCK", "failure_reason": "BEAM_EXHAUSTED"}
-        if failed_initialization == "none":
-            return None
-        return search.State(empty_routes(), empty_routes(), math.inf if failed_initialization != "bad_code" else 10.,
-                            np.zeros(4), np.zeros(4), np.zeros(4),
-                            [np.empty((0, 9)) for _ in range(4)],
-                            ScheduleStatus.FEASIBLE if failed_initialization in ("bad_code", "nonfinite") else ScheduleStatus.DEADLOCK,
-                            native_code=0 if failed_initialization == "nonfinite" else 2)
-
-    def forbidden(*args, **kwargs):
-        raise AssertionError("GNN and M1-M6 must not recover failed initialization")
-
-    class Model:
-        eval = forbidden
-
-    monkeypatch.setattr(search.FixedWorkspace, "initialize_feasible", initialize)
-    monkeypatch.setattr(search, "candidate_actions", forbidden)
-    monkeypatch.setattr(search, "local_graph", forbidden)
-    with pytest.raises(RuntimeError, match="FEASIBLE initialization failed"):
-        search.run_gnn_vns_br(taskset, Model(), seed=7, config=CONFIG)
 
 
 def test_best_of_k_uses_native_feasible_cmax_and_evaluates_distinct_complete_starts(workspace, monkeypatch):
@@ -747,247 +680,17 @@ def test_best_of_k_reuses_identical_complete_routes_without_spending_native_budg
     assert workspace.initialization["distinct_candidates"] == 1
 
 
-def test_two_source_neighborhood_uses_actual_completion_and_shared_move_caps():
-    parents = tuple(ParentWeld(f"p{i}", (1. + i, 6.), (1.4 + i, 6.)) for i in range(12))
-    workspace = search.FixedWorkspace(generate_taskset(parents, CONFIG), CONFIG)
-    routes, bits = empty_routes(), empty_routes()
-    for robot in range(4):
-        routes[robot] = np.array([span(workspace, f"p{i}") for i in range(3 * robot, 3 * robot + 3)], np.int64)
-        bits[robot] = np.zeros(3, np.int64)
-    costs, loads = workspace.costs(routes, bits)
-    state = search.State(routes, bits, 50., np.array([10., 50., 40., 20.]), costs, loads,
-                         [np.empty((0, 9)) for _ in range(4)], ScheduleStatus.FEASIBLE, native_code=0)
-    assert workspace.validate(routes, bits)
-    settings = search.BRConfig(alpha=12, anchors=16, candidates=8, top_k=5, source_robots=2)
-    actions = search.candidate_actions(workspace, state, settings, random.Random(7))
-    assert actions
-    for move in range(1, 7):
-        group = [action for action in actions if action.move == move]
-        assert 0 < len(group) <= settings.candidates
-        assert {action.ru for action in group} == {1, 2}
-        # With both sources fully eligible, the shared budget must alternate.
-        assert abs(sum(action.ru == 1 for action in group) - sum(action.ru == 2 for action in group)) <= 1
-        assert all(workspace.validate(action.routes, action.bits) for action in group)
-    assert {action.rv for action in actions} == {0, 1, 2, 3}
-    assert workspace.evaluations == 0
-
-
-def test_search_trajectory_filters_native_failures_and_keeps_best_after_worse_perturbation(monkeypatch):
-    from types import SimpleNamespace
-    import torch
-
-    def state(index, value, *, status=ScheduleStatus.FEASIBLE, code=0):
-        routes, bits = empty_routes(), empty_routes()
-        routes[0], bits[0] = np.array([index], np.int64), np.array([0], np.int64)
-        return search.State(routes, bits, value, np.array([value, 0., 0., 0.]), np.zeros(4), np.zeros(4),
-                            [np.empty((0, 9)) for _ in range(4)], status, native_code=code)
-
-    initial, improved, worse = state(0, 10.), state(1, 8.), state(2, 12.)
-    deadlock = state(3, 0., status=ScheduleStatus.DEADLOCK, code=2)
-    invalid_native = state(4, 7., code=2)
-    by_node = {int(candidate.routes[0][0]): candidate for candidate in
-               (initial, improved, worse, deadlock, invalid_native)}
-
-    class Workspace:
-        def __init__(self, *args, **kwargs):
-            self.evaluations = 0
-            self.initialization = {"source": "test"}
-
-        def initialize_feasible(self, *args, **kwargs):
-            return initial
-
-        def evaluate(self, routes, bits):
-            self.evaluations += 1
-            return by_node[int(routes[0][0])]
-
-        def validate(self, routes, bits):
-            return True
-
-    def actions(workspace, current, settings, rng):
-        successors = {0: (improved, deadlock), 1: (worse, invalid_native), 2: ()}
-        return [SimpleNamespace(move=1, routes=candidate.routes, bits=candidate.bits)
-                for candidate in successors[int(current.routes[0][0])]]
-
-    class Model:
-        def eval(self):
-            return self
-
-        def __call__(self, graph):
-            return torch.zeros(graph)
-
-    events = []
-    monkeypatch.setattr(search, "FixedWorkspace", Workspace)
-    monkeypatch.setattr(search, "candidate_actions", actions)
-    monkeypatch.setattr(search, "local_graph", lambda workspace, current, actions: len(actions))
-    monkeypatch.setattr(search, "ranked_action_indices", lambda scores, indices, *args, **kwargs: indices)
-    _, result, stats = search.run_gnn_vns_br(object(), Model(), seed=7, config=CONFIG,
-        settings=search.BRConfig(max_rounds=3, perturbations=1),
-        state_callback=lambda workspace, current, event: events.append((current, event)))
-    assert result is improved and result.value == 8.
-    assert stats["accepted"] == 1 and stats["perturbations"] == 1
-    assert [(current.value, event) for current, event in events if event != "stagnation"] == [
-        (10., "initial"), (8., "improvement"), (12., "perturbation")]
-    assert any(event == "stagnation" for _, event in events)
-    assert all(current.feasible and current.native_code == 0 and math.isfinite(current.value)
-               for current, _ in events)
 
 
 
 
-def test_incremental_training_starts_from_supplied_weights_with_layout_holdout():
-    import torch
-
-    previous_threads = torch.get_num_threads()
-    torch.set_num_threads(1)
-    try:
-        nodes = torch.zeros((5, 12))
-        nodes[0, 0], nodes[1:, 1] = 1., 1.
-        edges = [(index, index) for index in range(5)] + [(0, index) for index in range(1, 5)]
-        groups = torch.tensor([[0, 1, 1, 2], [0, 2, 1, 2], [0, 3, 2, 3]], dtype=torch.long)
-        graph = search.LocalGraph(nodes, torch.tensor(edges, dtype=torch.long).T,
-            torch.tensor([0] * 5 + [1] * 4), torch.zeros((9, 4)), groups, torch.zeros((3, 16)),
-            torch.stack((groups.flatten(), torch.arange(12))), ("a",), ("p",), (0,),
-            torch.ones(4, dtype=torch.bool), search.FeatureConfig())
-        model = search.make_ranker(with_feasibility=True)
-        original = {key: value.clone() for key, value in model.state_dict().items()}
-        pairs, labels = torch.tensor([[0, 2]]), torch.tensor([1., 0., 1.])
-        with torch.no_grad():
-            before = float(search.joint_supervision_loss(model, graph, pairs, labels, .5)[0])
-        examples = [(name, graph, pairs, labels) for name in ("layout_0", "layout_1")]
-        trained, record = search.train_feasibility_ranker(examples,
-            layout_ids=["layout_0", "layout_1"], epochs=1, learning_rate=1.e-4,
-            initial_model=model, progress=None)
-        assert trained is model and record["incremental"]
-        assert record["initial_held_metrics"]["held_train_loss"] == pytest.approx(before)
-        assert record["train_layouts"] == ["layout_1"] and record["held_train_layouts"] == ["layout_0"]
-        assert any(not torch.equal(original[key], value) for key, value in model.state_dict().items())
-        assert model.gat_layers == 2 and record["selected_epoch"] == 1
-    finally:
-        torch.set_num_threads(previous_threads)
 
 
-def test_expanded_search_evaluates_score_top_five_per_neighborhood_without_sampling(monkeypatch):
-    from types import SimpleNamespace
-    import torch
-
-    calls = []
-
-    def state(index, value):
-        routes, bits = empty_routes(), empty_routes()
-        routes[0], bits[0] = np.array([index], np.int64), np.array([0], np.int64)
-        return search.State(routes, bits, value, np.array([value, 0., 0., 0.]), np.zeros(4), np.zeros(4),
-                            [np.empty((0, 9)) for _ in range(4)], ScheduleStatus.FEASIBLE, native_code=0)
-
-    initial = state(0, 10.)
-    candidates = [(move, rank, state(10 * move + rank, 12.))
-                  for move in range(1, 7) for rank in range(8)]
-
-    class Workspace:
-        def __init__(self, *args, **kwargs):
-            self.evaluations = 0
-            self.initialization = {}
-
-        def initialize_feasible(self, *args, **kwargs):
-            return initial
-
-        def validate(self, routes, bits):
-            return True
-
-        def evaluate(self, routes, bits):
-            index = int(routes[0][0])
-            calls.append(index)
-            self.evaluations += 1
-            return state(index, 12.)
-
-    class Model(search.BottleneckGAT):
-        def __init__(self):
-            super().__init__()
-            self.trained = True
-
-        def forward(self, graph):
-            return graph
-
-    actions = [SimpleNamespace(move=move, routes=current.routes, bits=current.bits)
-               for move, _, current in candidates]
-    # Almost equal scores deliberately produce high uncertainty. The expanded
-    # configuration must still dispatch the actual score Top-5 for every M.
-    scores = torch.tensor([rank * 1.e-9 for _, rank, _ in candidates])
-    monkeypatch.setattr(search, "FixedWorkspace", Workspace)
-    monkeypatch.setattr(search, "candidate_actions", lambda *args: actions)
-    monkeypatch.setattr(search, "local_graph", lambda *args: scores)
-    _, best, stats = search.run_gnn_vns_br(object(), Model(), seed=7, config=CONFIG,
-        settings=search.BRConfig(alpha=12, anchors=16, candidates=60, top_k=5,
-            source_robots=2, perturbations=0, max_rounds=1, uncertainty_sampling=False))
-    assert calls == [10 * move + rank for move in range(1, 7) for rank in (7, 6, 5, 4, 3)]
-    assert stats["native_evaluations"] == 30 and stats["evaluated_by_move"] == [5] * 6
-    assert best is initial and stats["action_uncertainty"] > .99
 
 
-def test_shared_start_keeps_one_native_restore_and_never_runs_independent_initialization(workspace, monkeypatch):
-    from types import SimpleNamespace
-    from pathlib import Path
-    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1]/"scripts"))
-    initial = complete_deadlock(workspace)
-    calls = fake_native(monkeypatch, 0)
-    # The regular serialization includes whole-job merging and explicit directions.
-    from run_fixed_taskset_experiment import solution_record
-    payload = solution_record(workspace.solution(initial), initial.bits, CONFIG)
-    monkeypatch.setattr(search, "FixedWorkspace", lambda *args, **kwargs: workspace)
-    def forbidden(*args, **kwargs):
-        raise AssertionError("C must restore A's initial state rather than construct another one")
-    monkeypatch.setattr(workspace, "initialize_feasible", forbidden)
-    monkeypatch.setattr(search, "candidate_actions", lambda *args: [])
-    events = []
-    result_ws, state, detail = search.run_gnn_vns_br(workspace.taskset, SimpleNamespace(eval=lambda: None),
-        seed=20261129, config=CONFIG, settings=search.BRConfig(max_rounds=1), initial_solution=payload,
-        reconstruction_seed=20261129, reconstruction_time_limit=175.,
-        state_callback=lambda ws, current, event: events.append(event))
-    assert result_ws is workspace and state.feasible and events == ["initial", "stagnation"]
-    assert len(calls) == detail["initialization_native_evaluations"] == 1
-    assert detail["reconstruction_native_evaluations"] == 0
-    assert solution_record(workspace.solution(state), state.bits, CONFIG) == payload
-    workspace.schedule_result(state)
-    assert len(calls) == 1  # Packaging the final arrays never schedules a second time.
 
 
-def test_reconstruction_rng_is_independent_of_init_and_has_its_own_175_second_budget(monkeypatch):
-    from types import SimpleNamespace
-    clock = [0.]
-    traces = []
-    current = SimpleNamespace(status=ScheduleStatus.FEASIBLE,native_code=0,value=10.,routes=[],bits=[])
-    class Workspace:
-        def __init__(self, *args, **kwargs):
-            self.evaluations=1;self.initialization={}
-        def initialize_feasible(self, rng, deadline, **kwargs):
-            assert deadline == 5.
-            for _ in range(17):rng.random()
-            clock[0] += 4.
-            return current
-        def restore(self, payload):
-            clock[0] += 4.
-            return current
-        def validate(self, *args):return True
-    def actions(workspace, state, settings, rng):
-        traces.append(rng.random());clock[0] += 174.
-        return []
-    monkeypatch.setattr(search, "FixedWorkspace", Workspace)
-    monkeypatch.setattr(search.time, "perf_counter", lambda: clock[0])
-    monkeypatch.setattr(search, "candidate_actions", actions)
-    model=SimpleNamespace(eval=lambda: None)
-    for payload in (None,{"routes":"the saved HGA initial state"}):
-        clock[0]=0.
-        _, _, detail=search.run_gnn_vns_br(object(),model,seed=20261129,config=CONFIG,
-            settings=search.BRConfig(time_limit=175.),initial_solution=payload,
-            reconstruction_seed=20261129,reconstruction_time_limit=175.)
-        assert detail["initialization_runtime_s"] == 4.
-        assert detail["reconstruction_runtime_s"] == 174.
-        assert detail["termination_reason"] == "LOCAL_OPTIMUM"  # 178 < 4 + 175, despite 178 > 175.
-    assert traces == [random.Random(20261129).random()] * 2
-    clock[0]=0.;traces.clear()
-    search.run_gnn_vns_br(object(),model,seed=20261129,config=CONFIG,
-        settings=search.BRConfig(time_limit=175.))
-    legacy_rng=random.Random(20261129)
-    for _ in range(17):legacy_rng.random()
-    assert traces == [legacy_rng.random()]  # Existing callers retain their RNG stream.
+
+
 
 

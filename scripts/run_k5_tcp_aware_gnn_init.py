@@ -24,7 +24,7 @@ from mrta_baselines.hga import _merge_fixed_arrays
 from mrta_baselines.wag_vns import _home
 from mrta_search.gnn_vns_br import AssignmentGAT, FeatureConfig, FixedWorkspace, initial_assignment_graph
 from mrta_search.traditional_vns import INITIAL_EVALUATIONS, Initialization, VNS6, _state_score
-from run_gnn_vns_br import _torch_threads
+from mrta_search.traditional_vns import _torch_threads
 
 
 OUTPUT = pipeline.ROOT / "experiments/gnn_init_vns_k5_tcpaware"

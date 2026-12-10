@@ -20,7 +20,7 @@ from mrta_search.gnn_vns_br import AssignmentGAT, FeatureConfig, FixedWorkspace
 from mrta_search.traditional_vns import (
     INITIAL_CANDIDATES, INITIAL_EVALUATIONS, VNS6, evaluate_assignment_candidates, initialize_assignment,
 )
-from run_gnn_vns_br import _torch_threads
+from mrta_search.traditional_vns import _torch_threads
 import torch
 from torch.nn import functional as F
 
