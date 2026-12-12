@@ -429,7 +429,8 @@ def evaluate_assignment_candidates(workspace, seed, model, *, entropy_adaptive=F
     return evaluated
 
 
-def initialize_assignment(workspace, seed, model, *, entropy_adaptive=False, sequence_decoder=None):
+def initialize_assignment(workspace, seed, model, *, entropy_adaptive=False, sequence_decoder=None,
+                          candidate_observer=None):
     """Evaluate unique GNN allocations with the fixed-route constructor and repair."""
     started = time.perf_counter()
     start_calls = workspace.evaluations
@@ -437,6 +438,8 @@ def initialize_assignment(workspace, seed, model, *, entropy_adaptive=False, seq
     workspace.initialization = {}
     evaluated = evaluate_assignment_candidates(workspace, seed, model, entropy_adaptive=entropy_adaptive,
                                                sequence_decoder=sequence_decoder)
+    if candidate_observer is not None:
+        candidate_observer(evaluated)
     states = [state for _, _, state in evaluated]
     return _finish_initialization(workspace, states, started, start_calls)
 

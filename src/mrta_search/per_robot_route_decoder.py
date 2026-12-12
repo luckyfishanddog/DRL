@@ -121,6 +121,7 @@ class RouteTransformerDecoder(nn.Module):
         previous_u = torch.where(previous_job < 0, torch.zeros_like(previous_u), previous_u)
         entry_u = torch.stack((u_start, u_end), dim=2)
         gap = (entry_u[:, None, :, :] - previous_u[:, :, None, None]).abs()
+        gap = torch.where(first[:, :, None, None].bool(), torch.zeros_like(gap), gap)
         relation = torch.stack((distance, first[:, :, None, None].expand_as(distance), dx, dy,
                                 parent_same[:, :, :, None].expand_as(gap), gap), dim=-1)
         direction_query = query[:, :, None, :] + self.direction_query.weight[None, None, :, :]
@@ -225,6 +226,138 @@ def load_decoder(path):
     return model.eval(), checkpoint
 
 
+class SharedStateRouteDecoder(nn.Module):
+    """Four fixed-owner routes with synchronous, history-only state exchange.
+
+    A round emits at most one directed job per robot. All four queries see
+    the same previous global state. Only after all choices are made are the
+    local states, endpoints and remaining-job summaries shared for the next
+    round. These rounds impose no physical TCP precedence.
+    """
+
+    def __init__(self, hidden=64, time_ref=1., empty_speed=.2, span=(20., 12.)):
+        super().__init__()
+        self.hidden, self.time_ref = hidden, float(time_ref)
+        self.empty_speed, self.span = float(empty_speed), tuple(span)
+        self.job = nn.Sequential(nn.Linear(JOB_FEATURE_DIM, hidden), nn.ELU(), nn.Linear(hidden, hidden))
+        self.robot = nn.Linear(64, hidden)
+        self.initial = nn.Linear(2 * hidden, hidden)
+        self.global_state = nn.Sequential(nn.Linear(4 * (2 * hidden + 6), hidden), nn.Tanh())
+        self.query = nn.Linear(2 * hidden, hidden)
+        self.direction = nn.Embedding(2, hidden)
+        self.transition = nn.Sequential(nn.Linear(6, 16), nn.ELU(), nn.Linear(16, 1))
+        self.update = nn.GRUCell(2 * hidden, hidden)
+
+    def transition_features(self, batch, previous, directions):
+        """Return distance, first, dx, dy, parent_same, gap for both entries."""
+        points = batch['points']
+        count, jobs = points.shape[:2]
+        rows = torch.arange(count, device=points.device)[:, None]
+        first = previous.lt(0)
+        safe = previous.clamp_min(0)
+        exit_point = points[rows, safe, 1 - directions]
+        exit_point = torch.where(first[..., None], batch['home_xy'], exit_point)
+        difference = points[:, None] - exit_point[:, :, None, None]
+        distance = difference.norm(dim=-1) / self.empty_speed
+        distance = torch.where(first[:, :, None, None], batch['home_time'], distance) / self.time_ref
+        previous_parent = batch['parent'].gather(1, safe)
+        same = batch['parent'][:, None].eq(previous_parent[:, :, None]) & ~first[:, :, None]
+        previous_u = torch.where(directions.eq(0), batch['u_end'].gather(1, safe),
+                                 batch['u_start'].gather(1, safe))
+        entry_u = torch.stack((batch['u_start'], batch['u_end']), dim=-1)
+        gap = (entry_u[:, None] - previous_u[:, :, None, None]).abs()
+        gap = torch.where(first[:, :, None, None], torch.zeros_like(gap), gap)
+        return torch.stack((distance, first[:, :, None, None].expand(count, 4, jobs, 2).float(),
+                            difference[..., 0] / self.span[0], difference[..., 1] / self.span[1],
+                            same[..., None].expand_as(gap).float(), gap), dim=-1)
+
+    def _global(self, batch, key, local, available, previous, directions):
+        count = len(key)
+        owned = (batch['owner'][:, None].eq(torch.arange(4, device=key.device)[None, :, None])
+                 & batch['job_mask'][:, None])
+        remaining = available[:, None] & owned
+        number = remaining.sum(-1, keepdim=True)
+        pool = torch.einsum('brn,bnh->brh', remaining.to(key.dtype), key) / number.clamp_min(1)
+        rows = torch.arange(count, device=key.device)[:, None]
+        first = previous.lt(0)
+        endpoint = batch['points'][rows, previous.clamp_min(0), 1 - directions]
+        endpoint = torch.where(first[..., None], batch['home_xy'], endpoint)
+        scale = key.new_tensor(self.span)
+        total = owned.sum(-1, keepdim=True).clamp_min(1)
+        fraction = number / total
+        processing = batch['feature'][..., 69]
+        work = (remaining * processing[:, None]).sum(-1, keepdim=True)
+        geometry = torch.cat((endpoint / scale, directions[..., None].float(), first[..., None].float(),
+                              fraction, work), dim=-1)
+        return self.global_state(torch.cat((local, pool, geometry), dim=-1).reshape(count, -1))
+
+    def rollout(self, batch, *, teacher=False, sample=False, generator=None):
+        """Return Bx4xT targets and log probabilities normalized by job count."""
+        key = self.job(batch['feature'])
+        count, jobs = key.shape[:2]
+        robot_ids = torch.arange(4, device=key.device)
+        owned = batch['owner'][:, None].eq(robot_ids[None, :, None]) & batch['job_mask'][:, None]
+        lengths = owned.sum(-1)
+        mean = torch.einsum('brn,bnh->brh', owned.to(key.dtype), key) / lengths[..., None].clamp_min(1)
+        local = torch.tanh(self.initial(torch.cat((self.robot(batch['robot']), mean), dim=-1)))
+        previous = torch.full((count, 4), -1, dtype=torch.long, device=key.device)
+        direction = torch.zeros_like(previous)
+        available = batch['job_mask'].clone()
+        global_state = self._global(batch, key, local, available, previous, direction)
+        targets, bits, probabilities = [], [], []
+        correct = key.new_zeros(())
+        jobs_correct = key.new_zeros(())
+        rows = torch.arange(count, device=key.device)[:, None]
+        for step in range(int(lengths.max())):
+            active = lengths.gt(step)
+            query = self.query(torch.cat((local, global_state[:, None].expand(-1, 4, -1)), dim=-1))
+            query = query[:, :, None] + self.direction.weight[None, None]
+            scores = torch.einsum('brdh,bnh->brnd', query, key) / math.sqrt(self.hidden)
+            relation = self.transition_features(batch, previous, direction)
+            scores = scores + self.transition(relation).squeeze(-1)
+            legal = owned & available[:, None]
+            scores = scores.masked_fill(~legal[..., None], -torch.inf).flatten(-2)
+            scores = torch.where(active[..., None], scores, torch.zeros_like(scores))
+            log_probs = scores.log_softmax(-1)
+            if teacher:
+                target = batch['target'][:, :, step]
+                bit = batch['direction'][:, :, step]
+                if (active & ~legal.gather(2, target[..., None]).squeeze(-1)).any():
+                    raise ValueError('teacher sequence repeats a job or changes fixed ownership')
+                if ((bit < 0) | (bit > 1)).any():
+                    raise ValueError('direction must be 0 or 1')
+                choice = target * 2 + bit
+                predicted = scores.argmax(-1)
+                correct = correct + (predicted.eq(choice) & active).sum()
+                jobs_correct = jobs_correct + (predicted.div(2, rounding_mode='floor').eq(target) & active).sum()
+            else:
+                choice = (torch.multinomial(log_probs.exp().reshape(-1, jobs * 2), 1, generator=generator)
+                          .reshape(count, 4) if sample else scores.argmax(-1))
+                target, bit = choice.div(2, rounding_mode='floor'), choice % 2
+            probabilities.append(log_probs.gather(2, choice[..., None]).squeeze(-1) * active)
+            targets.append(target)
+            bits.append(bit)
+            selected = key[rows, target]
+            new_local = self.update(torch.cat((selected, self.direction(bit)), dim=-1).reshape(-1, 2 * self.hidden),
+                                    local.reshape(-1, self.hidden)).reshape(count, 4, self.hidden)
+            local = torch.where(active[..., None], new_local, local)
+            previous = torch.where(active, target, previous)
+            direction = torch.where(active, bit, direction)
+            # Padded lanes must never clear another lane's job zero.
+            consumed = torch.zeros_like(available, dtype=torch.long)
+            consumed.scatter_add_(1, target, active.long())
+            available = available & consumed.eq(0)
+            global_state = self._global(batch, key, local, available, previous, direction)
+        total = lengths.sum(-1).clamp_min(1)
+        logp = torch.stack(probabilities, dim=-1).sum((1, 2)) / total
+        return dict(target=torch.stack(targets, dim=-1), direction=torch.stack(bits, dim=-1),
+                    length=lengths, logp=logp, correct=correct, jobs_correct=jobs_correct,
+                    tokens=lengths.sum())
+
+    def forward(self, batch):
+        return self.rollout(batch, teacher=True)
+
+
 class JointRouteDecoder(nn.Module):
     """One autoregressive sequence over all four robots' merged jobs.
 
@@ -291,6 +424,9 @@ class JointRouteDecoder(nn.Module):
         first = previous_job < 0
         safe = previous_job.clamp(min=0)
         previous_point = points[rows, safe, 1 - previous_direction]
+        origin = home_xy[:, None, :, :].expand(batch, steps, 4, 2)
+        origin = origin.gather(2, owner_index[:, :, :, None].expand(batch, steps, jobs, 2))
+        previous_point = torch.where(first[:, :, :, None], origin, previous_point)
         difference = points[:, None, :, :, :] - previous_point[:, :, :, None, :]
         distance = difference.norm(dim=-1) / self.empty_speed / self.time_ref
         home = home_time.gather(1, owner[:, None, :, None].expand(batch, 1, jobs, 2))
@@ -302,6 +438,7 @@ class JointRouteDecoder(nn.Module):
         parent_flat = parent[:, None, :].expand(batch, steps, jobs).reshape(batch * steps, jobs)
         previous_parent = parent_flat.gather(1, flat).reshape(batch, steps, jobs)
         parent_same = (parent[:, None, :] == previous_parent).float()
+        parent_same = torch.where(first, torch.zeros_like(parent_same), parent_same)
         end_flat = u_end[:, None, :].expand(batch, steps, jobs).reshape(batch * steps, jobs)
         start_flat = u_start[:, None, :].expand(batch, steps, jobs).reshape(batch * steps, jobs)
         end_values = end_flat.gather(1, flat).reshape(batch, steps, jobs)
@@ -309,6 +446,7 @@ class JointRouteDecoder(nn.Module):
         previous_u = torch.where(previous_direction == 0, end_values, start_values)
         entry_u = torch.stack((u_start, u_end), dim=2)
         gap = (entry_u[:, None, :, :] - previous_u[:, :, :, None]).abs()
+        gap = torch.where(first[:, :, :, None], torch.zeros_like(gap), gap)
         relation = torch.stack((distance, first[:, :, :, None].float().expand_as(distance), dx, dy,
                                 parent_same[:, :, :, None].expand_as(distance), gap), dim=-1)
         direction_query = query[:, :, None, :] + self.direction_query.weight[None, None, :, :]

@@ -323,7 +323,9 @@ def _load_assignment_model(depth, *, path=None):
     from mrta_search.gnn_vns_br import AssignmentGAT, FeatureConfig
 
     checkpoint = _read_assignment_checkpoint(K5_MODEL if path is None else path, depth)
-    model = AssignmentGAT(normalization=FeatureConfig(**checkpoint['settings']['normalization']), gat_layers=depth)
+    model = AssignmentGAT(normalization=FeatureConfig(**checkpoint['settings']['normalization']), gat_layers=depth,
+                          residual_norm=checkpoint['settings'].get('residual_norm', False),
+                          dropout=checkpoint['settings'].get('dropout', .1))
     model.load_state_dict(checkpoint['state_dict'])
     return model.eval()
 

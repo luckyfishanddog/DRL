@@ -156,11 +156,13 @@ class SparseGATLayer(nn.Module):
 class RelationalGATEncoder(nn.Module):
     """Encode task and robot nodes with the same relation-aware layers."""
 
-    def __init__(self, hidden=64, heads=4, *, use_edge_features=True, normalization=FeatureConfig(), gat_layers=2):
+    def __init__(self, hidden=64, heads=4, *, use_edge_features=True, normalization=FeatureConfig(), gat_layers=2,
+                 residual_norm=False, dropout=.1):
         super().__init__()
-        if type(gat_layers) is not int or gat_layers not in (1,2,3,4):
-            raise ValueError('GAT depth must be 1, 2, 3 or 4')
+        if type(gat_layers) is not int or not 1 <= gat_layers <= 5:
+            raise ValueError('GAT depth must be in 1..5')
         self.gat_layers = gat_layers
+        self.residual_norm = residual_norm
         self.use_edge_features = use_edge_features
         self.normalization, self.trained = normalization, False
         self.task_projection = nn.Linear(len(NODE_FEATURES), hidden)
@@ -169,6 +171,10 @@ class RelationalGATEncoder(nn.Module):
         # Keep layer1/layer2 names and construction order for old checkpoints.
         for index in range(1,gat_layers+1):
             setattr(self,f'layer{index}',SparseGATLayer(hidden,hidden,heads))
+        if residual_norm:
+            self.residual_dropout = nn.Dropout(dropout)
+            for index in range(1, gat_layers + 1):
+                setattr(self, f'norm{index}', nn.LayerNorm(hidden))
 
     def encode(self, graph):
         if graph.normalization != self.normalization:
@@ -181,7 +187,11 @@ class RelationalGATEncoder(nn.Module):
         x = x + feedback
         h = F.elu(x)
         for index in range(1,self.gat_layers+1):
-            h = F.elu(getattr(self,f'layer{index}')(h,graph.edges,graph.relations,edge_attr))
+            update = F.elu(getattr(self,f'layer{index}')(h,graph.edges,graph.relations,edge_attr))
+            if self.residual_norm:
+                h = getattr(self, f'norm{index}')(h + self.residual_dropout(update))
+            else:
+                h = update
         return h
 
 
@@ -195,9 +205,10 @@ def _task_to_robot_edges(graph):
 class AssignmentGAT(RelationalGATEncoder):
     """Predict the four masked robot scores for each unassigned atomic task."""
 
-    def __init__(self, *, normalization=FeatureConfig(), gat_layers=2):
+    def __init__(self, *, normalization=FeatureConfig(), gat_layers=2, residual_norm=False, dropout=.1):
         hidden = 64
-        super().__init__(hidden, heads=4, normalization=normalization, gat_layers=gat_layers)
+        super().__init__(hidden, heads=4, normalization=normalization, gat_layers=gat_layers,
+                         residual_norm=residual_norm, dropout=dropout)
         self.match = nn.Sequential(
             nn.Linear(2 * hidden + len(EDGE_FEATURES), hidden), nn.ELU(), nn.Linear(hidden, 1))
 
