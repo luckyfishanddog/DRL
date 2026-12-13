@@ -7,7 +7,7 @@ import pytest
 def spacing250_runner():
     import importlib.util
     from pathlib import Path
-    path=Path(__file__).resolve().parents[1]/"scripts/run_hga_k2_spacing_0p5_250.py"
+    path=Path(__file__).resolve().parents[1]/"scripts/archive/run_hga_k2_spacing_0p5_250.py"
     spec=importlib.util.spec_from_file_location("spacing250_runner_test",path)
     module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
     return module
@@ -250,7 +250,7 @@ def test_spacing250_failure_reason_uses_terminal_not_first_failure(monkeypatch,s
 def spacing500_runner():
     import importlib.util
     from pathlib import Path
-    path=Path(__file__).resolve().parents[1]/"scripts/run_hga_tcp_candidate_cap_2_spacing_0p3_500.py"
+    path=Path(__file__).resolve().parents[1]/"scripts/archive/run_hga_tcp_candidate_cap_2_spacing_0p3_500.py"
     spec=importlib.util.spec_from_file_location("spacing500_runner_test",path)
     module=importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -623,7 +623,7 @@ def test_tcp_gi_keeps_random_task_order_for_every_initial_individual(monkeypatch
 def tcp_gi_runner():
     import importlib.util
     from pathlib import Path
-    path=Path(__file__).resolve().parents[1]/'scripts/run_hga_tcp_gi_k2_100.py'
+    path=Path(__file__).resolve().parents[1]/'scripts/archive/run_hga_tcp_gi_k2_100.py'
     spec=importlib.util.spec_from_file_location('tcp_gi_runner_test',path)
     module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
     return module

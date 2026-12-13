@@ -9,7 +9,7 @@ import pytest
 def _spacing_diag_module():
     import importlib.util
     from pathlib import Path
-    path=Path(__file__).resolve().parents[1]/'scripts/run_spacing_deadlock_experiment.py'
+    path=Path(__file__).resolve().parents[1]/'scripts/archive/run_spacing_deadlock_experiment.py'
     spec=importlib.util.spec_from_file_location('spacing_diag_test_module',path)
     module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
     return module

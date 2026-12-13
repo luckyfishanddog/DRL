@@ -90,7 +90,7 @@ def test_neighbor_validation_selection_is_stratified_deterministic_and_rebuilds_
 def _hga_spacing_runner():
     import importlib.util
     from pathlib import Path
-    path=Path(__file__).resolve().parents[1]/'scripts/run_spacing_deadlock_experiment.py'
+    path=Path(__file__).resolve().parents[1]/'scripts/archive/run_spacing_deadlock_experiment.py'
     spec=importlib.util.spec_from_file_location('hga_spacing_test_runner',path)
     module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
     return module
@@ -399,6 +399,8 @@ def test_itlfoa_real_run_is_seeded_and_initial_feasibility_is_recorded():
 def test_itlfoa_runner_loads_exact_saved_wag_fifty_without_running_old_algorithms(monkeypatch):
     import importlib
     import csv
+    from pathlib import Path
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1]/'scripts/archive'))
     old=_teacher_runner(monkeypatch)
     def forbidden(*a,**k):raise AssertionError('old baseline rerun')
     monkeypatch.setattr(old,'run_adapted_wag_vns',forbidden)
@@ -415,6 +417,8 @@ def test_itlfoa_runner_loads_exact_saved_wag_fifty_without_running_old_algorithm
 
 def test_itlfoa_csv_persists_only_own_result_and_can_resume_after_torn_tail(monkeypatch,tmp_path):
     import importlib
+    from pathlib import Path
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1]/'scripts/archive'))
     _teacher_runner(monkeypatch);r=importlib.import_module('run_itlfoa_inner_50')
     monkeypatch.setattr(r,'CSV',tmp_path/'itlfoa.csv')
     row=dict(layout_id='a',task_count=2,initial_feasible_count=0,initial_feasible_rate=0.,final_feasible=False,
