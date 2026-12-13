@@ -3195,7 +3195,7 @@ def _run_hga_oriented_native(parents, config, settings, *, seed, scope, checkpoi
                              time_limit=math.inf, vnd_observer=None, fixed_taskset=None,
                              init_mode='original', initialization_only=False, revised_schedule_batch_size=1,
                              revised_observer=None, revised_tcp_feedback=True,
-                             revised_initial_tcp_evaluation_budget=None):
+                             revised_initial_tcp_evaluation_budget=None, common_seed=None):
     """Explicit oriented individuals; the final experiment wrapper runs NATIVE."""
     rng = random.Random(seed)
     evaluator = CommonBaselineEvaluator(parents, config, scope, time_limit=time_limit,
@@ -3372,8 +3372,45 @@ def _run_hga_oriented_native(parents, config, settings, *, seed, scope, checkpoi
     init_started = time.perf_counter()
     initial_unique = {}
     initial_feasible = 0
+    if common_seed is not None:
+        # Search-only warm start: retain the supplied genome and native
+        # incumbent exactly. No random population construction or initial VND.
+        if (not revised or not tcp_feedback or common_seed.schedule is None
+                or not common_seed.schedule.feasible or common_seed.metrics is None
+                or not common_seed.native_scoring
+                or common_seed.solution.parents != workspace.parents
+                or common_seed.solution.patterns != tuple(workspace.patterns)
+                or common_seed.schedule.reference_policy_id != scope.reference_scheduler_policy_id
+                or common_seed.directions != common_seed.schedule.directions):
+            raise ValueError('HGA-Revised common seed requires a matching feasible native fixed-task result')
+        routes = workspace.encode(common_seed.solution)
+        directions = [np.array(row, np.int64) for row in common_seed.directions]
+        if len(directions) != 4 or any(len(r) != len(d) or np.any((d != 0) & (d != 1))
+                                      for r, d in zip(routes, directions)):
+            raise ValueError('invalid common-seed direction genes')
+        merged, _ = _merge_fixed_arrays(routes, directions, workspace.fixed_starts,
+                                        workspace.fixed_stops, workspace.fixed_lookup)
+        if (any(not np.array_equal(a,b) for a,b in zip(routes,merged))
+                or sum(int(workspace.fixed_stops[n]-workspace.fixed_starts[n])
+                       for route in routes for n in route) != len(workspace.atomic_nodes)
+                or any(not workspace.eligible[n,r] for r,route in enumerate(routes) for n in route)):
+            raise ValueError('common seed violates fixed coverage, merging or eligibility')
+        identity = identity_for(routes, directions)
+        lower = max(_oriented_route_cost(r,d,workspace.travel,workspace.processing)
+                    for r,d in zip(routes,directions))
+        encoded = [2*r+d for r,d in zip(routes,directions)]
+        individual = _NumericIndividual(routes, workspace.initial_selected.copy(),
+            float(common_seed.schedule.cmax), float(lower), identity,
+            _numeric_edges(encoded,2*len(workspace.processing)), directions)
+        initial_unique[identity] = individual
+        initial_feasible = 1
+        evaluator.evaluate(common_seed.solution, source='HGA_REVISED_COMMON_NATIVE_SEED',
+                           native_schedule=common_seed.schedule)
+        evaluator.tcp_diagnostics['supplied_seed_population'] = 1
     initialization_attempts = (revised_initial_tcp_evaluation_budget if tcp_feedback is False and revised else
                                10 * settings.mu if revised else settings.mu)
+    if common_seed is not None:
+        initialization_attempts = 0
     if initialization_attempts is None:
         raise ValueError('feedback-off requires the paired historical initialization TCP budget')
     for index in range(initialization_attempts):
@@ -3552,7 +3589,8 @@ def _run_hga_oriented_native(parents, config, settings, *, seed, scope, checkpoi
         iterations=iterations, initialization_time=initialization_time,
         termination_reason='TIME_LIMIT' if evaluator.expired else 'ITERATION_LIMIT',
         initial_candidate=initial_candidate, initial_reference_calls=initial_calls,
-        diagnostics=(('spatially guided shortest-route initialization; one route-only M1-M6 scan per child; '
+        diagnostics=((('supplied native single-seed population; ' if common_seed is not None else
+                       'spatially guided shortest-route initialization; ') + 'one route-only M1-M6 scan per child; '
                       f'one search S3a evaluation per {revised_schedule_batch_size} complete offspring',) if revised else (
             'explicit oriented genes; complete route-cycle M1-M6 VND; native coordinated population selection',
             ('qualified route-cost proposals checked by shared TCP kernel; final native arrays reused'
@@ -3601,11 +3639,13 @@ def run_adapted_hga(
         raise ValueError('the teacher observer records the evaluated HGA-Revised-K5 candidates')
     if init_mode == 'revised':
         if (fixed_taskset is None or not scientific_config.tcp_constraints or certify
-                or common_seed is not None or vnd_observer is not None
+                or vnd_observer is not None
                 or candidate_evaluator is not priority_schedule
                 or any(cap is not None for cap in (hga_config.vnd_max_passes,
                     hga_config.vnd_candidate_cap, hga_config.vnd_tcp_candidate_cap))):
             raise ValueError('HGA-Revised requires fixed TCP tasks, the native scheduler and unbounded VND')
+        if common_seed is not None and not revised_tcp_feedback:
+            raise ValueError('native common-seed search requires TCP population feedback')
         method_id = {5: REVISED_K5_METHOD_ID, 10: REVISED_K10_METHOD_ID}.get(revised_schedule_batch_size, REVISED_METHOD_ID)
     if init_mode=='tcp_gi' and (fixed_taskset is None or not scientific_config.tcp_constraints
                                or hga_config.vnd_objective!='ROUTE_CYCLE'):
@@ -3622,7 +3662,8 @@ def run_adapted_hga(
             fixed_taskset=fixed_taskset,init_mode=init_mode,initialization_only=initialization_only,
             revised_schedule_batch_size=revised_schedule_batch_size, revised_observer=revised_observer,
             revised_tcp_feedback=revised_tcp_feedback,
-            revised_initial_tcp_evaluation_budget=revised_initial_tcp_evaluation_budget)
+            revised_initial_tcp_evaluation_budget=revised_initial_tcp_evaluation_budget,
+            common_seed=common_seed if init_mode == 'revised' else None)
     if vnd_observer is not None and (hga_config.direction_encoding != 'EXPLICIT'
                                     or hga_config.vnd_objective != 'ROUTE_CYCLE'):
         raise ValueError('teacher observer records the existing explicit route-cycle HGA only')

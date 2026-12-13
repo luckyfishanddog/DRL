@@ -14,8 +14,9 @@ import numpy as np
 from numba import njit
 
 from mrta_baselines.hga import (
-    _oriented_route_cost, _repair_oriented_first,
+    _oriented_route_cost, _repair_oriented_first, _insert_fixed_oriented, _put_oriented,
 )
+from mrta_baselines.wag_vns import _home, _farthest_array, _direction_array
 from mrta_search.per_robot_route_decoder import canonical_jobs
 from mrta_search.traditional_vns import _propose, _route_from_ownership, _state_score
 
@@ -47,6 +48,81 @@ def ownership_of(workspace, routes):
     return owners
 
 
+def numeric_owners(workspace, owners):
+    """Convert graph-ordered GNN ownership to the fixed numeric atom order."""
+    return np.asarray(owners, np.int64)[[workspace.atom_index[int(n)] for n in workspace.numeric.atomic_nodes]]
+
+
+@njit
+def _nearest_directed(jobs, points, home):
+    """Numeric adaptation of WAG nearest_addition, retaining its chosen bits."""
+    pending = np.ones(len(jobs), np.bool_)
+    route, bits = np.empty(len(jobs), np.int64), np.empty(len(jobs), np.int64)
+    point = home.copy()
+    for k in range(len(jobs)):
+        best, selected, chosen_bit = np.inf, -1, 0
+        for i in range(len(jobs)):
+            if not pending[i]:
+                continue
+            node = jobs[i]
+            for bit in range(2):
+                delta = point - points[node, bit]
+                distance = np.dot(delta, delta)
+                if (distance < best or (distance == best and
+                        (selected < 0 or node < jobs[selected] or (node == jobs[selected] and bit < chosen_bit)))):
+                    best, selected, chosen_bit = distance, i, bit
+        route[k], bits[k] = jobs[selected], chosen_bit
+        point = points[route[k], 1 - chosen_bit].copy()
+        pending[selected] = False
+    return route, bits
+
+
+@njit
+def _random_fixed_insertion(nodes, routes, bits, allowed, travel, processing, starts, stops, lookup):
+    """HGA insertion primitive, restricted to the preassigned robot for each job."""
+    for node in nodes:
+        robot, position, bit = _insert_fixed_oriented(
+            node, routes, bits, allowed, travel, processing, starts, stops, lookup, True)
+        if robot < 0:
+            raise ValueError('no legal fixed-owner insertion')
+        _put_oriented(routes, bits, node, bit, robot, position)
+    return routes, bits
+
+
+def construct_fixed_routes(workspace, owners, strategy, *, seed=0):
+    """B/C/D adapt existing WAG/HGA construction; A remains the legacy kernel."""
+    w = workspace.numeric
+    if strategy == 'A':
+        return _route_from_ownership(np.asarray(workspace.atom_nodes), owners, w.eligible, w.travel,
+            w.processing, w.points, w.parameters, w.fixed_starts, w.fixed_stops, w.fixed_lookup)
+    jobs = canonical_jobs(workspace, numeric_owners(workspace, owners))
+    routes = [np.empty(0, np.int64) for _ in range(4)]
+    bits = [np.empty(0, np.int64) for _ in range(4)]
+    if strategy == 'B':
+        for robot in range(4):
+            routes[robot], bits[robot] = _nearest_directed(jobs[robot], w.points, np.array(_home(robot, workspace.config)))
+    elif strategy == 'C':
+        endpoint_x = w.points[:, :, 0].max(axis=1)
+        for robot in range(4):
+            route = _farthest_array(jobs[robot], w.travel, w.processing, endpoint_x)
+            routes[robot] = route
+            if not len(route):
+                continue
+            options = []
+            for first in (0, 1):
+                cost, direction = _direction_array(route, w.travel, w.processing, first)
+                options.append((cost, direction))
+            bits[robot] = min(enumerate(options), key=lambda pair: (pair[1][0], pair[0]))[1][1]
+    elif strategy == 'D':
+        nodes = np.concatenate(jobs)
+        ordered = np.random.default_rng(int(seed)).permutation(nodes)
+        routes, bits = _random_fixed_insertion(ordered, routes, bits, fixed_eligibility(workspace, jobs),
+            w.travel, w.processing, w.fixed_starts, w.fixed_stops, w.fixed_lookup)
+    else:
+        raise ValueError(f'unknown fixed-owner construction strategy: {strategy}')
+    return _repair_oriented_first(routes, bits, w.points, w.travel, w.parameters, len(w.processing))
+
+
 def _surrogate(routes, bits, travel, processing):
     return max(_oriented_route_cost(route, direction, travel, processing)
                for route, direction in zip(routes, bits)) if len(routes) else math.inf
@@ -66,22 +142,38 @@ def _identity(routes, bits):
 
 
 def optimize_fixed_ownership(workspace, owners, *, seed=0, proposals=160, top=8, rounds=3,
-                             tcp_budget=20):
-    """Return baseline and best fixed-ownership route under a native TCP budget."""
+                             tcp_budget=20, initial_state=None):
+    """Optimize fixed owners; an evaluated initial_state uses no starting call.
+
+    Legacy calls retain the original constructor and its one budget unit.
+    With an initial_state, tcp_budget counts only neighborhood evaluations.
+    Actual scheduler calls still come from workspace.evaluations differences.
+    """
     w = workspace.numeric
     atoms = np.asarray(workspace.atom_nodes)
-    baseline_routes, baseline_bits = _route_from_ownership(
-        atoms, owners, w.eligible, w.travel, w.processing, w.points, w.parameters,
-        w.fixed_starts, w.fixed_stops, w.fixed_lookup,
-    )
-    baseline_routes, baseline_bits = _repair_oriented_first(
-        baseline_routes, baseline_bits, w.points, w.travel, w.parameters, len(w.processing))
-    state = workspace.evaluate(baseline_routes, baseline_bits)
+    if initial_state is None:
+        baseline_routes, baseline_bits = _route_from_ownership(
+            atoms, owners, w.eligible, w.travel, w.processing, w.points, w.parameters,
+            w.fixed_starts, w.fixed_stops, w.fixed_lookup,
+        )
+        baseline_routes, baseline_bits = _repair_oriented_first(
+            baseline_routes, baseline_bits, w.points, w.travel, w.parameters, len(w.processing))
+        state = workspace.evaluate(baseline_routes, baseline_bits)
+        calls = 1
+    else:
+        workspace.validate(initial_state.routes, initial_state.bits)
+        if not np.array_equal(ownership_of(workspace, initial_state.routes), numeric_owners(workspace, owners)):
+            raise ValueError('initial route changes fixed GNN ownership')
+        if not any(saved is initial_state for saved in workspace._evaluated.values()):
+            raise ValueError('initial_state must already have been evaluated in this workspace')
+        state = initial_state
+        baseline_routes = [row.copy() for row in state.routes]
+        baseline_bits = [row.copy() for row in state.bits]
+        calls = 0
     baseline = dict(routes=[row.copy() for row in baseline_routes],
                     bits=[row.copy() for row in baseline_bits],
                     cmax=float(state.value) if state.feasible else None,
                     native_code=state.native_code, feasible=state.feasible)
-    calls = 1
     best_state, best_routes, best_bits = state, baseline_routes, baseline_bits
     mask = fixed_eligibility(workspace, baseline_routes)
     _seed_numba(int(seed))
