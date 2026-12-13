@@ -242,7 +242,7 @@ class SharedStateRouteDecoder(nn.Module):
         self.job = nn.Sequential(nn.Linear(JOB_FEATURE_DIM, hidden), nn.ELU(), nn.Linear(hidden, hidden))
         self.robot = nn.Linear(64, hidden)
         self.initial = nn.Linear(2 * hidden, hidden)
-        self.global_state = nn.Sequential(nn.Linear(4 * (2 * hidden + 6), hidden), nn.Tanh())
+        self.global_state = nn.Sequential(nn.Linear(4 * (2 * hidden + 8), hidden), nn.Tanh())
         self.query = nn.Linear(2 * hidden, hidden)
         self.direction = nn.Embedding(2, hidden)
         self.transition = nn.Sequential(nn.Linear(6, 16), nn.ELU(), nn.Linear(16, 1))
@@ -271,7 +271,8 @@ class SharedStateRouteDecoder(nn.Module):
                             difference[..., 0] / self.span[0], difference[..., 1] / self.span[1],
                             same[..., None].expand_as(gap).float(), gap), dim=-1)
 
-    def _global(self, batch, key, local, available, previous, directions):
+    def _global(self, batch, key, local, available, previous, directions,
+                prefix_processing_time, prefix_empty_travel_time):
         count = len(key)
         owned = (batch['owner'][:, None].eq(torch.arange(4, device=key.device)[None, :, None])
                  & batch['job_mask'][:, None])
@@ -288,7 +289,8 @@ class SharedStateRouteDecoder(nn.Module):
         processing = batch['feature'][..., 69]
         work = (remaining * processing[:, None]).sum(-1, keepdim=True)
         geometry = torch.cat((endpoint / scale, directions[..., None].float(), first[..., None].float(),
-                              fraction, work), dim=-1)
+                              fraction, work, prefix_processing_time[..., None],
+                              prefix_empty_travel_time[..., None]), dim=-1)
         return self.global_state(torch.cat((local, pool, geometry), dim=-1).reshape(count, -1))
 
     def rollout(self, batch, *, teacher=False, sample=False, generator=None):
@@ -303,7 +305,12 @@ class SharedStateRouteDecoder(nn.Module):
         previous = torch.full((count, 4), -1, dtype=torch.long, device=key.device)
         direction = torch.zeros_like(previous)
         available = batch['job_mask'].clone()
-        global_state = self._global(batch, key, local, available, previous, direction)
+        # Both prefixes use time_ref, just like remaining processing and the
+        # transition time. These are construction times, without TCP waiting.
+        prefix_processing_time = key.new_zeros((count, 4))
+        prefix_empty_travel_time = key.new_zeros((count, 4))
+        global_state = self._global(batch, key, local, available, previous, direction,
+                                    prefix_processing_time, prefix_empty_travel_time)
         targets, bits, probabilities = [], [], []
         correct = key.new_zeros(())
         jobs_correct = key.new_zeros(())
@@ -337,6 +344,10 @@ class SharedStateRouteDecoder(nn.Module):
             probabilities.append(log_probs.gather(2, choice[..., None]).squeeze(-1) * active)
             targets.append(target)
             bits.append(bit)
+            prefix_processing_time = prefix_processing_time + torch.where(
+                active, batch['feature'][..., 69].gather(1, target), 0.)
+            prefix_empty_travel_time = prefix_empty_travel_time + torch.where(
+                active, relation[rows, robot_ids[None], target, bit, 0], 0.)
             selected = key[rows, target]
             new_local = self.update(torch.cat((selected, self.direction(bit)), dim=-1).reshape(-1, 2 * self.hidden),
                                     local.reshape(-1, self.hidden)).reshape(count, 4, self.hidden)
@@ -347,7 +358,8 @@ class SharedStateRouteDecoder(nn.Module):
             consumed = torch.zeros_like(available, dtype=torch.long)
             consumed.scatter_add_(1, target, active.long())
             available = available & consumed.eq(0)
-            global_state = self._global(batch, key, local, available, previous, direction)
+            global_state = self._global(batch, key, local, available, previous, direction,
+                                        prefix_processing_time, prefix_empty_travel_time)
         total = lengths.sum(-1).clamp_min(1)
         logp = torch.stack(probabilities, dim=-1).sum((1, 2)) / total
         return dict(target=torch.stack(targets, dim=-1), direction=torch.stack(bits, dim=-1),

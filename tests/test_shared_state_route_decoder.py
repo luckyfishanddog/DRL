@@ -107,6 +107,43 @@ def test_future_teacher_direction_does_not_change_previous_round_scores():
     hook.remove()
 
 
+@pytest.mark.parametrize('mode', ['teacher', 'greedy', 'sample'])
+def test_shared_prefix_times_follow_each_robot_actual_route(mode):
+    example, plan = problem((0, 0, 0, 1, 2, 2))
+    example['feature'][:, 69] = np.arange(1, 7, dtype='f') / 10
+    batch = study.collate([(example, plan)])
+    model = SharedStateRouteDecoder(time_ref=2., empty_speed=.2).eval()
+    shared = []
+    hook = model.global_state[0].register_forward_pre_hook(
+        lambda module, args: shared.append(args[0].detach().reshape(1, 4, -1).clone()))
+    with torch.no_grad():
+        result = model.rollout(batch, teacher=mode == 'teacher', sample=mode == 'sample',
+                               generator=torch.Generator().manual_seed(19))
+    hook.remove()
+    processing = np.zeros(4)
+    travel = np.zeros(4)
+    remaining = np.array([example['feature'][example['owner'] == r, 69].sum() for r in range(4)])
+    np.testing.assert_allclose(shared[0][0, :, -2:], 0.)
+    for step, snapshot in enumerate(shared[1:]):
+        for robot in range(4):
+            if step >= int(result['length'][0, robot]):
+                continue
+            job = int(result['target'][0, robot, step])
+            bit = int(result['direction'][0, robot, step])
+            processing[robot] += example['feature'][job, 69]
+            remaining[robot] -= example['feature'][job, 69]
+            if step == 0:
+                travel[robot] += example['home_time'][robot, job, bit] / model.time_ref
+            else:
+                previous = int(result['target'][0, robot, step - 1])
+                previous_bit = int(result['direction'][0, robot, step - 1])
+                delta = example['points'][job, bit] - example['points'][previous, 1 - previous_bit]
+                travel[robot] += np.linalg.norm(delta) / model.empty_speed / model.time_ref
+        np.testing.assert_allclose(snapshot[0, :, -2], processing, atol=1e-6)
+        np.testing.assert_allclose(snapshot[0, :, -1], travel, rtol=1e-6)
+        np.testing.assert_allclose(snapshot[0, :, -3], remaining, atol=1e-6)
+
+
 def test_native_quality_ordering_uses_feasibility_and_real_cmax():
     def plan(job, feasible, value):
         return dict(target=[[job], [], [], []], direction=[[0], [], [], []], feasible=feasible, cmax=value)

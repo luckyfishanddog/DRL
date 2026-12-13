@@ -25,12 +25,16 @@ from mrta_baselines.hga import _repair_oriented_first
 from mrta_baselines.wag_vns import _home
 from mrta_search.gnn_vns_br import FixedWorkspace, initial_assignment_graph
 from mrta_search.per_robot_route_decoder import SharedStateRouteDecoder, canonical_jobs, home_times, job_features
-from mrta_search.traditional_vns import VNS6, _legacy_ownerships, _state_score, _torch_threads, Initialization
+from mrta_search.traditional_vns import (VNS6, _legacy_ownerships, _state_score, _torch_threads,
+                                        _route_from_ownership, Initialization)
 
 
 ROOT = pipeline.ROOT
-OUTPUT = ROOT / 'experiments/gnn_init_vns_k5_shared_state_route'
-MODEL = ROOT / 'models/tcp_event_v1/gnn_init_vns_k5_shared_state_route/route_decoder.pt'
+OUTPUT = ROOT / 'experiments/gnn_init_vns_k5_shared_state_route_gat3'
+MODEL = ROOT / 'models/tcp_event_v1/gnn_init_vns_k5_shared_state_route_gat3/route_decoder.pt'
+ASSIGNMENT_MODEL = ROOT / 'models/selected_cmax_rank.pt'
+DEPTH_RESULTS = ROOT / 'results/tcp_event_v1/gnn_training_depth/depth_confirmation/validation'
+SELECTION_CACHE = OUTPUT / 'selection_baseline.pt'
 TEACHERS = ROOT / 'experiments/gnn_init_vns_k5_cmaxrank_conditioned_route/teachers'
 EPOCHS, REFRESH, BATCH = 24, 4, 8
 METHOD = 'Cmax-Rank + Shared-State Route + TCP Feedback'
@@ -42,11 +46,24 @@ HISTORY_FIELDS = ('epoch', 'train_loss', 'held_loss', 'train_teacher_loss', 'tra
                   'held_token_accuracy', 'held_job_accuracy', 'held_rank_accuracy',
                   'feedback_candidates', 'feedback_tcp_calls', 'held_tcp_calls', 'held_feasible',
                   'held_wins', 'held_ties', 'held_losses', 'held_gained', 'held_lost',
-                  'held_mean_cmax_s', 'epoch_s', 'selected')
+                  'held_mean_cmax_s', 'held_mean_gap_s', 'train_rank_accuracy', 'train_rank_pairs',
+                  'feedback_feasible', 'feedback_conflict', 'feedback_deadlock', 'feedback_numeric_failure',
+                  'epoch_s', 'selected')
+
+
+def assignment_checkpoint():
+    source = pipeline._read_assignment_checkpoint(ASSIGNMENT_MODEL, 3)
+    settings, state = source['settings'], source['state_dict']
+    if (settings.get('objective') != 'cmax_rank' or settings.get('residual_norm') is not True
+            or settings.get('dropout') != .1 or state['task_projection.weight'].shape[0] != 64
+            or any(state[f'layer{i}.source'].shape != (4, 16) for i in range(1, 4))
+            or any(state[f'norm{i}.weight'].shape != (64,) for i in range(1, 4))):
+        raise ValueError('main checkpoint must be Cmax-Rank GAT-3, hidden64, heads4, residual+LayerNorm, dropout0.1')
+    return source
 
 
 def teacher_inputs():
-    source = pipeline._read_assignment_checkpoint(rank.MODEL, 2)
+    source = assignment_checkpoint()
     items = pipeline.load_inputs()
     by_name = {item['name']: item for item in items}
     train_ids = source['settings']['training_layouts']
@@ -91,7 +108,8 @@ def configure_threads():
 def prepare_worker():
     configure_threads()
     global _ASSIGNMENT
-    _ASSIGNMENT = pipeline._load_assignment_model(2, path=rank.MODEL)
+    assignment_checkpoint()
+    _ASSIGNMENT = pipeline._load_assignment_model(3, path=ASSIGNMENT_MODEL)
     _ASSIGNMENT.requires_grad_(False)
 
 
@@ -222,7 +240,7 @@ def ordered_pairs(plans):
     return pairs
 
 
-def loss_batch(model, examples, feedback):
+def loss_batch(model, examples, feedback=None):
     feasible = [e for e in examples if e['teacher']['feasible']]
     if not feasible:
         raise ValueError('supervision batch requires a feasible teacher')
@@ -231,7 +249,7 @@ def loss_batch(model, examples, feedback):
     weights = output['logp'].new_tensor([e['weight'] for e in feasible])
     supervision = -(output['logp'] * weights).sum() / weights.sum()
     route_records, pairs = [], []
-    for e in feasible:
+    for e in feasible if feedback is not None else ():
         plans = [e['baseline'], e['teacher'], *feedback.get(e['key'], [])]
         offset = len(route_records)
         pairs.extend((a + offset, b + offset) for a, b in ordered_pairs(plans))
@@ -244,7 +262,7 @@ def loss_batch(model, examples, feedback):
         gap = probabilities[better] - probabilities[worse]
         ranking = F.softplus(.1 - gap).mean()
         correct = int(gap.detach().gt(0).sum())
-    return supervision + .1 * ranking, dict(teacher_loss=float(supervision.detach()),
+    return supervision + .5 * ranking, dict(teacher_loss=float(supervision.detach()),
         rank_loss=float(ranking.detach()), correct=int(output['correct']), jobs=int(output['jobs_correct']),
         tokens=int(output['tokens']), rank_correct=correct, rank_pairs=len(pairs))
 
@@ -275,7 +293,8 @@ def epoch(model, examples, feedback, optimizer=None, seed=0):
                 rank_loss=totals['rank_loss'] / len(losses),
                 token_accuracy=totals['correct'] / totals['tokens'],
                 job_accuracy=totals['jobs'] / totals['tokens'],
-                rank_accuracy=totals['rank_correct'] / totals['rank_pairs'] if totals['rank_pairs'] else None)
+                rank_accuracy=totals['rank_correct'] / totals['rank_pairs'] if totals['rank_pairs'] else None,
+                rank_pairs=totals['rank_pairs'])
 
 
 def repaired_plan(workspace, example, decoded, index=0):
@@ -320,6 +339,8 @@ def feedback_layout(job):
             # with gradients. Its recorded TCP score belongs to these same genes.
             plan = route_record(workspace, e, routes, bits, state.feasible,
                                 state.value if state.feasible else None)
+            plan.update(status=state.status.value, native_code=state.native_code,
+                        source='sample' if stochastic else 'greedy')
             plans.append(plan)
         generated[e['key']] = plans
         held.append((plans[0], e['baseline']))
@@ -351,13 +372,85 @@ def held_metrics(chosen):
                 held_losses=sum(a > b + 1e-8 for a, b in both),
                 held_gained=sum(a['feasible'] and not b['feasible'] for a, b in chosen),
                 held_lost=sum(b['feasible'] and not a['feasible'] for a, b in chosen),
+                held_mean_gap_s=mean(a - b for a, b in both) if both else None,
                 held_mean_cmax_s=mean(a['cmax'] for a, _ in chosen if a['feasible'])
                     if any(a['feasible'] for a, _ in chosen) else None)
 
 
 def checkpoint_key(metrics):
     return (metrics['held_feasible'], metrics['held_wins'] - metrics['held_losses'] +
-            metrics['held_gained'] - metrics['held_lost'], -(metrics['held_mean_cmax_s'] or math.inf))
+            metrics['held_gained'] - metrics['held_lost'],
+            -metrics['held_mean_gap_s'] if metrics['held_mean_gap_s'] is not None else -math.inf)
+
+
+def selection_baseline_job(item):
+    workspace = FixedWorkspace(item['taskset'], pipeline.CONFIG, normalization=_ASSIGNMENT.normalization)
+    layout = layout_features(workspace, _ASSIGNMENT)
+    with torch.inference_mode():
+        probabilities = _ASSIGNMENT(initial_assignment_graph(workspace)).softmax(1).numpy()
+    w = workspace.numeric
+    candidates = []
+    for _, owners in _legacy_ownerships(probabilities, pipeline.SEED):
+        example = ownership_features(workspace, owners, layout)
+        # This existing constructor already finishes with _repair_oriented_first.
+        routes, bits = _route_from_ownership(np.asarray(workspace.atom_nodes), owners, w.eligible,
+            w.travel, w.processing, w.points, w.parameters, w.fixed_starts, w.fixed_stops, w.fixed_lookup)
+        state = workspace.evaluate(routes, bits)
+        plan = route_record(workspace, example, routes, bits, state.feasible, state.value if state.feasible else None)
+        plan.update(status=state.status.value, native_code=state.native_code)
+        candidates.append(dict(owners=owners.tolist(), baseline=plan))
+    return item['name'], dict(candidates=candidates, tcp_calls=workspace.evaluations)
+
+
+def selection_baselines(items, workers):
+    cache = torch.load(SELECTION_CACHE, map_location='cpu', weights_only=True) if SELECTION_CACHE.exists() else {}
+    pending = [item for item in items if item['name'] not in cache]
+    def save(result):
+        name, record = result
+        cache[name] = record
+        pipeline._save_assignment_checkpoint(SELECTION_CACHE, cache)
+        print('SHARED_SELECTION_BASELINE', len(cache), '/', len(items), flush=True)
+    pipeline._run_assignment_jobs(pending, set(), workers, prepare_worker, selection_baseline_job, save)
+    return cache
+
+
+def selection_job(job):
+    item, cached = job
+    workspace = FixedWorkspace(item['taskset'], pipeline.CONFIG, normalization=_ASSIGNMENT.normalization)
+    layout = layout_features(workspace, _ASSIGNMENT)
+    plans, rank_correct, rank_pairs = [], 0, 0
+    # The cached owners came from the SAME GAT-3 16-candidate generator/seed.
+    for candidate in cached['candidates']:
+        example = ownership_features(workspace, np.asarray(candidate['owners'], np.int64), layout)
+        baseline = candidate['baseline']
+        with torch.inference_mode():
+            decoded = _DECODER.rollout(collate([(example, baseline)]))
+        routes, bits = repaired_plan(workspace, example, decoded)
+        state = workspace.evaluate(routes, bits)
+        plan = route_record(workspace, example, routes, bits, state.feasible, state.value if state.feasible else None)
+        plan.update(status=state.status.value, native_code=state.native_code)
+        pairs = ordered_pairs([plan, baseline])
+        if pairs:
+            with torch.inference_mode():
+                logp = _DECODER(collate([(example, plan), (example, baseline)]))['logp']
+            rank_correct += sum(int(logp[a] > logp[b]) for a, b in pairs)
+            rank_pairs += len(pairs)
+        plans.append(plan)
+    best = min(plans, key=lambda p: (not p['feasible'], p['cmax'] if p['feasible'] else math.inf))
+    baseline = min((c['baseline'] for c in cached['candidates']),
+                   key=lambda p: (not p['feasible'], p['cmax'] if p['feasible'] else math.inf))
+    return dict(layout_id=item['name'], plans=plans, best=best, baseline=baseline,
+                tcp_calls=workspace.evaluations, rank_correct=rank_correct, rank_pairs=rank_pairs)
+
+
+def select_checkpoint(items, cache, settings, model, workers):
+    results = parallel_layouts([(item, cache[item['name']]) for item in items], workers,
+        feedback_worker, selection_job, (settings, {k: v.detach().cpu() for k, v in model.state_dict().items()}))
+    metrics = held_metrics([(r['best'], r['baseline']) for r in results])
+    pairs = sum(r['rank_pairs'] for r in results)
+    metrics.update(held_tcp_calls=sum(r['tcp_calls'] for r in results),
+                   held_rank_accuracy=sum(r['rank_correct'] for r in results) / pairs if pairs else None)
+    return metrics, results
 
 
 def write_history(checkpoint):
@@ -377,7 +470,8 @@ def train(workers, train_threads):
     model_settings = dict(hidden=64, time_ref=norm['time_ref'], empty_speed=pipeline.CONFIG.empty_speed,
                           span=(20., 12.))
     settings = dict(model=model_settings, epochs=EPOCHS, feedback_every=REFRESH, feedback_candidates=2,
-                    seed=pipeline.TRAINING_SEED, learning_rate=3e-4, rank_weight=.1, rank_margin=.1,
+                    seed=pipeline.TRAINING_SEED, learning_rate=3e-4, rank_weight=.5, rank_margin=.1,
+                    assignment_model='models/selected_cmax_rank.pt', gat_layers=3,
                     training_layouts=split['training_layouts'], held_train_layouts=split['held_train_layouts'],
                     selection_layouts=held_ids, **pipeline.dispatch_metadata())
     checkpoint = torch.load(MODEL, map_location='cpu', weights_only=True) if MODEL.exists() else None
@@ -386,6 +480,8 @@ def train(workers, train_threads):
     if checkpoint is not None and len(checkpoint['history']) == EPOCHS:
         write_history(checkpoint)
         return
+    selection_items = [items[name] for name in held_ids]
+    baselines = selection_baselines(selection_items, workers)
     ordered = split['training_layouts'] + split['held_train_layouts']
     data = parallel_layouts([(items[name], rows[name]) for name in ordered], workers, prepare_worker, prepare_layout)
     # Workers return in completion order. Join by layout ID so none of the
@@ -397,28 +493,27 @@ def train(workers, train_threads):
     model = SharedStateRouteDecoder(**model_settings)
     optimizer = torch.optim.Adam(model.parameters(), lr=3e-4)
     history, feedback, best_key, best_state, selected = [], {}, None, None, 0
+    selection_history = {}
     if checkpoint is not None:
         model.load_state_dict(checkpoint['last_state'])
         optimizer.load_state_dict(checkpoint['optimizer_state'])
         history, feedback = checkpoint['history'], checkpoint['feedback']
         best_key, best_state, selected = checkpoint['best_key'], checkpoint['best_state'], checkpoint['selected_epoch']
+        selection_history = checkpoint['selection_history']
     for step in range(len(history) + 1, EPOCHS + 1):
         start = time.perf_counter()
         calls, metrics = Counter(), {}
         # Epochs 1-4 pretrain from teachers. Each later block optimizes the
         # previous refresh's actual generated routes and their TCP outcomes.
         with _torch_threads(pipeline.base.resource_info(train_threads)['cpu_workers']):
-            fitting = epoch(model, training, feedback, optimizer, pipeline.TRAINING_SEED + step)
-            evaluation = epoch(model, held, {}, seed=pipeline.TRAINING_SEED)
+            fitting = epoch(model, training, feedback if step > 4 else None, optimizer, pipeline.TRAINING_SEED + step)
+            evaluation = epoch(model, held, None, seed=pipeline.TRAINING_SEED)
         if step % REFRESH == 0:
             model.eval()
             if step < EPOCHS:
                 feedback, calls, _ = refresh_feedback([items[n] for n in split['training_layouts']], rows,
                                                       model_settings, model, workers, step, True)
-            _, held_calls, chosen = refresh_feedback([items[n] for n in held_ids], rows, model_settings,
-                                                      model, workers, 0, False)
-            metrics = held_metrics(chosen)
-            metrics['held_tcp_calls'] = held_calls['tcp_calls']
+            metrics, selection_history[step] = select_checkpoint(selection_items, baselines, model_settings, model, workers)
             key = (*checkpoint_key(metrics), -evaluation['loss'])
             if best_key is None or key > tuple(best_key):
                 best_key, selected = key, step
@@ -426,12 +521,15 @@ def train(workers, train_threads):
         row = dict(epoch=step, train_loss=fitting['loss'], held_loss=evaluation['loss'],
                    train_teacher_loss=fitting['teacher_loss'], train_rank_loss=fitting['rank_loss'],
                    held_token_accuracy=evaluation['token_accuracy'], held_job_accuracy=evaluation['job_accuracy'],
-                   held_rank_accuracy=evaluation['rank_accuracy'], feedback_candidates=calls['generated'],
+                   train_rank_accuracy=fitting['rank_accuracy'], train_rank_pairs=fitting['rank_pairs'],
+                   feedback_candidates=calls['generated'], feedback_feasible=calls['FEASIBLE'],
+                   feedback_conflict=calls['INFEASIBLE'], feedback_deadlock=calls['DEADLOCK'],
+                   feedback_numeric_failure=calls['NUMERIC_FAILURE'],
                    feedback_tcp_calls=calls['tcp_calls'], epoch_s=time.perf_counter() - start, **metrics)
         history.append(row)
         checkpoint = dict(settings=settings, history=history, selected_epoch=selected, best_key=best_key,
                           best_state=best_state, last_state=model.state_dict(), optimizer_state=optimizer.state_dict(),
-                          feedback=feedback, teacher_stats=stats)
+                          feedback=feedback, teacher_stats=stats, selection_history=selection_history)
         pipeline._save_assignment_checkpoint(MODEL, checkpoint)
         write_history(checkpoint)
         print('SHARED_EPOCH', json.dumps(row), flush=True)
@@ -439,6 +537,10 @@ def train(workers, train_threads):
 
 def load_model():
     checkpoint = torch.load(MODEL, map_location='cpu', weights_only=True)
+    if (checkpoint['settings'].get('gat_layers') != 3
+            or checkpoint['settings'].get('assignment_model') != 'models/selected_cmax_rank.pt'
+            or checkpoint['settings'].get('rank_weight') != .5):
+        raise ValueError('route checkpoint is not the GAT-3 Cmax-Rank experiment')
     if len(checkpoint['history']) != EPOCHS or checkpoint['best_state'] is None:
         raise ValueError('initialization validation requires the completed 24-epoch training')
     model = SharedStateRouteDecoder(**checkpoint['settings']['model'])
@@ -479,12 +581,15 @@ def initialization_job(item):
         workspace = FixedWorkspace(item['taskset'], pipeline.CONFIG, normalization=_ASSIGNMENT.normalization)
         initial = initial_state(workspace)
         state = initial.state
-        counts = Counter(saved.native_code for saved in workspace._evaluated.values())
+        numeric_failures = sum(saved.status.value == 'NUMERIC_FAILURE' for saved in workspace._evaluated.values())
         row.update(status=state.status.value, native_code=state.native_code,
                    initial_cmax_s=state.value if state.feasible else None, initialization_s=initial.seconds,
                    candidates=initial.candidates, tcp_evaluations=initial.evaluations,
-                   feasible_candidates=counts[0], conflict_candidates=counts[1], deadlock_candidates=counts[2],
-                   numeric_failure_candidates=counts[4], routes=json.dumps([[workspace.numeric.ids[j] for j in lane]
+                   feasible_candidates=sum(saved.feasible for saved in workspace._evaluated.values()),
+                   conflict_candidates=sum(saved.native_code == 1 and saved.status.value != 'NUMERIC_FAILURE'
+                                           for saved in workspace._evaluated.values()),
+                   deadlock_candidates=sum(saved.status.value == 'DEADLOCK' for saved in workspace._evaluated.values()),
+                   numeric_failure_candidates=numeric_failures, routes=json.dumps([[workspace.numeric.ids[j] for j in lane]
                        for lane in state.routes]), directions=json.dumps([lane.tolist() for lane in state.bits]), error='')
     except Exception as error:
         row['error'] = repr(error)
@@ -498,6 +603,7 @@ def read_initial(items):
 
 
 def validate_initial(workers):
+    load_model()
     items = pipeline.validation_inputs()
     saved = read_initial(items)
     environment = pipeline.experiment.json_text(pipeline.base.resource_info(workers))
@@ -519,7 +625,11 @@ def initial_groups(items):
         viable = row['status'] == 'FEASIBLE'
         new[name] = {**row, 'initial_feasible': int(viable), 'initial_cmax_s':
                      float(row['initial_cmax_s']) if viable else None}
-    return {'new': new, 'rank': rank.read_validation(items), 'original': comparison.read_gnn(items),
+    return {'new': new, 'rank': rank.read_validation(items, directory=DEPTH_RESULTS,
+                name='cmax_rank_resln_gat3_seed20261126', gat_layers=3),
+            'assignment': rank.read_validation(items, directory=DEPTH_RESULTS,
+                name='assignment_resln_gat3_seed20261126', gat_layers=3),
+            'original': comparison.read_gnn(items),
             'hga': comparison.read_hga(items)}
 
 
@@ -532,11 +642,11 @@ def initialization_improved(items):
     baseline = [r['initial_cmax_s'] for r in reference.values() if r['initial_feasible']]
     paired = comparison.paired_stats(new, reference, list(new), 'initial')
     return bool(values and len(values) >= len(baseline) and paired['wins'] - paired['losses'] >= 25
-                and mean(values) < mean(baseline))
+                and paired['mean_gap'] is not None and paired['mean_gap'] < 0)
 
 
 def vns_job(item):
-    row = dict(split='validation', **comparison.layout_key(item), gat_layers=2, seed=pipeline.SEED,
+    row = dict(split='validation', **comparison.layout_key(item), gat_layers=3, seed=pipeline.SEED,
                evaluation_policy=pipeline.SCOPE.reference_scheduler_policy_id)
     try:
         workspace = FixedWorkspace(item['taskset'], pipeline.CONFIG, normalization=_ASSIGNMENT.normalization)
@@ -555,23 +665,24 @@ def validate_vns(workers):
     if not initialization_improved(items):
         print('SHARED_INITIAL_NOT_IMPROVED: VNS-6 skipped', flush=True)
         return
-    done = rank.read_validation(items, directory=OUTPUT)
+    done = rank.read_validation(items, directory=OUTPUT, gat_layers=3)
     environment = pipeline.experiment.json_text(pipeline.base.resource_info(workers))
     def save(row):
         row['runtime_environment'] = environment
         pipeline.experiment.append_row('validation', row, directory=OUTPUT,
-                                       fieldnames=rank.VALIDATION_FIELDS, allow_shards=True)
+                                       fieldnames=rank.VALIDATION_FIELDS)
         print('SHARED_VNS', row['layout_id'], row.get('error', ''), flush=True)
     pipeline._run_assignment_jobs([i for i in items if i['name'] not in done], set(), workers,
                                   validation_worker, vns_job, save)
-    if len(rank.read_validation(items, directory=OUTPUT)) != 500:
+    if len(rank.read_validation(items, directory=OUTPUT, gat_layers=3)) != 500:
         raise RuntimeError('VNS-6 validation has unfinished layouts')
 
 
 def summarize():
     items = pipeline.validation_inputs()
     groups = initial_groups(items)
-    names = dict(new=METHOD, rank='Cmax-Rank GNN', original='原始 GNN', hga='HGA-Revised-K5')
+    names = dict(new=METHOD, rank='三层 Cmax-Rank', assignment='三层 AssignmentGAT（Assignment目标）',
+                 original='原始 GNN', hga='HGA-Revised-K5')
     complete = len(groups['new']) == 500
     lines = ['# 固定归属四机器人共享状态路线解码', '', f"初始化完成 {len(groups['new'])}/500 组。",
              'Cmax 与耗时单位均为秒。训练使用既有 TRAIN 内部 2700/300 划分，检查点使用固定 60 组分层留出排样。', '',
@@ -582,16 +693,18 @@ def summarize():
         lines.append(f'| {names[name]} | {len(values)}/{len(rows)} | {comparison.mean_median(values)} | '
                      f'{comparison.fmt(mean(times) if times else None)} |')
     if complete:
-        lines += ['', '| 初始化对照 | 共同可行 | 胜 / 平 / 负 | 平均差（新减对照） |', '|---|---:|---:|---:|']
-        for name in ('rank', 'original', 'hga'):
+        lines += ['', '| 初始化对照 | 共同可行 | 胜 / 平 / 负 | 配对胜率 | 新 / 对照独有可行 | 平均差（新减对照） |',
+                  '|---|---:|---:|---:|---:|---:|']
+        for name in ('rank', 'assignment', 'original', 'hga'):
             result = comparison.paired_stats(groups['new'], groups[name], list(groups['new']), 'initial')
             lines.append(f"| {names[name]} | {result['both']} | {result['wins']} / {result['ties']} / "
-                         f"{result['losses']} | {comparison.fmt(result['mean_gap'])} |")
+                         f"{result['losses']} | {result['wins'] / result['both'] if result['both'] else 0:.2%} | "
+                         f"{result['gnn_only']} / {result['hga_only']} | {comparison.fmt(result['mean_gap'])} |")
         counts = {key: sum(int(r[key]) for r in groups['new'].values()) for key in
                   ('tcp_evaluations', 'feasible_candidates', 'conflict_candidates', 'deadlock_candidates',
                    'numeric_failure_candidates')}
         lines += ['', '完整候选 TCP 统计', '', '```json', json.dumps(counts, ensure_ascii=False), '```']
-    final = rank.read_validation(items, directory=OUTPUT)
+    final = rank.read_validation(items, directory=OUTPUT, gat_layers=3)
     improved = initialization_improved(items) if complete else False
     if final:
         lines += ['', '| 方法 | 最终可行数 | 最终 Cmax 均值 / 中位数 | 搜索均时 | 总均时 |', '|---|---:|---:|---:|---:|']
@@ -599,10 +712,10 @@ def summarize():
             values = [r['final_cmax_s'] for r in rows.values() if r['final_feasible']]
             lines.append(f'| {names[name]} | {len(values)}/{len(rows)} | {comparison.mean_median(values)} | '
                          f"{mean(r['search_s'] for r in rows.values()):.2f} | {mean(r['total_s'] for r in rows.values()):.2f} |")
-        for name in ('rank', 'original', 'hga'):
+        for name in ('rank', 'assignment', 'original', 'hga'):
             p = comparison.paired_stats(final, groups[name], list(final), 'final')
             lines.append(f"最终相对 {names[name]}，共同可行 {p['both']} 组，胜/平/负 {p['wins']}/{p['ties']}/{p['losses']}，"
-                         f"胜率 {p['wins'] / p['both']:.2%}，平均差 {comparison.fmt(p['mean_gap'])}。")
+                         f"胜率 {p['wins'] / p['both'] if p['both'] else 0:.2%}，平均差 {comparison.fmt(p['mean_gap'])}。")
         gains = [r['initial_cmax_s'] - r['final_cmax_s'] for r in final.values()
                  if r['initial_feasible'] and r['final_feasible']]
         lines.append(f'VNS-6 在初末均可行排样上的平均改善为 {comparison.fmt(mean(gains) if gains else None)}。')
@@ -620,21 +733,41 @@ def summarize():
             if first:
                 lines.append(f"固定 60 组留出检查中，首个检查点可行数 {first['held_feasible']}，"
                              f"选中检查点可行数 {record['held_feasible']}。")
+            selected_routes = ck['selection_history'][ck['selected_epoch']]
+            statuses = Counter(p['status'] for result in selected_routes for p in result['plans'])
+            lines.append('选中轮 GAT-3 实际归属候选的 TCP 状态：' + json.dumps(dict(statuses), ensure_ascii=False) + '。')
+            lines.append('共享状态使用上一同步轮的四机器人前缀；累计加工与空走时间使用 time_ref，'
+                         '与剩余加工负载一起输入。未加入估计 TCP 等待时间。'
+                         '当前实验没有单独消融，不能从一次整体结果独立归因共享状态或累计时间特征的贡献。')
+        lines += ['', '| 轮次 | 训练路线偏好准确率 | GAT-3 留出路线偏好准确率 | 留出可行 | 配对胜/平/负 | 配对 Cmax 差 |',
+                  '|---|---:|---:|---:|---:|---:|']
+        for r in ck['history']:
+            if r.get('held_feasible') is not None:
+                lines.append(f"| {r['epoch']} | {comparison.fmt(r['train_rank_accuracy'])} | "
+                             f"{comparison.fmt(r['held_rank_accuracy'])} | {r['held_feasible']}/60 | "
+                             f"{r['held_wins']}/{r['held_ties']}/{r['held_losses']} | "
+                             f"{comparison.fmt(r['held_mean_gap_s'])} |")
         refreshed = [r for r in ck['history'] if r['feedback_candidates']]
         lines.append(f"模型完整路线反馈累计调用 TCP {sum(r['feedback_tcp_calls'] for r in refreshed)} 次。"
                      '教师和基线的保存分数被直接复用。排序概率在修复后的完整路线重新计算，编码器使用冻结的 Cmax-Rank 特征。')
+        if SELECTION_CACHE.exists():
+            cache = torch.load(SELECTION_CACHE, map_location='cpu', weights_only=True)
+            lines.append(f"60 组原构造器缓存调用 TCP {sum(r['tcp_calls'] for r in cache.values())} 次；"
+                         f"六次检查点的新解码路线累计调用 TCP {sum(r.get('held_tcp_calls', 0) for r in ck['history'])} 次。")
         if complete and not improved:
             lines.append('完整 VALIDATION 的初始化质量未达到要求。应结合上面的焊缝选择、方向准确率、'
                          '固定留出 TCP 可行数及独立验证可行率判断错误来源。'
                          '本实验同时引入共享状态和 TCP 反馈，单次结果无法独立归因二者的效果。'
                          '即使教师前缀模仿改善，自主生成的完整路线仍需以真实 TCP 结果判断泛化。')
+    else:
+        lines += ['', 'GAT-3 路线解码器尚未开始训练；当前没有正式新模型结果。']
     keep = False
     if complete and improved and len(final) == 500:
         p = comparison.paired_stats(final, groups['rank'], list(final), 'final')
         keep = (sum(r['final_feasible'] for r in final.values()) >=
                 sum(r['final_feasible'] for r in groups['rank'].values()) and p['mean_gap'] is not None
                 and p['mean_gap'] < 0 and p['wins'] > p['losses'])
-    lines += ['', '初始化要求可行数不降低、配对胜减负至少 25 组且均值降低。',
+    lines += ['', '初始化要求可行数不降低、配对胜减负至少 25 组且共同可行的平均配对 Cmax 差小于 0。',
               '初始化达到要求，进入原预算 VNS-6。' if improved else
               '初始化尚未达到要求，VNS-6 保持停止。',
               '保留判断等待完整验证结果。' if not complete or (improved and len(final) < 500) else
@@ -648,9 +781,18 @@ def summarize():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--stage', choices=('status', 'train', 'initial', 'vns', 'summary', 'all'), default='all')
-    parser.add_argument('--workers', type=int, default=56)
+    parser.add_argument('--workers', type=int, default=24)
     parser.add_argument('--train-threads', type=int, default=4)
     args = parser.parse_args()
+    if not 1 <= args.workers <= 24 or not 1 <= args.train_threads <= 4:
+        parser.error('workers must be 1..24; train-threads must be 1..4')
+    source = assignment_checkpoint()
+    prepare_worker()
+    print('SHARED_ASSIGNMENT', json.dumps(dict(path=str(ASSIGNMENT_MODEL), objective='cmax_rank',
+        gat_layers=_ASSIGNMENT.gat_layers, hidden=_ASSIGNMENT.task_projection.out_features,
+        heads=_ASSIGNMENT.layer1.heads, residual=_ASSIGNMENT.residual_norm,
+        layer_norm=all(isinstance(getattr(_ASSIGNMENT, f'norm{i}'), torch.nn.LayerNorm) for i in range(1, 4)),
+        normalization=source['settings']['normalization'], dropout=_ASSIGNMENT.residual_dropout.p)), flush=True)
     pipeline.base.cpu_limit(args.workers)
     pipeline.base.cpu_limit(args.train_threads)
     if args.stage == 'status':

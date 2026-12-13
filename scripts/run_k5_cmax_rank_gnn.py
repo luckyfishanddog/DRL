@@ -243,14 +243,14 @@ def train_model(workers, train_threads):
           str(MODEL), flush=True)
 
 
-def read_validation(items, *, directory=None):
+def read_validation(items, *, directory=None, name="validation", gat_layers=2):
     by_id = {item["name"]: item for item in items}
     rows = {}
-    for saved in pipeline.experiment.read_rows("validation", directory=OUTPUT if directory is None else directory):
+    for saved in pipeline.experiment.read_rows(name, directory=OUTPUT if directory is None else directory):
         name = saved["layout_id"]
         if (saved["error"] or name not in by_id or not comparison.matching_layout(saved, by_id[name])
                 or saved["split"] != "validation" or saved["seed"] != str(pipeline.SEED)
-                or saved["gat_layers"] != "2" or saved["evaluation_policy"] != pipeline.SCOPE.reference_scheduler_policy_id
+                or saved["gat_layers"] != str(gat_layers) or saved["evaluation_policy"] != pipeline.SCOPE.reference_scheduler_policy_id
                 or not pipeline._complete_assignment_vns6(saved)):
             continue
         row = {key: saved[key] for key in (*comparison.KEYS, "runtime_environment")}
