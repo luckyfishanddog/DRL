@@ -17,7 +17,7 @@ import torch
 from mrta_baselines.common import tcp_operation_progress
 from mrta_baselines.hga import (
     _insert_fixed_oriented, _materialize_directions, _materialize_segments,
-    _merge_fixed_arrays, _move_segments, _put_oriented, _repair_oriented_first,
+    _merge_fixed_arrays, _move_segments, _oriented_route_cost, _put_oriented, _repair_oriented_first,
 )
 from mrta_baselines.wag_vns import _home
 from mrta_reference.model import ScheduleStatus, TCP_SCIENTIFIC_CONFIG_V1
@@ -114,6 +114,9 @@ class VNSResult:
     convergence: tuple[float | None, ...]
     seconds: float
     tcp_outcomes: tuple[int, int, int, int] = field(default=(0, 0, 0, 0), kw_only=True)
+    iterations: int = field(default=0, kw_only=True)
+    screened_candidates: int = field(default=0, kw_only=True)
+    discarded_candidates: int = field(default=0, kw_only=True)
 
 
 @njit
@@ -610,6 +613,34 @@ def _novel_move(routes, bits, operator, eligible, starts, stops, lookup, seen, w
 
 
 @njit
+def _screened_move(routes, bits, operator, eligible, starts, stops, lookup, seen, widths,
+                   slot, batch_size, travel, processing):
+    """Choose one same-neighborhood proposal, without any TCP dispatch.
+
+    The proxy is the existing maximum oriented route time (processing plus
+    inter-job empty travel), with no invented TCP waits or home approach.
+    The caller discards incomplete K=5 batches without a TCP call.
+    """
+    chosen_routes, chosen_bits, count = routes, bits, 0
+    minimum = math.inf
+    for offset in range(batch_size):
+        found, proposed, directions = _novel_move(
+            routes, bits, operator, eligible, starts, stops, lookup, seen, widths, slot + offset)
+        if not found:
+            break
+        count += 1
+        # K=1 keeps the original proposal and random-number stream exactly.
+        proxy = 0.
+        if batch_size > 1:
+            for robot in range(4):
+                proxy = max(proxy, _oriented_route_cost(
+                    proposed[robot], directions[robot], travel, processing))
+        if count == 1 or proxy < minimum:
+            chosen_routes, chosen_bits, minimum = proposed, directions, proxy
+    return count > 0, chosen_routes, chosen_bits, count
+
+
+@njit
 def _dispatch(routes, bits, points, processing, parameters, code):
     value, operations, completion = tcp_fixed_arrays(routes, bits, points, processing, parameters, code)
     return routes, bits, value, int(code[0]), operations, completion
@@ -617,22 +648,33 @@ def _dispatch(routes, bits, points, processing, parameters, code):
 
 @njit
 def _search(initial, operators, seed, rounds, budget, checkpoints, eligible, points, processing,
-            parameters, starts, stops, lookup):
+            parameters, starts, stops, lookup, travel, tcp_batch_size):
     np.random.seed(seed)
-    seen = np.empty((budget + 1, lookup.shape[0] + 4), np.int64)
-    widths = np.zeros(budget + 1, np.int64)
+    seen = np.empty((budget * tcp_batch_size + 1, lookup.shape[0] + 4), np.int64)
+    widths = np.zeros(budget * tcp_batch_size + 1, np.int64)
     code = np.empty(1, np.int64)
     outcomes = np.zeros(4, np.int64)  # feasible, initial conflict, deadlock, numeric failure
     trace = np.full(len(checkpoints), np.nan)
     best = (list(initial[0]), list(initial[1]), initial[2], initial[3], list(initial[4]), initial[5])
     best_score = _score(best[2], best[3], best[4], best[0])
     evaluations, shake_index, checkpoint = 0, 0, 0
-    per_neighborhood = (budget - 1 + len(operators) - 1) // len(operators)
+    screened_candidates, iteration, idle = 0, 0, 0
+    screened_mode = tcp_batch_size > 1
+    per_neighborhood = 1 if screened_mode else (budget - 1 + len(operators) - 1) // len(operators)
 
-    for iteration in range(1, rounds + 1):
+    # Historical mode counts outer VNS cycles. K5 instead has a single global
+    # valid-proposal budget, just as HGA-K5 counts offspring before batching.
+    while ((not screened_mode and iteration < rounds) or
+           (screened_mode and screened_candidates < rounds and evaluations < budget)):
+        iteration += 1
+        before = screened_candidates
+        available = min(tcp_batch_size, rounds - screened_candidates) if screened_mode else 1
         _remember_candidate(best[0], best[1], seen, widths, 0)
-        found, routes, bits = _novel_move(best[0], best[1], operators[shake_index],
-            eligible, starts, stops, lookup, seen, widths, 1)
+        found, routes, bits, proposed = _screened_move(best[0], best[1], operators[shake_index],
+            eligible, starts, stops, lookup, seen, widths, 1, available, travel, processing)
+        cursor = 1 + proposed
+        screened_candidates += proposed
+        found = found and proposed == tcp_batch_size
         used = 0
         if found:
             local = _dispatch(routes, bits, points, processing, parameters, code)
@@ -640,12 +682,17 @@ def _search(initial, operators, seed, rounds, budget, checkpoints, eligible, poi
             outcomes[status if 0 <= status <= 2 else 3] += 1
             local_score = _score(local[2], local[3], local[4], local[0])
             used, neighborhood = 1, 0
-            while neighborhood < len(operators) and used < budget:
+            remaining_calls = budget - evaluations if screened_mode else budget
+            while (neighborhood < len(operators) and used < remaining_calls
+                   and (not screened_mode or screened_candidates < rounds)):
                 improved, improvement, score = False, local, local_score
-                for _ in range(min(per_neighborhood, budget - used)):
-                    found, routes, bits = _novel_move(local[0], local[1], operators[neighborhood],
-                        eligible, starts, stops, lookup, seen, widths, used + 1)
-                    if not found:
+                for _ in range(min(per_neighborhood, remaining_calls - used)):
+                    available = min(tcp_batch_size, rounds-screened_candidates) if screened_mode else 1
+                    found, routes, bits, proposed = _screened_move(local[0], local[1], operators[neighborhood],
+                        eligible, starts, stops, lookup, seen, widths, cursor, available, travel, processing)
+                    cursor += proposed
+                    screened_candidates += proposed
+                    if not found or proposed != tcp_batch_size:
                         break
                     candidate = _dispatch(routes, bits, points, processing, parameters, code)
                     status = candidate[3]
@@ -662,23 +709,45 @@ def _search(initial, operators, seed, rounds, budget, checkpoints, eligible, poi
                 best, best_score, shake_index = local, local_score, -1
         evaluations += used
         shake_index = (shake_index + 1) % len(operators)
+        idle = idle + 1 if screened_candidates == before else 0
+        if screened_mode and idle >= len(operators):
+            break  # No legal novel move after a complete six-neighborhood cycle.
         if checkpoint < len(checkpoints) and iteration == checkpoints[checkpoint]:
             if best[3] == 0 and math.isfinite(best[2]):
                 trace[checkpoint] = best[2]
             checkpoint += 1
-    return best, evaluations, trace, outcomes
+    actual_iterations = screened_candidates if screened_mode else iteration
+    discarded = screened_candidates - evaluations*tcp_batch_size
+    return best, evaluations, trace, outcomes, screened_candidates, discarded, actual_iterations
 
 
 def run_vns(workspace, initial, operators, seed, *, rounds=VNS_ROUNDS, budget=VNS_EVALUATIONS,
-            checkpoints=CONVERGENCE_ROUNDS):
-    """Run fixed-budget VNS and return the native timeline of the best visited state."""
+            checkpoints=CONVERGENCE_ROUNDS, tcp_batch_size=1):
+    """Run the existing VNS flow with either historical or K5 evaluation.
+
+    K=1: rounds counts outer cycles; budget is the per-cycle native-call limit.
+    K=5: rounds is a GLOBAL valid-proposal budget; every complete five-proposal
+    batch selects one native evaluation. There is no per-cycle 24-call budget.
+    A local-neighborhood visit screens one batch; native improvement resets the
+    neighborhood to the first, otherwise it advances, as in historical VNS.
+    Incomplete batches are discarded and counted, so native calls never exceed
+    rounds//5. All acceptance decisions still use native TCP outcomes.
+    """
+    if tcp_batch_size not in (1, 5):
+        raise ValueError('VNS TCP batch size must be 1 or 5')
+    if tcp_batch_size == 5:
+        if budget is not None or rounds < 5 or rounds % 5 or checkpoints:
+            raise ValueError('K5 requires budget=None, a multiple-of-five proposal budget, and no cycle checkpoints')
+        native_budget = rounds // tcp_batch_size
+    else:
+        native_budget = budget
     started = time.perf_counter()
     workspace.validate(initial.routes, initial.bits)
     w = workspace.numeric
-    result, evaluations, trace, outcomes = _search(
+    result, evaluations, trace, outcomes, screened, discarded, iterations = _search(
         (initial.routes, initial.bits, initial.value, initial.native_code, initial.operations, initial.completion),
-        operators, seed, rounds, budget, checkpoints, w.eligible, w.points, w.processing,
-        w.parameters, w.fixed_starts, w.fixed_stops, w.fixed_lookup)
+        operators, seed, rounds, native_budget, np.asarray(checkpoints, dtype=np.int64), w.eligible, w.points, w.processing,
+        w.parameters, w.fixed_starts, w.fixed_stops, w.fixed_lookup, w.travel, tcp_batch_size)
     routes, bits, value, code, operations, completion = result
     costs, loads = workspace.costs(routes, bits)
     status = {0: ScheduleStatus.FEASIBLE, 1: ScheduleStatus.INFEASIBLE, 2: ScheduleStatus.DEADLOCK}.get(
@@ -687,4 +756,6 @@ def run_vns(workspace, initial, operators, seed, *, rounds=VNS_ROUNDS, budget=VN
         status = ScheduleStatus.NUMERIC_FAILURE
     best = State(routes, bits, value, completion, costs, loads, operations, status, native_code=code)
     return VNSResult(best, evaluations, tuple(float(v) if math.isfinite(v) else None for v in trace),
-                     time.perf_counter() - started, tcp_outcomes=tuple(map(int, outcomes)))
+                     time.perf_counter() - started, tcp_outcomes=tuple(map(int, outcomes)),
+                     iterations=int(iterations), screened_candidates=int(screened),
+                     discarded_candidates=int(discarded))

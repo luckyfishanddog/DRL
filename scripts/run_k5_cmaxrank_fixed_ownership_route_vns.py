@@ -239,7 +239,7 @@ def vns_worker_init():
     gnn.configure_threads()
 
 
-def final_job(job):
+def final_job(job, *, rounds=1000, budget=24, tcp_batch_size=1, checkpoints=(200, 500, 1000)):
     item, saved = job
     row = base_row(item)
     try:
@@ -253,19 +253,26 @@ def final_job(job):
                 or (initial.feasible and not math.isclose(initial.value, float(saved['initial_cmax_s']),
                                                         rel_tol=1e-10, abs_tol=1e-6))):
             raise ValueError('restored native TCP state differs from saved initialization')
-        result = run_vns(workspace, initial, VNS6, pipeline.SEED, rounds=1000, budget=24)
+        result = run_vns(workspace, initial, VNS6, pipeline.SEED, rounds=rounds, budget=budget,
+                         checkpoints=checkpoints, tcp_batch_size=tcp_batch_size)
+        if result.iterations != rounds:
+            raise RuntimeError(f'VNS exhausted legal proposals after {result.iterations}/{rounds} iterations')
         state = result.state
         row.update(initial_status=initial.status.value, initial_feasible=int(initial.feasible),
             initial_cmax_s=initial.value if initial.feasible else None,
             initialization_s=float(saved['initialization_s']), restore_s=restore_s,
             restore_tcp_evaluations=restore_calls, final_status=state.status.value,
             final_feasible=int(state.feasible), final_cmax_s=state.value if state.feasible else None,
-            iterations=1000, per_round_budget=24, vns_evaluations=result.evaluations, vns_s=result.seconds,
+            iterations=result.iterations, per_round_budget=budget, vns_evaluations=result.evaluations, vns_s=result.seconds,
             total_s=float(saved['initialization_s']) + restore_s + result.seconds,
             total_tcp_evaluations=int(saved['total_tcp_evaluations']) + restore_calls + result.evaluations,
-            **{f'cmax_{n}_s': value for n, value in zip((200, 500, 1000), result.convergence)},
+            **{f'cmax_{n}_s': value for n, value in zip(checkpoints, result.convergence)},
             search_tcp=pipeline.experiment.json_text(dict(zip(pipeline.TCP_OUTCOMES, result.tcp_outcomes))),
             **saved_genes(workspace, state), error='')
+        if tcp_batch_size > 1:
+            row.update(candidates_per_tcp=tcp_batch_size, screened_candidates=result.screened_candidates,
+                discarded_candidates=result.discarded_candidates,
+                initial_tcp_evaluations=int(saved['total_tcp_evaluations']))
     except Exception as error:
         row['error'] = repr(error)
     return row

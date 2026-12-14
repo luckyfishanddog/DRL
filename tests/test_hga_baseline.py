@@ -2504,3 +2504,113 @@ def test_explicit_hga_keeps_existing_finite_budget_callers_without_internal_coor
     assert expired.iterations == 0 and expired.termination_reason == 'TIME_LIMIT'
     assert expired.timely_best is None and expired.certifier_calls == 0
 
+
+def _native_gnn_hga_seed():
+    import numpy as np
+    from mrta_baselines import hga as h
+    from mrta_baselines.common import CommonBaselineEvaluator
+    from mrta_reference.fixed_taskset import generate_taskset
+    from mrta_reference.model import TCP_SCIENTIFIC_CONFIG_V1 as config
+    from mrta_reference.scope import TCP_SCOPE_V1 as scope
+    from mrta_search.gnn_vns_br import FixedWorkspace
+    from mrta_search.traditional_vns import _route_from_ownership
+    parents = (ParentWeld('a',(1.,9.),(2.,9.)), ParentWeld('b',(12.,9.),(13.,9.)),
+               ParentWeld('c',(1.,2.),(2.,2.)), ParentWeld('d',(12.,2.),(13.,2.)))
+    taskset = generate_taskset(parents, config)
+    workspace = FixedWorkspace(taskset, config)
+    owners = np.array([{'a':0,'b':1,'c':2,'d':3}[t.source_parent_id] for t in taskset.tasks])
+    w = workspace.numeric
+    routes,bits = _route_from_ownership(np.array(workspace.atom_nodes),owners,w.eligible,w.travel,
+        w.processing,w.points,w.parameters,w.fixed_starts,w.fixed_stops,w.fixed_lookup)
+    state = workspace.evaluate(routes,bits)
+    assert state.feasible
+    evaluator = CommonBaselineEvaluator(taskset.parents,config,scope,time_limit=float('inf'),
+        checkpoints=(),certify=False,candidate_evaluator=h.priority_schedule)
+    seed = evaluator.evaluate(workspace.solution(state),source='TEST_GNN_NATIVE',
+                              native_schedule=workspace.schedule_result(state))
+    assert evaluator.accounting.reference_calls == 0
+    return taskset,config,scope,seed
+
+
+def test_revised_k5_gnn_seed_has_exact_2000_offspring_400_tcp_and_no_random_initialization(monkeypatch):
+    from dataclasses import replace
+    from mrta_baselines import hga as h, common
+    from mrta_reference.fixed_taskset import expand_routes
+    taskset,config,scope,seed = _native_gnn_hga_seed()
+    original, calls, batches = h._priority_arrays, [], []
+    def counted(*args,**kwargs):
+        result = original(*args,**kwargs)
+        calls.append(float(result[0]))
+        return result
+    def forbidden(*args,**kwargs):
+        raise AssertionError('warm start must not generate a new population or run a certifier')
+    monkeypatch.setattr(h,'_priority_arrays',counted)
+    monkeypatch.setattr(h,'_revised_fixed_preferences',forbidden)
+    monkeypatch.setattr(common.NativeReferenceEvaluator,'__call__',forbidden)
+    monkeypatch.setattr(common,'certify_schedule',forbidden)
+    settings = replace(h.AdaptedHGAConfig(),max_iterations=2000,vnd_objective='ROUTE_CYCLE')
+    result = h.run_adapted_hga(taskset.parents,config,settings,seed=20261129,time_limit=float('inf'),
+        scope=scope,checkpoints=(),fixed_taskset=taskset,init_mode='revised',common_seed=seed,
+        revised_schedule_batch_size=5,revised_observer=lambda phase,step,*args:batches.append((phase,step)))
+    assert result.iterations == 2000 and result.termination_reason == 'ITERATION_LIMIT'
+    assert len(calls) == result.reference_calls == 400
+    assert batches == [('search',step) for step in range(5,2001,5)]
+    assert result.initial_reference_calls == result.tcp_diagnostics['initialization']['native_evaluations'] == 0
+    assert result.tcp_diagnostics['search']['native_evaluations'] == 400
+    assert result.tcp_diagnostics['supplied_seed_population'] == 1
+    assert result.tcp_diagnostics['initialization_vnd_runtime_s'] == 0
+    assert result.accounting['vnd_unique_calls'] + result.accounting['vnd_cache_hits'] == 2000
+    assert result.accounting['vnd_native_candidate_evaluations'] == result.certifier_calls == 0
+    assert result.initial_candidate.solution.routes == seed.solution.routes
+    assert result.initial_candidate.directions == seed.directions
+    assert result.initial_candidate.metrics.cmax == seed.metrics.cmax
+    assert result.schedule.cmax <= seed.metrics.cmax
+    assert result.solution.patterns == taskset.patterns
+    atoms = [a for row in expand_routes(result.solution.routes) for a in row]
+    assert sorted(atoms) == sorted(t.task_id for t in taskset.tasks)
+
+    # Exercise the actual CSV-producing adapter on the same tiny native task,
+    # without creating an official experiment row or loading a GNN.
+    import csv
+    import io
+    import json
+    import sys
+    from pathlib import Path
+    sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'scripts'))
+    import run_k5_cmaxrank_hybrid_fixed_route_vns as study
+    item = dict(name='native_hga_unit',geometry_seed=123,atoms=len(taskset.tasks),taskset=taskset)
+    saved = dict(routes=json.dumps([list(r.block_ids) for r in seed.solution.routes]),
+        directions=json.dumps(seed.directions),status='FEASIBLE',initial_feasible='1',
+        initial_cmax_s=str(seed.metrics.cmax),initialization_s='0.01',total_tcp_evaluations='96')
+    monkeypatch.setattr(study,'evaluate_assignment_candidates',forbidden)
+    monkeypatch.setattr(study,'construct_fixed_routes',forbidden)
+    monkeypatch.setattr(study,'optimize_fixed_ownership',forbidden)
+    monkeypatch.setattr(study.pipeline.experiment,'append_row',forbidden)
+    row = study.hga_job((item,saved))
+    assert not row['error']
+    assert row['iterations']==2000 and row['offspring_per_tcp']==5
+    assert row['search_native_evaluations']==400 and row['hga_setup_tcp_evaluations']==0
+    assert row['restore_tcp_evaluations']==1 and row['total_tcp_evaluations']==497
+    assert row['method']==study.HGA_METHOD and row['seed_population_size']==1
+    assert row['initial_cmax_s']==seed.metrics.cmax and row['final_cmax_s']<=seed.metrics.cmax
+    assert len(calls)==800  # two 2000-child searches, no hidden HGA initialization
+    stream=io.StringIO(newline='');writer=csv.DictWriter(stream,fieldnames=study.HGA_FIELDS)
+    writer.writeheader();writer.writerow(row);stream.seek(0)
+    encoded=list(csv.DictReader(stream))
+    monkeypatch.setattr(study.pipeline.experiment,'read_rows',lambda *args,**kwargs:encoded)
+    assert list(study.read_completed(study.HGA_RESULTS,[item]))==[item['name']]
+
+
+def test_revised_k5_without_common_seed_retains_existing_population_initialization():
+    from dataclasses import replace
+    from mrta_baselines import hga as h
+    taskset,config,scope,_ = _native_gnn_hga_seed()
+    settings = replace(h.AdaptedHGAConfig(),mu=2,lambda_size=2,max_iterations=10,vnd_objective='ROUTE_CYCLE')
+    result = h.run_adapted_hga(taskset.parents,config,settings,seed=20261129,time_limit=float('inf'),
+        scope=scope,checkpoints=(),fixed_taskset=taskset,init_mode='revised',revised_schedule_batch_size=5)
+    assert result.iterations == 10
+    assert result.initial_reference_calls > 0
+    assert result.tcp_diagnostics['search']['native_evaluations'] == 2
+    assert result.reference_calls == result.initial_reference_calls + 2
+    assert 'supplied_seed_population' not in result.tcp_diagnostics
+

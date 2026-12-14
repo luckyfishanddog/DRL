@@ -1,9 +1,11 @@
-"""Four fixed-owner constructions, cyclic mixtures and native TCP local search (<=96 calls)."""
+"""Hybrid GNN initialization, with separate VNS-6, VNS-6-K5 and historical HGA controls."""
 from __future__ import annotations
 
 import argparse
 from collections import Counter
+from dataclasses import asdict, replace
 import json
+import math
 from statistics import mean, median
 import time
 
@@ -12,6 +14,8 @@ import run_k5_cmaxrank_fixed_ownership_route_vns as previous
 import numpy as np
 
 from mrta_baselines.hga import _repair_oriented_first
+from mrta_baselines import hga
+from mrta_baselines.common import CommonBaselineEvaluator
 from mrta_baselines.wag_vns import _home
 from mrta_search.cmaxrank_fixed_route import construct_fixed_routes, optimize_fixed_ownership
 from mrta_search.gnn_vns_br import FixedWorkspace
@@ -25,6 +29,26 @@ RECIPES = {f'M{i + 1}': tuple(STRATEGIES[(robot + i) % 4] for robot in range(4))
 INITIAL_FIELDS = (*previous.INITIAL_FIELDS, 'strategy_tcp_evaluations', 'mixed_tcp_evaluations',
                   'local_tcp_evaluations', 'strategy_s', 'mixed_s', 'local_s')
 FINAL_FIELDS = previous.FINAL_FIELDS
+HGA_RESULTS = 'hga_k5_2000_validation'
+HGA_METHOD = METHOD + ' + HGA-K5 Search (2000 offspring)'
+HGA_SETTINGS = replace(comparison.K5_SETTINGS, max_iterations=2000)
+HGA_BATCH = 5
+HGA_FIELDS = (*previous.COMMON, 'search_method', 'parameters', 'iterations', 'offspring_per_tcp',
+    'seed_population_size', 'termination_reason', 'initial_status', 'initial_feasible', 'initial_cmax_s',
+    'initialization_s', 'initial_tcp_evaluations', 'restore_s', 'restore_tcp_evaluations',
+    'hga_setup_s', 'hga_setup_tcp_evaluations', 'final_status', 'final_feasible', 'final_cmax_s',
+    'improvement_s', 'search_s', 'search_native_evaluations', 'total_s', 'total_tcp_evaluations',
+    'vnd_unique_calls', 'vnd_cache_hits', 'vnd_candidate_operations', 'population_survival_events',
+    'routes', 'directions', 'search_tcp', 'runtime_environment', 'error')
+VNS_K5_RESULTS = 'vns6_k5_5000_validation'
+VNS_K5_METHOD = METHOD + ' + VNS-6-K5 (5000 rounds)'
+VNS_K5_ROUNDS, VNS_K5_BATCH = 5000, 5
+VNS_K5_TCP_LIMIT = VNS_K5_ROUNDS // VNS_K5_BATCH
+VNS_K5_CHECKPOINTS = ()
+VNS_K5_PROXY = 'max_processing_plus_oriented_inter_job_travel'
+VNS_K5_FIELDS = (*(f for f in FINAL_FIELDS if f != 'per_round_budget' and not f.startswith('cmax_')),
+    'search_method', 'candidates_per_tcp', 'tcp_evaluation_limit', 'proxy',
+    'screened_candidates', 'discarded_candidates', 'initial_tcp_evaluations')
 
 
 def base_row(item):
@@ -192,19 +216,115 @@ def final_job(job):
     return {**previous.final_job(job), 'method': METHOD}
 
 
+def vns_k5_job(job):
+    """Restore the same saved initialization and screen only VNS-6 proposals."""
+    row = previous.final_job(job, rounds=VNS_K5_ROUNDS, budget=None,
+        tcp_batch_size=VNS_K5_BATCH, checkpoints=VNS_K5_CHECKPOINTS)
+    row.pop('per_round_budget', None)
+    return {**row, 'method': VNS_K5_METHOD, 'search_method': 'VNS-6-K5',
+            'tcp_evaluation_limit': VNS_K5_TCP_LIMIT, 'proxy': VNS_K5_PROXY}
+
+
+def hga_job(job):
+    """Search from the identical saved GNN solution, without rebuilding a population."""
+    item, saved = job
+    row = {**base_row(item), 'method': HGA_METHOD,
+           'search_method': hga.REVISED_K5_METHOD_ID, 'parameters': pipeline.experiment.json_text(asdict(HGA_SETTINGS))}
+    try:
+        workspace = FixedWorkspace(item['taskset'], pipeline.CONFIG)
+        started, before = time.perf_counter(), workspace.evaluations
+        initial = workspace.restore(dict(routes=json.loads(saved['routes']), directions=json.loads(saved['directions'])))
+        if (initial.status.value != saved['status'] or int(initial.feasible) != int(saved['initial_feasible'])
+                or not initial.feasible or not math.isclose(initial.value, float(saved['initial_cmax_s']),
+                                                            rel_tol=1e-10, abs_tol=1e-6)):
+            raise ValueError('HGA common seed differs from saved hybrid initialization')
+        packager = CommonBaselineEvaluator(item['taskset'].parents, pipeline.CONFIG, pipeline.SCOPE,
+            time_limit=math.inf, checkpoints=(), certify=False, candidate_evaluator=hga.priority_schedule)
+        seed = packager.evaluate(workspace.solution(initial), source='GNN_HYBRID_INITIAL',
+                                 native_schedule=workspace.schedule_result(initial))
+        if packager.accounting.reference_calls:
+            raise RuntimeError('packing the saved native seed unexpectedly invoked TCP')
+        restore_s, restore_calls = time.perf_counter() - started, workspace.evaluations - before
+        started = time.perf_counter()
+        solved = hga.run_adapted_hga(item['taskset'].parents, pipeline.CONFIG, HGA_SETTINGS,
+            seed=pipeline.SEED, time_limit=math.inf, scope=pipeline.SCOPE, checkpoints=(),
+            certify=False, fixed_taskset=item['taskset'], init_mode='revised',
+            revised_schedule_batch_size=HGA_BATCH, common_seed=seed)
+        search_wall_s = time.perf_counter() - started
+        diagnostics = solved.tcp_diagnostics
+        setup_calls = int(diagnostics['initialization']['native_evaluations'])
+        search_calls = int(diagnostics['search']['native_evaluations'])
+        if (solved.method_id != hga.REVISED_K5_METHOD_ID or solved.iterations != 2000
+                or solved.termination_reason != 'ITERATION_LIMIT' or search_calls != 400
+                or setup_calls != 0 or solved.initial_reference_calls != 0
+                or solved.reference_calls != search_calls or solved.certifier_calls
+                or diagnostics.get('supplied_seed_population') != 1
+                or solved.accounting['vnd_native_candidate_evaluations'] != 0):
+            raise RuntimeError('HGA-K5 did not complete exactly 2000 offspring / 400 search TCP calls')
+        if (solved.initial_candidate.solution.routes != seed.solution.routes
+                or solved.initial_candidate.directions != seed.directions
+                or not math.isclose(solved.initial_candidate.metrics.cmax, initial.value, abs_tol=1e-6)):
+            raise RuntimeError('HGA altered the supplied solution before search')
+        if solved.solution.patterns != item['taskset'].patterns:
+            raise ValueError('HGA changed the fixed task partition')
+        routes = [np.array([workspace.index[n] for n in lane.block_ids], np.int64) for lane in solved.solution.routes]
+        bits = [np.array(lane, np.int64) for lane in solved.directions]
+        workspace.validate(routes, bits)  # structural validation only, no final TCP rerun
+        schedule = solved.schedule
+        setup_s = max(0., search_wall_s - solved.search_time)
+        row.update(iterations=solved.iterations, offspring_per_tcp=HGA_BATCH, seed_population_size=1,
+            termination_reason=solved.termination_reason, initial_status=initial.status.value,
+            initial_feasible=int(initial.feasible), initial_cmax_s=initial.value,
+            initialization_s=float(saved['initialization_s']), initial_tcp_evaluations=int(saved['total_tcp_evaluations']),
+            restore_s=restore_s, restore_tcp_evaluations=restore_calls,
+            hga_setup_s=setup_s, hga_setup_tcp_evaluations=setup_calls,
+            final_status=schedule.status.value, final_feasible=int(schedule.feasible), final_cmax_s=schedule.cmax,
+            improvement_s=initial.value - schedule.cmax, search_s=solved.search_time,
+            search_native_evaluations=search_calls,
+            total_s=float(saved['initialization_s']) + restore_s + setup_s + solved.search_time,
+            total_tcp_evaluations=int(saved['total_tcp_evaluations']) + restore_calls + setup_calls + search_calls,
+            vnd_unique_calls=solved.accounting['vnd_unique_calls'], vnd_cache_hits=solved.accounting['vnd_cache_hits'],
+            vnd_candidate_operations=solved.accounting['vnd_candidate_operations'],
+            population_survival_events=solved.accounting['population_survival_events'],
+            routes=pipeline.experiment.json_text([list(lane.block_ids) for lane in solved.solution.routes]),
+            directions=pipeline.experiment.json_text(solved.directions),
+            search_tcp=pipeline.experiment.json_text(diagnostics['search']), error='')
+    except Exception as error:
+        row['error'] = repr(error)
+    return row
+
+
 def read_completed(name, items):
     by_id, done = {i['name']: i for i in items}, {}
     for r in pipeline.experiment.read_rows(name, directory=OUTPUT):
         item = by_id.get(r['layout_id'])
         if item is None or not comparison.matching_layout(r, item):
             raise ValueError(f"saved layout differs: {r['layout_id']}")
-        if (r['method'] != METHOD or r['gat_layers'] != '3' or r['seed'] != str(pipeline.SEED)
+        expected_method = {HGA_RESULTS: HGA_METHOD, VNS_K5_RESULTS: VNS_K5_METHOD}.get(name, METHOD)
+        if (r['method'] != expected_method or r['gat_layers'] != '3' or r['seed'] != str(pipeline.SEED)
                 or r['evaluation_policy'] != pipeline.SCOPE.reference_scheduler_policy_id):
             raise ValueError('saved hybrid experiment configuration differs')
         if r.get('error'):
             continue
         if name == 'final_validation' and (r['iterations'] != '1000' or r['per_round_budget'] != '24'):
             raise ValueError('saved VNS budget differs')
+        if name == HGA_RESULTS and (r['iterations'] != '2000' or r['offspring_per_tcp'] != '5'
+                or r['search_native_evaluations'] != '400' or r['seed_population_size'] != '1'
+                or r['hga_setup_tcp_evaluations'] != '0' or r['termination_reason'] != 'ITERATION_LIMIT'
+                or json.loads(r['parameters']) != asdict(HGA_SETTINGS)):
+            raise ValueError('saved HGA-K5 budget or configuration differs')
+        if name == VNS_K5_RESULTS:
+            calls, screened, discarded = (int(r[k]) for k in
+                ('vns_evaluations', 'screened_candidates', 'discarded_candidates'))
+            outcomes = json.loads(r['search_tcp'])
+            if (r['iterations'] != str(VNS_K5_ROUNDS) or r['tcp_evaluation_limit'] != str(VNS_K5_TCP_LIMIT)
+                    or r['candidates_per_tcp'] != str(VNS_K5_BATCH) or r['search_method'] != 'VNS-6-K5'
+                    or r['proxy'] != VNS_K5_PROXY or not 0 <= calls <= VNS_K5_TCP_LIMIT
+                    or screened != VNS_K5_ROUNDS or discarded != screened - VNS_K5_BATCH*calls
+                    or sum(int(v) for v in outcomes.values()) != calls
+                    or int(r['total_tcp_evaluations']) != int(r['initial_tcp_evaluations'])
+                        + int(r['restore_tcp_evaluations']) + calls):
+                raise ValueError('saved VNS-6-K5 budget or accounting differs')
         if item['name'] in done:
             raise ValueError('duplicate successful layout')
         done[item['name']] = r
@@ -234,33 +354,44 @@ def gate(items):
 def execute(stage, workers):
     items = pipeline.validation_inputs()
     references(items)
-    if stage == 'vns':
+    if stage in ('vns', 'vns-k5'):
         passed, metrics = gate(items)
         if not passed:
             print('HYBRID_VNS_STOPPED', json.dumps(metrics), flush=True)
             summarize(items)
             return False
-    name = 'initial_validation' if stage == 'initial' else 'final_validation'
+    name = {'initial': 'initial_validation', 'vns': 'final_validation',
+            'hga-k5': HGA_RESULTS, 'vns-k5': VNS_K5_RESULTS}[stage]
     done = read_completed(name, items)
     pending = [i for i in items if i['name'] not in done]
-    initial = read_completed('initial_validation', items) if stage == 'vns' else None
-    jobs = [(i, initial[i['name']]) for i in pending] if stage == 'vns' else pending
+    initial = read_completed('initial_validation', items) if stage != 'initial' else None
+    if stage in ('hga-k5', 'vns-k5') and len(initial) != 500:
+        raise RuntimeError('search controls require all 500 saved hybrid initializations')
+    jobs = [(i, initial[i['name']]) for i in pending] if stage != 'initial' else pending
     info = pipeline.base.resource_info(workers)
     info['workers'] = min(pipeline.base.worker_count(info), len(jobs))
     environment = pipeline.experiment.json_text(info)
     def save(row):
         row['runtime_environment'] = environment
         pipeline.experiment.append_row(name, row, directory=OUTPUT,
-            fieldnames=INITIAL_FIELDS if stage == 'initial' else FINAL_FIELDS)
+            fieldnames={'initial': INITIAL_FIELDS, 'vns': FINAL_FIELDS,
+                        'hga-k5': HGA_FIELDS, 'vns-k5': VNS_K5_FIELDS}[stage])
         if not row.get('error'):
             done[row['layout_id']] = row
         print('HYBRID_PROGRESS', stage, len(done), '/500', row['layout_id'], row.get('error', ''), flush=True)
     pipeline._run_assignment_jobs(jobs, set(), workers,
         previous.worker_init if stage == 'initial' else previous.vns_worker_init,
-        initial_job if stage == 'initial' else final_job, save)
+        {'initial': initial_job, 'vns': final_job, 'hga-k5': hga_job, 'vns-k5': vns_k5_job}[stage], save)
     summarize(items)
     if len(done) != 500:
         raise RuntimeError(f'{stage} incomplete; rerun only unfinished/error layouts')
+    if stage == 'hga-k5':
+        print('HYBRID_HGA_K5_COMPLETE', len(done), 'layouts; 2000 offspring / 400 search TCP each', flush=True)
+        return True
+    if stage == 'vns-k5':
+        print('HYBRID_VNS_K5_COMPLETE', len(done),
+              'layouts; 5000 valid proposals / <=1000 search TCP calls / K=5 screening', flush=True)
+        return True
     passed, metrics = gate(items)
     print('HYBRID_GATE', passed, json.dumps(metrics), flush=True)
     return passed
@@ -290,12 +421,111 @@ def critical(record):
     return [record['processing_s'][robot], record['move_s'][robot], record['wait_s'][robot]]
 
 
+def hga_summary(lines, raw_hga, raw_initial, vns, refs):
+    lines += ['', '## 同一混合初始化 + HGA-K5（2000有效子代）对照', '',
+        f'完成{len(raw_hga)}/500组。原VNS结果单独保留，不重跑初始化或历史对照。',
+        '直接装载已保存的GNN完整解及原生结果作为1个种群种子，不另造随机初始种群、不做初始VND。'
+        '随后按既有HGA交叉、修复、单次M1-M6路线扫描、二元锦标赛和多样性生存选择扩充种群；mu=20、lambda=10、alpha=20。',
+        '每5个成功完成局部改进的子代，按既有代理值选1个做原生TCP评价；2000有效子代对应400次搜索评价。'
+        '这与VNS的1000轮/每轮最多24次不是等评价预算。',
+        '初始化阶段仍固定归属；HGA搜索阶段和原VNS一样允许合法跨机器人移动，固定任务边界、合并规则和资格约束不变。']
+    if len(raw_hga) != 500:
+        lines += ['尚未完成500组，不对本搜索对照下最终质量作结论。']
+        return
+    new = {}
+    for name, saved in raw_hga.items():
+        if (name not in raw_initial or not math.isclose(float(saved['initial_cmax_s']),
+                float(raw_initial[name]['initial_cmax_s']), abs_tol=1e-6)):
+            raise ValueError('HGA result and saved hybrid initial Cmax differ')
+        row = dict(saved)
+        for phase in ('initial','final'):
+            row[f'{phase}_feasible'] = int(saved[f'{phase}_feasible'])
+            row[f'{phase}_cmax_s'] = (comparison.number(saved[f'{phase}_cmax_s'], positive=True)
+                                     if row[f'{phase}_feasible'] else None)
+        for field in ('initialization_s','search_s','total_s'):
+            row[field] = comparison.number(saved[field])
+        new[name] = row
+    comparisons = dict(refs)
+    if len(vns) == 500:
+        comparisons = {'同一混合初始化 + VNS-6': vns, **comparisons}
+    else:
+        lines += [f'同一混合初始化的VNS-6当前只有{len(vns)}/500组，完整搜索器配对等待VNS结果齐全；不重跑已完成组。']
+    lines += ['', '| 方法 | 最终可行数 | Cmax均值/中位数 | 搜索均时 | 总均时 |', '|---|---:|---:|---:|---:|']
+    for label, rows in {'混合GNN初始化 + HGA-K5-2000':new, **comparisons}.items():
+        values = [r['final_cmax_s'] for r in rows.values() if r['final_feasible']]
+        lines.append(f'| {label} | {len(values)}/{len(rows)} | {average(values)}/'
+            f'{comparison.fmt(median(values) if values else None)} | '
+            f"{average([r['search_s'] for r in rows.values()])} | {average([r['total_s'] for r in rows.values()])} |")
+    paired(lines, new, comparisons, 'final')
+    lines += ['HGA对照初始化/恢复/种群装载/搜索/总均时：' + '/'.join(
+        average([float(r[k]) for r in raw_hga.values()]) for k in
+        ('initialization_s','restore_s','hga_setup_s','search_s','total_s')) + '。',
+        '每组初始化到HGA终局平均Cmax改善：'+average([r['initial_cmax_s']-r['final_cmax_s']
+            for r in new.values() if r['initial_feasible'] and r['final_feasible']])+'。',
+        '初始化/恢复/种群装载/搜索/总实际TCP调用：' + '/'.join(str(sum(int(r[k]) for r in raw_hga.values()))
+            for k in ('initial_tcp_evaluations','restore_tcp_evaluations','hga_setup_tcp_evaluations',
+                      'search_native_evaluations','total_tcp_evaluations')) + '。']
+    if len(vns) == 500:
+        p = comparison.paired_stats(new, vns, sorted(new), 'final')
+        lines += [f"相对同初始化VNS，胜减负{p['wins']-p['losses']}，平均差{comparison.fmt(p['mean_gap'])}。",
+            '本次HGA-K5配置取得更好的配对最终质量，同时应报告双方不同的实际预算与耗时。'
+            if p['wins']>p['losses'] and p['mean_gap'] is not None and p['mean_gap']<0 else
+            '本次HGA-K5配置未整体超过同初始化VNS；2000有效子代不能解释为比1000轮VNS拥有更多TCP搜索预算。']
+
+
+def vns_k5_summary(lines, raw_k5, raw_initial, vns, refs):
+    lines += ['', '## 同一混合初始化 + VNS-6-K5（5000轮）对照', '',
+        f'完成{len(raw_k5)}/500组。5000轮按5000个有效候选计数；保留原VNS-6六种算子、扰动、邻域切换、改进后重置和原生TCP接受规则；不使用HGA种群搜索。',
+        '直接恢复已有混合GNN完整初始化，不重新生成分配或路线。每个原评价位置，从同一状态、同一邻域生成最多5个有效且本轮不重复的候选，'
+        '按最大机器人加工时间加任务间空走时间择一，平局取先生成者，只对选中者调用原生TCP。代理值不包含等待，也不作为真实Cmax。',
+        '每次邻域访问只评价一批；TCP改善则重置到第一个邻域，否则进入下一个，六个邻域均无改善后回到扰动。'
+        '原有8次尝试耗尽后不足5个的批次直接丢弃，不调用TCP，候选仍计入5000的总预算并记录。未选中候选不用于接受或最优更新。',
+        '取消每轮24次TCP预算。完整5候选批次每批1次TCP，5000个有效候选最多1000次搜索TCP；'
+        '不足批次会使实际调用少于1000。初始化96次及恢复1次另计，完整流程每组最多1097次TCP。']
+    if len(raw_k5) != 500:
+        lines += ['500组尚未完成，不据局部结果判断本对照优劣；重复vns-k5命令只续跑未完成或出错的排样。']
+        return
+    new = previous.normalized(raw_k5, final=True)
+    for name, row in new.items():
+        if (name not in raw_initial or not math.isclose(row['initial_cmax_s'],
+                float(raw_initial[name]['initial_cmax_s']), rel_tol=1e-10, abs_tol=1e-6)):
+            raise ValueError('VNS-6-K5 did not use the saved hybrid initialization')
+    comparisons = dict(refs)
+    if len(vns) == 500:
+        comparisons = {'同一混合初始化 + VNS-6（1000轮）': vns, **comparisons}
+    lines += ['', '| 方法 | 最终可行数 | Cmax均值/中位数 | 搜索均时 | 总均时 |', '|---|---:|---:|---:|---:|']
+    for label, rows in {'混合GNN初始化 + VNS-6-K5（5000轮）': new, **comparisons}.items():
+        values = [r['final_cmax_s'] for r in rows.values() if r['final_feasible']]
+        lines.append(f'| {label} | {len(values)}/{len(rows)} | {average(values)}/'
+            f'{comparison.fmt(median(values) if values else None)} | '
+            f"{average([r['search_s'] for r in rows.values()])} | {average([r['total_s'] for r in rows.values()])} |")
+    paired(lines, new, comparisons, 'final')
+    lines += ['初始化到终局平均Cmax改善：' + average([r['initial_cmax_s']-r['final_cmax_s']
+        for r in new.values() if r['initial_feasible'] and r['final_feasible']]) + '。',
+        '初始化/恢复/搜索/总均时：' + '/'.join(average([float(r[k]) for r in raw_k5.values()])
+            for k in ('initialization_s','restore_s','vns_s','total_s')) + '。',
+        '初始化/恢复/搜索/总实际TCP调用：' + '/'.join(str(sum(int(r[k]) for r in raw_k5.values()))
+            for k in ('initial_tcp_evaluations','restore_tcp_evaluations','vns_evaluations','total_tcp_evaluations')) + '。',
+        '筛选候选总数/不足批次丢弃候选数：' + '/'.join(str(sum(int(r[k]) for r in raw_k5.values()))
+            for k in ('screened_candidates','discarded_candidates')) + '。',
+        '搜索原生TCP状态总数：' + json.dumps(dict(Counter({key: sum(int(json.loads(r['search_tcp'])[key])
+            for r in raw_k5.values()) for key in pipeline.TCP_OUTCOMES})), ensure_ascii=False) + '。']
+    if len(vns) == 500:
+        p = comparison.paired_stats(new, vns, sorted(new), 'final')
+        lines += ['相对同初始化原VNS，' + ('本次在平均Cmax和配对净胜两项均改善。'
+            if p['wins'] > p['losses'] and p['mean_gap'] is not None and p['mean_gap'] < 0
+            else '本次没有同时取得平均Cmax和配对净胜改善。') +
+            '两者迭代轮数及候选筛选方式不同，必须结合实际TCP调用和同机耗时解释，不能宣称等预算优势。']
+
+
 def summarize(items=None):
     items = pipeline.validation_inputs() if items is None else items
     refs = references(items)
     raw = read_completed('initial_validation', items)
     initial = previous.normalized(raw)
     raw_final = read_completed('final_validation', items)
+    raw_hga = read_completed(HGA_RESULTS, items)
+    raw_vns_k5 = read_completed(VNS_K5_RESULTS, items)
     final = previous.normalized(raw_final, final=True)
     passed, metrics = gate(items)
     lines = ['# 多策略混合固定归属原生TCP路线优化', '',
@@ -443,6 +673,8 @@ def summarize(items=None):
         if all(unique[label] > 0 for label in STRATEGIES):
             lines += ['当前四项均有独占最优记录，保留完整A/B/C/D候选池；本次不淘汰任何一项。'
                       '低平均表现的策略不能直接等同于无互补价值，策略来源统计也不能替代独立因果归因。']
+    hga_summary(lines, raw_hga, raw, final, refs)
+    vns_k5_summary(lines, raw_vns_k5, raw, final, refs)
     lines += ['', '初始化和最终可行率分母保留全部排样；Cmax均值仅描述可行集合，主要结论使用逐排样配对。',
         '计时不包含workspace创建，包含进程首次编译；初始化/搜索若跨机器，不作严格同机端到端速度结论。', '']
     OUTPUT.mkdir(parents=True, exist_ok=True)
@@ -451,7 +683,7 @@ def summarize(items=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--stage', choices=('initial','vns','summary','all','status'), default='all')
+    parser.add_argument('--stage', choices=('initial','vns','vns-k5','hga-k5','summary','all','status'), default='all')
     parser.add_argument('--workers', type=int, default=24)
     args = parser.parse_args()
     if not 1 <= args.workers <= 24:
@@ -462,12 +694,19 @@ def main():
         normalization=source['settings']['normalization'])), flush=True)
     if args.stage == 'status':
         items = pipeline.validation_inputs()
-        print('HYBRID_STATUS',len(read_completed('initial_validation',items)),len(read_completed('final_validation',items)),flush=True)
+        print('HYBRID_STATUS', 'initial',len(read_completed('initial_validation',items)),
+              'vns',len(read_completed('final_validation',items)),
+              'hga-k5',len(read_completed(HGA_RESULTS,items)),
+              'vns-k5',len(read_completed(VNS_K5_RESULTS,items)),flush=True)
     elif args.stage in ('initial','all'):
         if execute('initial', args.workers) and args.stage == 'all':
             execute('vns', args.workers)
-    elif args.stage == 'vns':
-        execute('vns', args.workers)
+    elif args.stage in ('vns','vns-k5','hga-k5'):
+        if args.stage == 'vns-k5':
+            print('HYBRID_VNS_K5_SETTINGS', json.dumps(dict(rounds=VNS_K5_ROUNDS, operators=list(previous.VNS6),
+                candidates_per_tcp=VNS_K5_BATCH, search_tcp_limit=VNS_K5_TCP_LIMIT,
+                per_round_tcp_budget=None, proxy=VNS_K5_PROXY)), flush=True)
+        execute(args.stage, args.workers)
     else:
         summarize()
 

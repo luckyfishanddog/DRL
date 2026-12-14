@@ -17,6 +17,135 @@ from mrta_search import gnn_vns_br as search
 CONFIG = TCP_SCIENTIFIC_CONFIG_V1
 
 
+def test_directed_weld_graph_preserves_endpoint_geometry_and_risk_edges():
+    from mrta_search.tcp_cmax_route_gnn import DirectedWeldGraph, WELD_EDGE_FEATURES, WELD_FEATURES
+
+    parents = (ParentWeld('a', (1., 8.), (7.2, 8.)), ParentWeld('b', (6., 6.), (6., 9.)),
+               ParentWeld('c', (6., 5.5), (8., 5.5)), ParentWeld('d', (18., 3.), (18., 9.)))
+    w = search.FixedWorkspace(generate_taskset(parents, CONFIG), CONFIG)
+    owners = np.array([{'a': 0, 'b': 1, 'c': 2, 'd': 3 if 3 in task.eligible_robots else 1}[task.source_parent_id]
+                       for task in w.taskset.tasks])
+    graph = DirectedWeldGraph(w, owners)
+    a, b, c = (graph.parent_ids.index(parent) for parent in 'abc')
+    edge_feature = WELD_EDGE_FEATURES.index
+    weld_feature = WELD_FEATURES.index
+    assert graph.stops[a] - graph.starts[a] > 1
+    assert graph.weld_static[a, weld_feature('long_x_parent')]
+    assert graph.weld_static[b, weld_feature('connects_upper')]
+    assert graph.weld_static[c, weld_feature('eligible_both_rails')]
+    assert graph.weld_static[graph.parent_ids.index('d'), weld_feature('parent_y_split')]
+    assert any(i == b and j == c for i, j in graph.edges.T.tolist())
+    assert graph.link_features[b, c, :, :, edge_feature('opposing_rail_proximity')].all()
+    assert graph.link_features[a, b, :, :, edge_feature('same_rail_order_risk')].all()
+    for d in (0, 1):
+        for e in (0, 1):
+            edge = graph.link_features[a, b, d, e]
+            delta = graph.points[b, e] - graph.points[a, 1 - d]
+            assert edge[edge_feature('travel')] * graph.time_ref == pytest.approx(np.linalg.norm(delta) / CONFIG.empty_speed)
+            assert edge[[edge_feature('dx'), edge_feature('dy')]] * graph.span == pytest.approx(delta)
+            assert edge[edge_feature('sine')] == pytest.approx((-1) ** (d + e))
+            assert edge[edge_feature('perpendicular')] == 1.
+    with pytest.raises(ValueError, match='eligible owner'):
+        DirectedWeldGraph(w, np.where(owners == 0, 3, owners))
+
+
+def test_edge_conditioning_changes_messages_with_fixed_attention():
+    import torch
+    from mrta_search.tcp_cmax_route_gnn import EdgeConditionedAttention
+
+    layer = EdgeConditionedAttention(hidden=8, heads=2)
+    fixed_nodes = torch.zeros((2, 8))
+    edges = torch.tensor([[0, 1], [1, 0]])  # One incoming edge per node, so attention is 1.
+    condition = torch.zeros((2, 10))
+    baseline = layer(fixed_nodes, edges, condition)
+    condition[0, 0] = 1.
+    changed = layer(fixed_nodes, edges, condition)
+    assert torch.equal(changed[0], baseline[0])
+    assert changed[1, 0] > baseline[1, 0]
+
+
+def test_directed_beam_keeps_fixed_jobs_and_native_call_budget(monkeypatch):
+    import torch
+    from mrta_search.tcp_cmax_route_gnn import (EMPTY_PLAN, DirectedRouteGAT, DirectedWeldGraph,
+                                               beam_candidates, insert)
+
+    parents = (ParentWeld('a', (1., 10.), (7., 10.)), ParentWeld('b', (2., 11.), (3., 11.)),
+               ParentWeld('c', (13., 10.), (15., 10.)), ParentWeld('d', (1., 2.), (3., 2.)),
+               ParentWeld('e', (15., 2.), (17., 2.)))
+    w = search.FixedWorkspace(generate_taskset(parents, CONFIG), CONFIG)
+    owners = np.array([dict(a=0, b=0, c=1, d=2, e=3)[task.source_parent_id] for task in w.taskset.tasks])
+    graph = DirectedWeldGraph(w, owners)
+    assert len(graph.jobs) == len(parents) < len(w.taskset.tasks)
+    prefix = graph.prefix(EMPTY_PLAN)
+    assert len(prefix.actions) == 2 * len(graph.jobs)
+    assert all(graph.owners[job] == owner and graph.eligible[job, owner] for job, owner, _, _ in prefix.actions)
+    start = prefix.actions[0]
+    following = graph.prefix(insert(EMPTY_PLAN, start)).actions
+    assert start[0] not in following[:, 0]
+    assert set(following[following[:, 1] == start[1], 2]) == {0, 1}
+    assert w.evaluations == 0
+
+    def no_prefix_evaluation(*_):
+        pytest.fail('budget is reserved for full native TCP evaluations')
+
+    monkeypatch.setattr(w, 'evaluate_partial', no_prefix_evaluation)
+    torch.manual_seed(17)
+    model = DirectedRouteGAT().eval()
+    candidates = beam_candidates(graph, model, width=6, remaining_budget=2)
+    assert 1 <= len(candidates) == w.evaluations <= 2
+    for candidate in candidates:
+        state = candidate.state
+        assert w.validate(state.routes, state.bits)
+        assert state.feasible and state.native_code == 0
+        assert state.value == pytest.approx(state.completion.max())
+        routed_atoms = sorted(i for robot, route in enumerate(state.routes) for job in route
+                              for i in w.job_atoms[job] if owners[i] == robot)
+        assert routed_atoms == list(range(len(w.atom_nodes)))
+    again = beam_candidates(graph, model, width=6, remaining_budget=2)
+    assert [c.terminal for c in again] == [c.terminal for c in candidates]
+    assert w.evaluations == len(candidates)
+    assert not beam_candidates(graph, model, remaining_budget=0)
+
+
+def test_tcp_cmax_shaping_uses_zero_terminal_potential_and_feasibility():
+    from mrta_search.tcp_cmax_route_gnn import native_rank, shaped_rewards, terminal_rewards
+
+    zeros = np.zeros(4)
+    state = search.State([[]] * 4, [[]] * 4, 1200., zeros, zeros, zeros, [], ScheduleStatus.FEASIBLE)
+    assert terminal_rewards(state, 1000.) == (1., -1.2)
+    deadlock = replace(state, value=math.inf, evaluation_status=ScheduleStatus.DEADLOCK)
+    assert terminal_rewards(deadlock, 1000.) == (0., 0.)
+    potential = [-1.4, -1.3, -1.25]
+    shaped = shaped_rewards(potential, terminal_rewards(state, 1000.)[1])
+    assert shaped == pytest.approx([.1, .05, .05])
+    assert shaped.sum() + potential[0] == pytest.approx(-1.2)
+    assert shaped_rewards(potential, 0.).sum() + potential[0] == pytest.approx(0.)
+    invalid = replace(state, native_code=0, evaluation_status=ScheduleStatus.NUMERIC_FAILURE)
+    assert native_rank(invalid)[0] == 0
+
+
+def test_tcp_cmax_vns_gate_requires_complete_paired_gain_and_budget(monkeypatch):
+    from pathlib import Path
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / 'scripts'))
+    from run_k5_tcp_cmax_graph_route import vns_gate
+
+    old = {str(i): dict(initial_feasible=1, initial_cmax_s=5000.) for i in range(500)}
+    new = {key: dict(row, initialization_s=1., total_tcp_evaluations=96) for key, row in old.items()}
+    for i in range(25):
+        new[str(i)]['initial_cmax_s'] = 4999.
+    assert vns_gate(new, old)[0]
+    new['0']['total_tcp_evaluations'] = 97
+    assert not vns_gate(new, old)[1]['tcp_budget']
+    new['0']['total_tcp_evaluations'] = 96
+    new['0']['initial_cmax_s'] = 5000.
+    assert not vns_gate(new, old)[1]['net_wins_at_least_25']
+    new['0'].update(initial_feasible=0, initial_cmax_s=None)
+    assert not vns_gate(new, old)[1]['feasible_at_least_hybrid']
+    del new['0']
+    assert not vns_gate(new, old)[1]['full_validation']
+
+
 def test_hg_tsd_uses_hilbert_locality_to_break_equal_move_costs():
     from mrta_search.traditional_vns import _HILBERT_GRID, _HILBERT_MAX, _hg_order, _hilbert_index
 
@@ -678,6 +807,153 @@ def test_best_of_k_reuses_identical_complete_routes_without_spending_native_budg
     assert best is not None and best.feasible
     assert len(constructed) == 6 and len(calls) == 1
     assert workspace.initialization["distinct_candidates"] == 1
+
+
+def test_vns_k5_screening_selects_best_of_five_with_stable_tie_without_tcp(monkeypatch):
+    from mrta_search import traditional_vns as v
+    routes = [np.array([0, 1, 2]), *[np.empty(0, np.int64) for _ in range(3)]]
+    bits = [np.zeros(len(r), np.int64) for r in routes]
+    proposed, costs = [], (30., 20., 4., 4., 10.)
+    def novel(base, directions, operator, *args):
+        assert base is routes and directions is bits and operator == 3
+        index = len(proposed)
+        changed = [np.array([(index >> k) & 1 for k in range(3)]), *bits[1:]]
+        proposed.append(changed)
+        return True, base, changed
+    def proxy(route, directions, *args):
+        return costs[sum(int(b) << k for k, b in enumerate(directions))] if len(route) else 0.
+    def forbidden(*args, **kwargs):
+        raise AssertionError('proxy screening must not dispatch TCP')
+    monkeypatch.setattr(v, '_novel_move', novel)
+    monkeypatch.setattr(v, '_oriented_route_cost', proxy)
+    monkeypatch.setattr(v, '_dispatch', forbidden)
+    found, selected, chosen, count = v._screened_move.py_func(
+        routes, bits, 3, None, None, None, None, None, None, 1, 5, None, None)
+    assert found and count == 5 and selected is routes and chosen is proposed[2]
+
+
+@pytest.mark.parametrize('k,rounds,budget,expected_calls', [(1, 2, 24, 48), (5, 5000, 1000, 1000)])
+def test_vns_k5_preserves_native_acceptance_and_neighborhood_reset_with_global_budget(
+        monkeypatch, k, rounds, budget, expected_calls):
+    from mrta_search import traditional_vns as v
+    routes = [np.array([0]), *[np.empty(0, np.int64) for _ in range(3)]]
+    bits = [np.zeros(len(r), np.int64) for r in routes]
+    operations = [np.empty((0, 9)) for _ in range(4)]
+    initial = (routes, bits, 10., 0, operations, np.zeros(4))
+    operators, dispatches = [], []
+    def proposals(base, directions, operator, *args):
+        operators.append(operator)
+        return True, base, directions, args[-3]
+    def dispatch(rows, directions, *args):
+        # The third TCP result improves the local solution and must reset M1.
+        value = 5. if len(dispatches) == 2 else 20.
+        dispatches.append(value)
+        return rows, directions, value, 0, operations, np.full(4, value)
+    monkeypatch.setattr(v, '_screened_move', proposals)
+    monkeypatch.setattr(v, '_dispatch', dispatch)
+    monkeypatch.setattr(v, '_remember_candidate', lambda *args: True)
+    result = v._search.py_func(initial, v.VNS6, 7, rounds, budget, (), None, None, None, None,
+                              None, None, np.zeros((1, 2), np.int64), None, k)
+    best, calls, trace, outcomes, screened, discarded, iterations = result
+    assert len(dispatches) == calls == expected_calls
+    assert iterations == rounds and screened == k*calls and discarded == 0
+    assert outcomes.tolist() == [calls, 0, 0, 0] and best[2] == 5.
+    assert not len(trace)
+    if k == 5:
+        assert operators[:4] == [1, 1, 2, 1]  # shake M1, local M1/M2, reset M1
+        assert set(operators) == set(v.VNS6)
+    else:
+        assert operators[:4] == [1, 1, 1, 1]
+
+
+def test_vns_k5_discards_incomplete_batches_without_extra_tcp(monkeypatch):
+    from mrta_search import traditional_vns as v
+    routes = [np.array([0]), *[np.empty(0, np.int64) for _ in range(3)]]
+    bits = [np.zeros(len(r), np.int64) for r in routes]
+    operations = [np.empty((0, 9)) for _ in range(4)]
+    initial = (routes, bits, 10., 0, operations, np.zeros(4))
+    batches, calls = [], []
+    def proposals(base, directions, operator, *args):
+        count = 2 if not batches else args[-3]
+        batches.append(count)
+        return True, base, directions, count
+    def dispatch(rows, directions, *args):
+        assert batches[-1] == 5
+        calls.append(1)
+        return rows, directions, 20., 0, operations, np.full(4, 20.)
+    monkeypatch.setattr(v, '_screened_move', proposals)
+    monkeypatch.setattr(v, '_dispatch', dispatch)
+    monkeypatch.setattr(v, '_remember_candidate', lambda *args: True)
+    result = v._search.py_func(initial, v.VNS6, 7, 20, 4, (), None, None, None, None,
+                              None, None, np.zeros((1, 2), np.int64), None, 5)
+    assert len(calls) == result[1] == 3
+    assert result[4:] == (20, 5, 20)  # candidates, discarded, completed iterations
+
+
+def test_vns_k5_native_job_restores_saved_routes_and_never_calls_hga_or_initializers(monkeypatch):
+    import csv
+    import io
+    import json
+    import sys
+    from pathlib import Path
+    from mrta_search import traditional_vns as v
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'scripts'))
+    import run_k5_cmaxrank_hybrid_fixed_route_vns as study
+    parents = tuple(ParentWeld(f'{r}_{j}', (x+j*.8, y), (x+j*.8+.4, y))
+        for r, (x, y) in enumerate(((1.,9.),(12.,9.),(1.,2.),(12.,2.))) for j in range(3))
+    taskset = generate_taskset(parents, CONFIG)
+    workspace = search.FixedWorkspace(taskset, CONFIG)
+    routes = [np.array([workspace.atom_nodes[i] for i, t in enumerate(taskset.tasks)
+                        if int(t.source_parent_id.split('_')[0]) == r], np.int64) for r in range(4)]
+    bits = [np.zeros(len(r), np.int64) for r in routes]
+    initial = workspace.evaluate(routes, bits)
+    assert initial.feasible and workspace.validate(routes, bits)
+    item = dict(name='vns_k5_native_unit', geometry_seed=731, atoms=len(taskset.tasks), taskset=taskset)
+    saved = dict(study.previous.saved_genes(workspace, initial), status='FEASIBLE', initial_feasible='1',
+        initial_cmax_s=str(initial.value), initialization_s='0.01', total_tcp_evaluations='96')
+    def forbidden(*args, **kwargs):
+        raise AssertionError('VNS-K5 must not run HGA, regenerate initialization or write official results')
+    for name in ('evaluate_assignment_candidates', 'construct_fixed_routes', 'optimize_fixed_ownership'):
+        monkeypatch.setattr(study, name, forbidden)
+    monkeypatch.setattr(study.hga, 'run_adapted_hga', forbidden)
+    monkeypatch.setattr(study.pipeline.experiment, 'append_row', forbidden)
+    run, results = study.previous.run_vns, []
+    def checked(ws, state, operators, seed, **options):
+        assert operators == v.VNS6 and state.value == initial.value
+        assert options == dict(rounds=5000, budget=None, checkpoints=(), tcp_batch_size=5)
+        assert all(np.array_equal(a,b) for aa,bb in ((state.routes,routes),(state.bits,bits))
+                   for a,b in zip(aa,bb))
+        result = run(ws, state, operators, seed, **options)
+        assert ws.validate(result.state.routes, result.state.bits)
+        results.append(result)
+        return result
+    monkeypatch.setattr(study.previous, 'run_vns', checked)
+    row = study.vns_k5_job((item, saved))
+    assert not row['error'], row['error']
+    result = results[0]
+    assert result.iterations == result.screened_candidates == 5000
+    assert 0 < result.evaluations <= 1000 and result.discarded_candidates == 5000-5*result.evaluations
+    assert sum(result.tcp_outcomes) == result.evaluations
+    assert row['restore_tcp_evaluations'] == 1 and row['initial_tcp_evaluations'] == 96
+    assert row['total_tcp_evaluations'] == 97+result.evaluations
+    assert row['final_feasible'] and row['final_cmax_s'] <= initial.value
+    assert row['method'] == study.VNS_K5_METHOD and 'per_round_budget' not in row
+    stream = io.StringIO(newline='')
+    writer = csv.DictWriter(stream, fieldnames=study.VNS_K5_FIELDS)
+    writer.writeheader(); writer.writerow(row); stream.seek(0)
+    encoded = list(csv.DictReader(stream))
+    monkeypatch.setattr(study.pipeline.experiment, 'read_rows', lambda *args, **kwargs: encoded)
+    assert list(study.read_completed(study.VNS_K5_RESULTS, [item])) == [item['name']]
+    lines = []
+    study.vns_k5_summary(lines, {}, {}, {}, {})
+    assert any('1000次搜索TCP' in line for line in lines)
+    # The default interface still executes ordinary VNS with per-cycle calls
+    # and native convergence samples, without candidate screening.
+    legacy = run(workspace, initial, v.VNS6, 731, rounds=8, budget=24, checkpoints=(4, 8))
+    assert legacy.iterations == 8 and 0 < legacy.evaluations <= 8*24
+    assert legacy.screened_candidates == legacy.evaluations and legacy.discarded_candidates == 0
+    assert len(legacy.convergence) == 2 and legacy.convergence[-1] == legacy.state.value
+    assert workspace.validate(legacy.state.routes, legacy.state.bits)
 
 
 
