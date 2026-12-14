@@ -17,6 +17,76 @@ from mrta_search import gnn_vns_br as search
 CONFIG = TCP_SCIENTIFIC_CONFIG_V1
 
 
+def test_local_move_pool_preserves_fixed_jobs_and_evaluates_raw_directions(monkeypatch):
+    from mrta_search import cmaxrank_fixed_route as fixed
+    from mrta_search.local_move_gnn import Start, candidates, evaluate_move, label_selection, surrogate_order
+
+    parents = (ParentWeld('a', (1., 9.), (7., 9.)), ParentWeld('b', (9., 9.), (12., 9.)),
+               ParentWeld('c', (1., 1.), (2., 1.)), ParentWeld('d', (2., 2.), (3., 2.)),
+               ParentWeld('e', (15., 1.), (16., 1.)))
+    w = search.FixedWorkspace(generate_taskset(parents, CONFIG), CONFIG)
+    owners = np.array([dict(a=0, b=1, c=2, d=2, e=3)[task.source_parent_id] for task in w.taskset.tasks])
+    routes = fixed.canonical_jobs(w, fixed.numeric_owners(w, owners))
+    assert len(routes[0]) == 1 < sum(task.source_parent_id == 'a' for task in w.taskset.tasks)
+    bits = [np.zeros(len(route), np.int64) for route in routes]
+    start = Start.evaluated(w.evaluate(routes, bits))
+    assert start.feasible
+
+    def forbidden(*args, **kwargs):
+        pytest.fail('local candidate genes must not enter the historical repair')
+
+    monkeypatch.setattr(fixed, '_repair_oriented_first', forbidden)
+    before = w.evaluations
+    pool = candidates(w, start, seed=7)
+    assert len({move.identity() for move in pool}) == len(pool) and w.evaluations == before
+    for move in pool:
+        new_routes, new_bits = move.genes(start)
+        w.validate(new_routes, new_bits)
+        assert np.array_equal(fixed.ownership_of(w, new_routes), fixed.numeric_owners(w, owners))
+    selected = label_selection(pool, 7)
+    assert selected[:4] == surrogate_order(pool)[:4]
+    assert len(set(selected)) == len(selected) <= 8
+
+    unsafe = next(move for move in pool if move.robot == 0 and move.bits.tolist() == [1])
+    after, label = evaluate_move(w, start, unsafe)
+    assert after.status is ScheduleStatus.INFEASIBLE and label is None
+    assert after.bits[0].tolist() == [1] and w.evaluations == before + 1
+    assert evaluate_move(w, start, unsafe)[0] is after and w.evaluations == before + 1
+    feasible = next(move for move in pool if move.robot == 3)
+    after, label = evaluate_move(w, start, feasible)
+    assert after.feasible and label == pytest.approx(start.cmax - after.value)
+
+
+def test_local_move_uses_saved_native_robot_times_without_restoring_tcp(monkeypatch):
+    import torch
+    from pathlib import Path
+    from mrta_search.local_move_gnn import ROBOT_COLS, LocalMoveGNN, Start, candidates, move_batch
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / 'scripts'))
+    from run_k5_cmaxrank_hybrid_fixed_route_vns import route_record
+
+    parents = (ParentWeld('a', (1., 9.), (4., 9.)), ParentWeld('b', (13., 9.), (15., 9.)),
+               ParentWeld('c', (1., 1.), (2., 1.)), ParentWeld('d', (15., 1.), (17., 1.)))
+    w = search.FixedWorkspace(generate_taskset(parents, CONFIG), CONFIG)
+    routes = [np.array([n], np.int64) for n in w.atom_nodes]
+    bits = [np.zeros(1, np.int64) for _ in range(4)]
+    state = w.evaluate(routes, bits)
+    start = Start.evaluated(state)
+    restored = Start.archived(route_record(w, state), CONFIG)
+    assert restored.timeline == pytest.approx(start.timeline)
+    before = w.evaluations
+    pool = candidates(w, restored, seed=5)
+    batch = move_batch(w, restored, pool)
+    assert batch.robots[:, ROBOT_COLS:ROBOT_COLS + 6] == pytest.approx(start.timeline / w.normalization.time_ref)
+    assert batch.critical == state.bottleneck
+    assert np.any(batch.positions[:, 2] != batch.positions[:, 3])
+    with torch.inference_mode():
+        feasible, gain = LocalMoveGNN().eval()(batch)
+    assert feasible.shape == gain.shape == (len(pool),)
+    assert feasible.isfinite().all() and gain.isfinite().all()
+    assert w.evaluations == before
+
+
 def test_directed_weld_graph_preserves_endpoint_geometry_and_risk_edges():
     from mrta_search.tcp_cmax_route_gnn import DirectedWeldGraph, WELD_EDGE_FEATURES, WELD_FEATURES
 
@@ -954,19 +1024,3 @@ def test_vns_k5_native_job_restores_saved_routes_and_never_calls_hga_or_initiali
     assert legacy.screened_candidates == legacy.evaluations and legacy.discarded_candidates == 0
     assert len(legacy.convergence) == 2 and legacy.convergence[-1] == legacy.state.value
     assert workspace.validate(legacy.state.routes, legacy.state.bits)
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
