@@ -103,9 +103,10 @@ def best_label(states):
     return max(states, key=lambda label: _state_score(states[label]))
 
 
-def initialize(workspace, item):
+def prepare_hybrid_starts(workspace, item, model):
+    """Run the original A/B/C/D and M1–M4 stages, with no local proposals."""
     started, before = time.perf_counter(), workspace.evaluations
-    raw = evaluate_assignment_candidates(workspace, pipeline.SEED, gnn._ASSIGNMENT)
+    raw = evaluate_assignment_candidates(workspace, pipeline.SEED, model)
     generation_s, generation_calls = time.perf_counter() - started, workspace.evaluations - before
     families, details = [], []
     for index, (source, owners, state) in enumerate(raw):
@@ -156,12 +157,25 @@ def initialize(workspace, item):
         if _state_score(states[pick]) > _state_score(best):
             best, best_index, chosen_stage = states[pick], index, pick
     mixed_s, mixed_calls = time.perf_counter() - stage_started, workspace.evaluations - stage_calls
+    starts = [(index, raw[index][1], families[index][details[index]['start_pick']],
+               layout_seed + 1009 * rank + 1000003) for rank, index in enumerate(selected)]
+    metrics = dict(gnn_candidates=len(raw), optimized_candidates=len(selected),
+        candidate_generation_s=generation_s, candidate_tcp_evaluations=generation_calls,
+        strategy_tcp_evaluations=strategy_calls, mixed_tcp_evaluations=mixed_calls,
+        strategy_s=strategy_s, mixed_s=mixed_s, before_status=original_best.status.value,
+        before_feasible=int(original_best.feasible),
+        before_cmax_s=original_best.value if original_best.feasible else None,
+        chosen_candidate_index=best_index, chosen_stage=chosen_stage)
+    return best, starts, details, metrics
+
+
+def initialize(workspace, item):
+    started, before = time.perf_counter(), workspace.evaluations
+    best, starts, details, initial = prepare_hybrid_starts(workspace, item, gnn._ASSIGNMENT)
+    best_index, chosen_stage = initial['chosen_candidate_index'], initial['chosen_stage']
     stage_started, stage_calls = time.perf_counter(), workspace.evaluations
     improved = gained = cmax_improved = 0
-    for rank, index in enumerate(selected):
-        owners, states = raw[index][1], families[index]
-        start = states[details[index]['start_pick']]
-        seed = layout_seed + 1009 * rank + 1000003
+    for index, owners, start, seed in starts:
         calls = workspace.evaluations
         # Evaluated start consumes no budget unit. At most FOUR proposals are
         # evaluated here; all existing proposal/surrogate/neighborhood rules stay.
@@ -180,17 +194,16 @@ def initialize(workspace, item):
             best, best_index, chosen_stage = after, index, 'local'
     local_s, local_calls = time.perf_counter() - stage_started, workspace.evaluations - stage_calls
     total = workspace.evaluations - before
+    generation_calls = initial['candidate_tcp_evaluations']
+    strategy_calls, mixed_calls = initial['strategy_tcp_evaluations'], initial['mixed_tcp_evaluations']
     if (generation_calls > 16 or strategy_calls > 48 or mixed_calls > 16 or local_calls > 16 or total > 96):
         raise RuntimeError('hybrid stage TCP budget exceeded')
-    validate_plan(workspace, raw[best_index][1], best.routes, best.bits)
-    return best, dict(gnn_candidates=len(raw), optimized_candidates=len(selected),
-        candidate_generation_s=generation_s, route_optimization_s=strategy_s + mixed_s + local_s,
-        initialization_s=time.perf_counter() - started, candidate_tcp_evaluations=generation_calls,
+    validate_plan(workspace, np.asarray(details[best_index]['owners']), best.routes, best.bits)
+    return best, dict(initial,
+        route_optimization_s=initial['strategy_s'] + initial['mixed_s'] + local_s,
+        initialization_s=time.perf_counter() - started,
         route_tcp_evaluations=strategy_calls + mixed_calls + local_calls, total_tcp_evaluations=total,
-        strategy_tcp_evaluations=strategy_calls, mixed_tcp_evaluations=mixed_calls,
-        local_tcp_evaluations=local_calls, strategy_s=strategy_s, mixed_s=mixed_s, local_s=local_s,
-        before_status=original_best.status.value, before_feasible=int(original_best.feasible),
-        before_cmax_s=original_best.value if original_best.feasible else None,
+        local_tcp_evaluations=local_calls, local_s=local_s,
         status=best.status.value, initial_feasible=int(best.feasible),
         initial_cmax_s=best.value if best.feasible else None, improved_candidates=improved,
         gained_feasible_candidates=gained, cmax_improved_candidates=cmax_improved,
