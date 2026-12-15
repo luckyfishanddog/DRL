@@ -11,7 +11,8 @@ from pathlib import Path
 from statistics import median
 
 import numpy as np
-from numba import njit
+from numba import njit, objmode
+from numba.extending import register_jitable
 import torch
 
 from mrta_baselines.common import tcp_operation_progress
@@ -117,6 +118,8 @@ class VNSResult:
     iterations: int = field(default=0, kw_only=True)
     screened_candidates: int = field(default=0, kw_only=True)
     discarded_candidates: int = field(default=0, kw_only=True)
+    checkpoint_seconds: tuple[float | None, ...] = field(default=(), kw_only=True)
+    checkpoint_evaluations: tuple[int | None, ...] = field(default=(), kw_only=True)
 
 
 @njit
@@ -613,8 +616,16 @@ def _novel_move(routes, bits, operator, eligible, starts, stops, lookup, seen, w
 
 
 @njit
+def _wall_clock():
+    # Use the same monotonic clock as run_vns, only at requested checkpoints.
+    with objmode(stamp='float64'):
+        stamp = time.perf_counter()
+    return stamp
+
+
+@njit
 def _screened_move(routes, bits, operator, eligible, starts, stops, lookup, seen, widths,
-                   slot, batch_size, travel, processing):
+                   slot, batch_size, travel, processing, partial=None):
     """Choose one same-neighborhood proposal, without any TCP dispatch.
 
     The proxy is the existing maximum oriented route time (processing plus
@@ -637,6 +648,10 @@ def _screened_move(routes, bits, operator, eligible, starts, stops, lookup, seen
                     proposed[robot], directions[robot], travel, processing))
         if count == 1 or proxy < minimum:
             chosen_routes, chosen_bits, minimum = proposed, directions, proxy
+        if partial is not None and count == partial[0]:
+            # A prior incomplete batch can offset all later groups of five.
+            # Timestamp the exact prefix, then finish this same batch normally.
+            partial[2][partial[1], 0] = _wall_clock()
     return count > 0, chosen_routes, chosen_bits, count
 
 
@@ -646,13 +661,61 @@ def _dispatch(routes, bits, points, processing, parameters, code):
     return routes, bits, value, int(code[0]), operations, completion
 
 
+@register_jitable
+def _evaluate_batch(source, operator, move_data, native_data, slot, available, batch_size,
+                    outcomes, screened, calls, best, checkpoints, checkpoint, trace, samples):
+    eligible, starts, stops, lookup, seen, widths, travel, processing = move_data
+    sampling = checkpoint < len(samples)
+    offset = checkpoints[checkpoint] - screened if sampling else 0
+    if sampling and offset < batch_size:
+        found, routes, bits, proposed = _screened_move(
+            source[0], source[1], operator, eligible, starts, stops, lookup, seen, widths,
+            slot, available, travel, processing, (offset, checkpoint, samples))
+    else:
+        found, routes, bits, proposed = _screened_move(
+            source[0], source[1], operator, eligible, starts, stops, lookup, seen, widths,
+            slot, available, travel, processing)
+    complete = found and proposed == batch_size
+    candidate = source
+    if complete:
+        points, processing, parameters, code = native_data
+        candidate = _dispatch(routes, bits, points, processing, parameters, code)
+        status = candidate[3]
+        outcomes[status if 0 <= status <= 2 else 3] += 1
+    if sampling and proposed >= offset:
+        # The budget might end inside a local descent. Its current solution
+        # also competes with the outer incumbent when stopping at this prefix.
+        value = math.inf
+        if best[3] == 0 and math.isfinite(best[2]):
+            value = best[2]
+        if source[3] == 0 and math.isfinite(source[2]):
+            value = min(value, source[2])
+        if offset == batch_size:
+            samples[checkpoint, 0] = _wall_clock()
+            calls += 1
+            if candidate[3] == 0 and math.isfinite(candidate[2]):
+                value = min(value, candidate[2])
+        samples[checkpoint, 1] = calls
+        if math.isfinite(value):
+            trace[checkpoint] = value
+        checkpoint += 1
+    return complete, candidate, proposed, checkpoint
+
+
 @njit
 def _search(initial, operators, seed, rounds, budget, checkpoints, eligible, points, processing,
-            parameters, starts, stops, lookup, travel, tcp_batch_size):
+            parameters, starts, stops, lookup, travel, tcp_batch_size, samples=None):
     np.random.seed(seed)
-    seen = np.empty((budget * tcp_batch_size + 1, lookup.shape[0] + 4), np.int64)
-    widths = np.zeros(budget * tcp_batch_size + 1, np.int64)
+    # Duplicate detection spans just one shake and its local descent. A long
+    # K5 run need not reserve a full 200,000-route buffer in every process.
+    capacity = min(budget * tcp_batch_size + 1, 256)
+    seen = np.empty((capacity, lookup.shape[0] + 4), np.int64)
+    widths = np.zeros(capacity, np.int64)
     code = np.empty(1, np.int64)
+    move_data = eligible, starts, stops, lookup, seen, widths, travel, processing
+    native_data = points, processing, parameters, code
+    if samples is None:
+        samples = np.empty((0, 2), np.float64)
     outcomes = np.zeros(4, np.int64)  # feasible, initial conflict, deadlock, numeric failure
     trace = np.full(len(checkpoints), np.nan)
     best = (list(initial[0]), list(initial[1]), initial[2], initial[3], list(initial[4]), initial[5])
@@ -670,16 +733,13 @@ def _search(initial, operators, seed, rounds, budget, checkpoints, eligible, poi
         before = screened_candidates
         available = min(tcp_batch_size, rounds - screened_candidates) if screened_mode else 1
         _remember_candidate(best[0], best[1], seen, widths, 0)
-        found, routes, bits, proposed = _screened_move(best[0], best[1], operators[shake_index],
-            eligible, starts, stops, lookup, seen, widths, 1, available, travel, processing)
+        found, local, proposed, checkpoint = _evaluate_batch(
+            best, operators[shake_index], move_data, native_data, 1, available, tcp_batch_size,
+            outcomes, screened_candidates, evaluations, best, checkpoints, checkpoint, trace, samples)
         cursor = 1 + proposed
         screened_candidates += proposed
-        found = found and proposed == tcp_batch_size
         used = 0
         if found:
-            local = _dispatch(routes, bits, points, processing, parameters, code)
-            status = local[3]
-            outcomes[status if 0 <= status <= 2 else 3] += 1
             local_score = _score(local[2], local[3], local[4], local[0])
             used, neighborhood = 1, 0
             remaining_calls = budget - evaluations if screened_mode else budget
@@ -688,15 +748,21 @@ def _search(initial, operators, seed, rounds, budget, checkpoints, eligible, poi
                 improved, improvement, score = False, local, local_score
                 for _ in range(min(per_neighborhood, remaining_calls - used)):
                     available = min(tcp_batch_size, rounds-screened_candidates) if screened_mode else 1
-                    found, routes, bits, proposed = _screened_move(local[0], local[1], operators[neighborhood],
-                        eligible, starts, stops, lookup, seen, widths, cursor, available, travel, processing)
+                    if cursor + available > len(widths):
+                        expanded = np.empty((2 * len(widths), seen.shape[1]), np.int64)
+                        sizes = np.empty(2 * len(widths), np.int64)
+                        expanded[:cursor] = seen[:cursor]
+                        sizes[:cursor] = widths[:cursor]
+                        seen, widths = expanded, sizes
+                        move_data = eligible, starts, stops, lookup, seen, widths, travel, processing
+                    found, candidate, proposed, checkpoint = _evaluate_batch(
+                        local, operators[neighborhood], move_data, native_data, cursor, available,
+                        tcp_batch_size, outcomes, screened_candidates, evaluations + used,
+                        best, checkpoints, checkpoint, trace, samples)
                     cursor += proposed
                     screened_candidates += proposed
-                    if not found or proposed != tcp_batch_size:
+                    if not found:
                         break
-                    candidate = _dispatch(routes, bits, points, processing, parameters, code)
-                    status = candidate[3]
-                    outcomes[status if 0 <= status <= 2 else 3] += 1
                     used += 1
                     rank = _score(candidate[2], candidate[3], candidate[4], candidate[0])
                     if rank > score:
@@ -712,7 +778,7 @@ def _search(initial, operators, seed, rounds, budget, checkpoints, eligible, poi
         idle = idle + 1 if screened_candidates == before else 0
         if screened_mode and idle >= len(operators):
             break  # No legal novel move after a complete six-neighborhood cycle.
-        if checkpoint < len(checkpoints) and iteration == checkpoints[checkpoint]:
+        if not screened_mode and checkpoint < len(checkpoints) and iteration == checkpoints[checkpoint]:
             if best[3] == 0 and math.isfinite(best[2]):
                 trace[checkpoint] = best[2]
             checkpoint += 1
@@ -732,22 +798,28 @@ def run_vns(workspace, initial, operators, seed, *, rounds=VNS_ROUNDS, budget=VN
     neighborhood to the first, otherwise it advances, as in historical VNS.
     Incomplete batches are discarded and counted, so native calls never exceed
     rounds//5. All acceptance decisions still use native TCP outcomes.
+    For K5, checkpoints count proposals. Samples inside a batch precede its
+    TCP call and do not change the batch boundaries or the random stream.
     """
     if tcp_batch_size not in (1, 5):
         raise ValueError('VNS TCP batch size must be 1 or 5')
     if tcp_batch_size == 5:
-        if budget is not None or rounds < 5 or rounds % 5 or checkpoints:
-            raise ValueError('K5 requires budget=None, a multiple-of-five proposal budget, and no cycle checkpoints')
+        if budget is not None or rounds < 5 or rounds % 5:
+            raise ValueError('K5 requires budget=None and a multiple-of-five proposal budget')
+        if any(n <= 0 or n > rounds or n % 5 or (i and n <= checkpoints[i-1])
+               for i, n in enumerate(checkpoints)):
+            raise ValueError('K5 checkpoints must be increasing multiples of five within the proposal budget')
         native_budget = rounds // tcp_batch_size
     else:
         native_budget = budget
     started = time.perf_counter()
     workspace.validate(initial.routes, initial.bits)
     w = workspace.numeric
+    samples = np.full((len(checkpoints) if tcp_batch_size == 5 else 0, 2), np.nan)
     result, evaluations, trace, outcomes, screened, discarded, iterations = _search(
         (initial.routes, initial.bits, initial.value, initial.native_code, initial.operations, initial.completion),
         operators, seed, rounds, native_budget, np.asarray(checkpoints, dtype=np.int64), w.eligible, w.points, w.processing,
-        w.parameters, w.fixed_starts, w.fixed_stops, w.fixed_lookup, w.travel, tcp_batch_size)
+        w.parameters, w.fixed_starts, w.fixed_stops, w.fixed_lookup, w.travel, tcp_batch_size, samples)
     routes, bits, value, code, operations, completion = result
     costs, loads = workspace.costs(routes, bits)
     status = {0: ScheduleStatus.FEASIBLE, 1: ScheduleStatus.INFEASIBLE, 2: ScheduleStatus.DEADLOCK}.get(
@@ -755,7 +827,12 @@ def run_vns(workspace, initial, operators, seed, *, rounds=VNS_ROUNDS, budget=VN
     if code == 0 and not math.isfinite(value):
         status = ScheduleStatus.NUMERIC_FAILURE
     best = State(routes, bits, value, completion, costs, loads, operations, status, native_code=code)
+    finished = time.perf_counter()
+    if len(samples) and checkpoints[-1] == iterations == rounds:
+        samples[-1, 0] = finished
     return VNSResult(best, evaluations, tuple(float(v) if math.isfinite(v) else None for v in trace),
-                     time.perf_counter() - started, tcp_outcomes=tuple(map(int, outcomes)),
+                     finished - started, tcp_outcomes=tuple(map(int, outcomes)),
+                     checkpoint_seconds=tuple(float(t) - started if math.isfinite(t) else None for t in samples[:, 0]),
+                     checkpoint_evaluations=tuple(int(n) if math.isfinite(n) else None for n in samples[:, 1]),
                      iterations=int(iterations), screened_candidates=int(screened),
                      discarded_candidates=int(discarded))

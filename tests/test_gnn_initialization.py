@@ -960,6 +960,42 @@ def test_vns_k5_discards_incomplete_batches_without_extra_tcp(monkeypatch):
     assert result[4:] == (20, 5, 20)  # candidates, discarded, completed iterations
 
 
+@pytest.mark.parametrize('first_batch, expected_calls', [(2, [0, 1, 2, 3]), (5, [1, 2, 3, 4])])
+def test_vns_k5_checkpoint_within_or_after_batch(monkeypatch, first_batch, expected_calls):
+    """A partial group must not borrow a TCP result from a later proposal."""
+    from mrta_search import traditional_vns as v
+    routes = [np.array([0]), *[np.empty(0, np.int64) for _ in range(3)]]
+    bits = [np.zeros(len(r), np.int64) for r in routes]
+    operations = [np.empty((0, 9)) for _ in range(4)]
+    initial = (routes, bits, 10., 0, operations, np.zeros(4))
+    proposals, dispatches = [], []
+    outcomes = iter([True, True, False] if first_batch == 2 else [])
+
+    def propose(base, directions, *args):
+        if not next(outcomes, True):
+            return False, base, directions
+        proposals.append(base)
+        return True, base, directions
+
+    def dispatch(base, directions, *args):
+        dispatches.append(len(proposals))
+        return base, directions, 10. - len(dispatches), 0, operations, np.zeros(4)
+
+    monkeypatch.setattr(v, '_screened_move', v._screened_move.py_func)
+    monkeypatch.setattr(v, '_novel_move', propose)
+    monkeypatch.setattr(v, '_oriented_route_cost', lambda *args: 1.)
+    monkeypatch.setattr(v, '_remember_candidate', lambda *args: True)
+    monkeypatch.setattr(v, '_dispatch', dispatch)
+    monkeypatch.setattr(v, '_wall_clock', lambda: float(len(proposals)))
+    samples = np.full((4, 2), np.nan)
+    result = v._search.py_func(initial, v.VNS6, 7, 20, 4, (5, 10, 15, 20), None, None, None, None,
+                              None, None, np.zeros((1, 2), np.int64), None, 5, samples)
+    assert samples[:, 0].tolist() == [5, 10, 15, 20]
+    assert samples[:, 1].tolist() == expected_calls
+    assert result[2].tolist() == [10. - count for count in expected_calls]
+    assert dispatches == list(range(7 if first_batch == 2 else 5, 21, 5))
+
+
 def test_vns_k5_native_job_restores_saved_routes_and_never_calls_hga_or_initializers(monkeypatch):
     import csv
     import io
@@ -1017,6 +1053,22 @@ def test_vns_k5_native_job_restores_saved_routes_and_never_calls_hga_or_initiali
     lines = []
     study.vns_k5_summary(lines, {}, {}, {}, {})
     assert any('1000次搜索TCP' in line for line in lines)
+    # Recording prefixes must preserve the trajectory and match separately
+    # truncated searches even if a checkpoint cuts a local descent short.
+    steps = (5, 10, 25, 100, 1000, 5000)
+    traced = run(workspace, initial, v.VNS6, study.pipeline.SEED, rounds=5000, budget=None,
+                 checkpoints=steps, tcp_batch_size=5)
+    assert traced.tcp_outcomes == result.tcp_outcomes
+    assert traced.checkpoint_seconds[-1] == traced.seconds
+    assert np.all(np.diff(traced.checkpoint_seconds) >= 0.)
+    for index, n in enumerate(steps):
+        prefix = result if n == 5000 else run(workspace, initial, v.VNS6, study.pipeline.SEED,
+                                              rounds=n, budget=None, checkpoints=(), tcp_batch_size=5)
+        assert traced.convergence[index] == prefix.state.value
+        assert traced.checkpoint_evaluations[index] == prefix.evaluations
+    assert all(np.array_equal(a, b) for aa, bb in ((traced.state.routes, result.state.routes),
+                                                    (traced.state.bits, result.state.bits))
+               for a, b in zip(aa, bb))
     # The default interface still executes ordinary VNS with per-cycle calls
     # and native convergence samples, without candidate screening.
     legacy = run(workspace, initial, v.VNS6, 731, rounds=8, budget=24, checkpoints=(4, 8))
